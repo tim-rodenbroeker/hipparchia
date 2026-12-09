@@ -1,12 +1,15 @@
-//! Zero-dependency monochrome Rust syntax highlighter plugin.
+//! Zero-dependency Rust syntax highlighter plugin.
 //!
 //! Replaces heavy external grammar packs with a compact, single-pass Rust
-//! tokenizer styled strictly in the permacomputing monochrome palette
-//! (contrast, italics, and underlines). Pure `egui` — web-buildable.
+//! tokenizer styled with the nine-color `SyntaxPalette` (same hues in the
+//! dark and light themes, except types: cyan on dark, red on light, and
+//! numbers: yellow on dark, blue on light; italics for strings, macros,
+//! and comments).
+//! Pure `egui` — web-buildable.
 
 use crate::diagnostics::{CompilerDiagnostic, DiagnosticSeverity};
 use crate::plugin::{CommandSpec, EditorPlugin, KeybindingSpec, PluginRegistry};
-use crate::theme::MonoPalette;
+use crate::theme::{MonoPalette, SyntaxPalette};
 use eframe::egui::{
     text::{LayoutJob, TextFormat, TextWrapping},
     Color32, FontId, Stroke,
@@ -31,7 +34,7 @@ impl EditorPlugin for SyntaxPlugin {
             name: "toggle-syntax",
             aliases: &[],
             usage: "Toggle Rust syntax highlighting",
-            description: "Switch between monochrome Rust token highlighting and plain text",
+            description: "Switch between colored Rust token highlighting and plain text",
             plugin_id: self.id(),
         });
         reg.add_keybinding(KeybindingSpec {
@@ -114,7 +117,7 @@ impl RustSyntaxHighlighter {
     }
 }
 
-/// Builds a non-wrapping monochrome `LayoutJob` preserving the exact source text.
+/// Builds a non-wrapping syntax-colored `LayoutJob` preserving the exact source text.
 pub fn build_rust_layout_job(
     code: &str,
     diagnostics: &[CompilerDiagnostic],
@@ -201,19 +204,20 @@ pub fn build_rust_layout_job(
 }
 
 fn style_for_token(kind: TokenKind, p: MonoPalette) -> (Color32, bool) {
+    let s = SyntaxPalette::for_mode(p.dark_mode);
     match kind {
-        // Keywords, types & numbers: crisp primary foreground
-        TokenKind::Keyword => (p.fg, false),
-        TokenKind::Type => (p.fg, false),
-        TokenKind::Number => (p.fg, false),
-        // Strings & macros/attributes: primary foreground italic
-        TokenKind::StringLit => (p.fg, true),
-        TokenKind::MacroOrAttr => (p.fg, true),
-        // Identifiers & punctuation: muted gray
-        TokenKind::Plain => (p.muted, false),
-        TokenKind::Punct => (p.muted, false),
-        // Comments: muted gray italic
-        TokenKind::Comment => (p.muted, true),
+        // Keywords, types & numbers: solid palette colors
+        TokenKind::Keyword => (s.keyword, false),
+        TokenKind::Type => (s.ty, false),
+        TokenKind::Number => (s.number, false),
+        // Strings & macros/attributes: palette color italic
+        TokenKind::StringLit => (s.string, true),
+        TokenKind::MacroOrAttr => (s.macro_or_attr, true),
+        // Identifiers & punctuation
+        TokenKind::Plain => (s.plain, false),
+        TokenKind::Punct => (s.punct, false),
+        // Comments: gray italic
+        TokenKind::Comment => (s.comment, true),
     }
 }
 
@@ -717,8 +721,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn layout_job_preserves_exact_source_text_and_produces_monochrome_sections() {
-        let code = "// comment\nuse hipparchia::prelude::*;\nfn main() {\n    let x: u32 = \"oops\";\n}\n";
+    fn layout_job_preserves_exact_source_text_and_uses_syntax_palette_colors() {
+        let code = "// comment\nuse hipparchia::prelude::*;\nfn main() {\n    let x: u32 = \"oops\";\n    let n = 7;\n}\n";
         let diag = CompilerDiagnostic {
             severity: DiagnosticSeverity::Error,
             code: Some("E0308".to_string()),
@@ -743,11 +747,33 @@ mod tests {
             job.sections.iter().any(|s| s.format.underline != Stroke::NONE),
             "expected diagnostic underline on error span"
         );
-        // Every color in the syntax job must be strictly monochrome (r == g == b)
+        // Every token color in the syntax job must come from the nine-color palette
+        let s = SyntaxPalette::for_mode(true);
+        let allowed = [
+            s.plain,
+            s.keyword,
+            s.ty,
+            s.string,
+            s.number,
+            s.comment,
+            s.macro_or_attr,
+            s.punct,
+        ];
         for sec in &job.sections {
-            let c = sec.format.color;
-            assert_eq!(c.r(), c.g());
-            assert_eq!(c.g(), c.b());
+            assert!(
+                allowed.contains(&sec.format.color),
+                "unexpected token color {:?}",
+                sec.format.color
+            );
+        }
+        // The sample contains a keyword, a string, a number, and a comment,
+        // so their palette colors must actually appear.
+        for expected in [s.keyword, s.string, s.number, s.comment] {
+            assert!(
+                job.sections.iter().any(|sec| sec.format.color == expected),
+                "expected palette color {:?} in sections",
+                expected
+            );
         }
     }
 

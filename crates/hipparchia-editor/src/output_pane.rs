@@ -4,7 +4,7 @@
 
 use crate::diagnostics::{CompilerDiagnostic, DiagnosticSeverity};
 use crate::plugin::{CommandSpec, EditorPlugin, KeybindingSpec, PaneSlot, PaneSpec, PluginRegistry};
-use crate::theme::{pane_header, MonoPalette};
+use crate::theme::{pane_toolbar, MonoPalette};
 use eframe::egui::{self, FontId, Key, Margin, RichText, ScrollArea, Sense, TextEdit};
 use std::collections::VecDeque;
 
@@ -175,7 +175,7 @@ pub fn show_output_pane(
                 palette.rule(),
             );
 
-            let hdr_resp = pane_header(ui, palette, "[4: OUTPUT]", focused, |ui, fg| {
+            let hdr_resp = pane_toolbar(ui, palette, "[OUTPUT]", focused, |ui, fg| {
                 ui.label(RichText::new(toolchain_summary).color(fg).small());
                 ui.label(RichText::new("|").color(fg).small());
                 let raw_lbl = if state.tab == OutputTab::RawOutput {
