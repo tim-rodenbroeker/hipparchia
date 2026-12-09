@@ -273,29 +273,26 @@ pub fn apply_theme(ctx: &egui::Context, dark_mode: bool) -> MonoPalette {
     p
 }
 
-/// Renders a sharp monochrome pane header bar (inverted when the pane has focus).
-pub fn pane_header(
+/// Renders a slim plain toolbar row at the top of a pane — no filled header
+/// bar. The pane title sits on the left in small text (foreground color when
+/// the pane has focus, muted otherwise) and `right_content` on the right,
+/// with a crisp 1px rule below. Returns the title label's response so callers
+/// can keep click-title-to-focus behavior.
+pub fn pane_toolbar(
     ui: &mut egui::Ui,
     palette: MonoPalette,
     title: &str,
     focused: bool,
     right_content: impl FnOnce(&mut egui::Ui, Color32),
 ) -> egui::Response {
-    let (bg, fg) = if focused {
-        (palette.fg, palette.bg)
-    } else {
-        (palette.surface, palette.fg)
-    };
+    let fg = if focused { palette.fg } else { palette.muted };
 
-    let frame = egui::Frame::NONE
-        .fill(bg)
-        .inner_margin(Margin::symmetric(6, 2));
+    let frame = egui::Frame::NONE.inner_margin(Margin::symmetric(6, 2));
 
     let inner = frame.show(ui, |ui| {
-        ui.visuals_mut().override_text_color = Some(fg);
         ui.horizontal(|ui| {
             let label_resp = ui.add(
-                egui::Label::new(egui::RichText::new(title).color(fg))
+                egui::Label::new(egui::RichText::new(title).color(fg).small())
                     .sense(egui::Sense::click()),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -306,7 +303,7 @@ pub fn pane_header(
         .inner
     });
 
-    // Crisp 1px rule below the header bar
+    // Crisp 1px rule below the toolbar row
     let rect = inner.response.rect;
     ui.painter().line_segment(
         [

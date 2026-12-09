@@ -1,6 +1,6 @@
 use crate::code_editor::show_code_editor;
 use crate::compiler::{BuildEvent, BuildWorker, CompilerConfig};
-use crate::diagnostics::{CompilerDiagnostic, DiagnosticSeverity};
+use crate::diagnostics::CompilerDiagnostic;
 use crate::gif_export::{
     export_gif_to_file, format_kb, is_within_budget, show_gif_preview_window, ExportedGifPreview,
     GifExportEvent, GifExportPlugin, DEFAULT_EXPORT_FPS, DEFAULT_EXPORT_FRAMES,
@@ -21,7 +21,7 @@ use crate::sidebar::{
 use crate::starter::{ensure_default_sketch_file, DEFAULT_SKETCH_SOURCE};
 use crate::syntax::{RustSyntaxHighlighter, SyntaxPlugin};
 use crate::theme::{
-    apply_theme, install_embedded_font, pane_header, thin_hrule, MonoPalette,
+    apply_theme, install_embedded_font, thin_hrule, MonoPalette,
 };
 use crate::toolchain::{ToolchainResolver, ToolchainStatus};
 use crate::watcher::{SketchWatcher, WatchEvent};
@@ -310,7 +310,7 @@ impl EditorApp {
             io_error: None,
             cursor_line_col: (1, 1),
             settings,
-            sidebar_open: true,
+            sidebar_open: false,
             explorer_state: ExplorerState::default(),
             user_sketches,
             bundled_assets_dir,
@@ -1159,14 +1159,6 @@ impl EditorApp {
             .frame(bar_frame)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let exp_lbl = if self.sidebar_open {
-                        "[EXPLORER*]"
-                    } else {
-                        "[EXPLORER]"
-                    };
-                    if ui.add(egui::Button::new(exp_lbl).frame(false)).clicked() {
-                        self.sidebar_open = !self.sidebar_open;
-                    }
                     if ui.add(egui::Button::new("[OPEN]").frame(false)).clicked() {
                         self.open_file_dialog(&ctx);
                     }
@@ -1454,35 +1446,6 @@ impl EditorApp {
         let default_width = remaining * 0.52;
 
         let read_only = self.is_read_only();
-        let active_example = self.active_example();
-        let focused = self.focused_pane == FocusedPane::Code;
-
-        let error_count = self
-            .diagnostics
-            .iter()
-            .filter(|d| d.severity == DiagnosticSeverity::Error)
-            .count();
-        let warning_count = self
-            .diagnostics
-            .iter()
-            .filter(|d| d.severity == DiagnosticSeverity::Warning)
-            .count();
-
-        let title = match &self.document {
-            Some(DocumentSource::UserFile(path)) => {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "untitled.rs".to_string());
-                format!("[2: CODE -- {name}]")
-            }
-            Some(DocumentSource::ReadOnlyExample(ex)) => {
-                format!("[2: CODE -- {}.rs (RO)]", ex.id)
-            }
-            None => "[2: CODE]".to_string(),
-        };
-
-        let mut duplicate_clicked = false;
         let panel_frame = egui::Frame::NONE.fill(p.bg).inner_margin(Margin::ZERO);
 
         egui::Panel::left("code_editor_panel")
@@ -1500,39 +1463,6 @@ impl EditorApp {
                     ],
                     p.rule(),
                 );
-
-                let hdr_resp = pane_header(ui, p, &title, focused, |ui, fg| {
-                    if read_only {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("[DUPLICATE: Ctrl+D]").color(fg).small(),
-                                )
-                                .frame(false),
-                            )
-                            .clicked()
-                        {
-                            duplicate_clicked = true;
-                        }
-                    } else {
-                        let save_hint = if cfg!(target_os = "macos") {
-                            "Cmd+S"
-                        } else {
-                            "Ctrl+S"
-                        };
-                        ui.label(RichText::new(save_hint).color(fg).small());
-                    }
-                    if warning_count > 0 {
-                        ui.label(RichText::new(format!("W:{warning_count}")).color(fg).small());
-                    }
-                    if error_count > 0 {
-                        ui.label(RichText::new(format!("E:{error_count}")).color(fg).small());
-                    }
-                });
-                if hdr_resp.clicked() {
-                    self.focused_pane = FocusedPane::Code;
-                    self.request_code_focus = true;
-                }
 
                 if let Some(external) = self.pending_external_contents.clone() {
                     egui::Frame::NONE
@@ -1583,40 +1513,16 @@ impl EditorApp {
                 }
             });
 
-        if duplicate_clicked {
-            if let Some(ex) = active_example {
-                self.duplicate_example_to_my_sketches(ex, &ctx);
-            }
-        }
     }
 
     fn render_preview_pane(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let p = self.palette;
-        let focused = self.focused_pane == FocusedPane::Render;
         let central_frame = egui::Frame::NONE.fill(p.bg).inner_margin(Margin::ZERO);
 
         egui::CentralPanel::default()
             .frame(central_frame)
             .show(ui, |ui| {
-                let hdr_resp = pane_header(ui, p, "[3: RENDER]", focused, |ui, fg| {
-                    if let Some(sketch) = &self.active_sketch {
-                        ui.label(
-                            RichText::new(format!(
-                                "{}x{} @{:.1}x",
-                                sketch.canvas_width,
-                                sketch.canvas_height,
-                                sketch.runner.zoom()
-                            ))
-                            .color(fg)
-                            .small(),
-                        );
-                    }
-                });
-                if hdr_resp.clicked() {
-                    self.focused_pane = FocusedPane::Render;
-                }
-
                 // Plain text transport + Loop + GIF export toolbar
                 let mut export_clicked = false;
                 egui::Frame::NONE

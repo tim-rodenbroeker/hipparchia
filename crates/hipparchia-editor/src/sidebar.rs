@@ -6,7 +6,7 @@
 
 use crate::library::{BundledExample, BundledTemplate, BUNDLED_EXAMPLES, BUNDLED_TEMPLATES};
 use crate::plugin::{CommandSpec, EditorPlugin, KeybindingSpec, PaneSlot, PaneSpec, PluginRegistry};
-use crate::theme::{pane_header, thin_hrule, MonoPalette};
+use crate::theme::{thin_hrule, MonoPalette};
 use eframe::egui::{self, Key, Margin, RichText, ScrollArea, Sense, TextEdit};
 use std::path::{Path, PathBuf};
 
@@ -244,13 +244,6 @@ pub fn show_explorer(
                 ],
                 palette.rule(),
             );
-
-            let hdr_resp = pane_header(ui, palette, "[1: EXPLORER]", focused, |ui, fg| {
-                ui.label(RichText::new("j/k Enter d").color(fg).small());
-            });
-            if hdr_resp.clicked() && action.is_none() {
-                action = Some(SidebarAction::FocusExplorer);
-            }
 
             // Compact plain filter row
             egui::Frame::NONE
