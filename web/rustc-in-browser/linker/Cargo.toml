@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "hipparchia-riwl-wasm"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "In-browser wasm32 static linker for Hipparchia sketches, adapted from riwl (AngelOnFira/rust@riw-wasm20)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasmparser = "0.248"
+anyhow = "1.0"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

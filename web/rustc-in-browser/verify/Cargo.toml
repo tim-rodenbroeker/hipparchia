@@ -1,0 +1,11 @@
+[workspace]
+
+[package]
+name = "hipparchia-browser-rustc-verify"
+version = "0.1.0"
+edition = "2021"
+description = "Verifies browser-compiled Hipparchia .wasm sketches against desktop-compiled builds via hipparchia-host"
+
+[dependencies]
+hipparchia-host = { path = "../../../crates/hipparchia-host" }
+image = "0.25"

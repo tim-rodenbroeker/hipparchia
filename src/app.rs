@@ -5,14 +5,15 @@
 
 use std::sync::Arc;
 
+use hipparchia_core::renderer::{install_error_handler, Offscreen, Renderer};
+use hipparchia_core::{dither, sketch_name, Context, GifMode, Sketch, MAX_SIZE};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
-use crate::renderer::{Blit, Offscreen, Renderer};
-use crate::{Context, Sketch, MAX_SIZE};
+use crate::blit::Blit;
 
 /// Run the sketch in a window. The window stays open until closed; if the
 /// sketch called `save_gif`/`save_gif_to` in `setup`, the GIF is written in
@@ -25,11 +26,9 @@ pub fn run_window<S: Sketch + 'static>(mut sketch: S) {
 
     // setup runs before the window exists, so size()/zoom()/save_gif() apply
     let mut h = Context::new(MAX_SIZE, MAX_SIZE);
-    h.sketch_name = crate::sketch_name::<S>();
+    h.set_sketch_name(sketch_name::<S>());
     sketch.setup(&mut h);
-    if let Some((cw, ch)) = h.take_pending_size() {
-        h.set_canvas(cw, ch);
-    }
+    h.apply_pending_size();
 
     let mut app = App {
         sketch,
@@ -97,7 +96,7 @@ impl<S: Sketch> App<S> {
             trace: wgpu::Trace::Off,
         }))
         .expect("failed to create device");
-        crate::renderer::install_error_handler(&device);
+        install_error_handler(&device);
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -121,7 +120,7 @@ impl<S: Sketch> App<S> {
 
         self.scene = Some(Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm));
         self.blit = Some(Blit::new(&device, format));
-        self.offscreen = Some(Offscreen::new(&device, self.h.canvas));
+        self.offscreen = Some(Offscreen::new(&device, self.h.canvas()));
         self.config = Some(config);
         // let the context upload image textures lazily (image/image_size)
         self.h.set_gpu(device.clone(), queue.clone());
@@ -151,12 +150,12 @@ impl<S: Sketch> App<S> {
         self.h.check_duration();
         self.sketch.draw(&mut self.h);
         let (clear, fills, strokes, image_draws) = self.h.take_commands();
-        let (cw, ch) = self.h.canvas;
+        let (cw, ch) = self.h.canvas();
         // record this frame if a recording is active and its mode allows it:
         // EveryFrame records always, OnKey only after an "s" key press
         let recording = self.h.is_recording_gif()
             && match self.h.gif_mode() {
-                Some(crate::gif::GifMode::OnKey) => self.h.take_gif_frame_request(),
+                Some(GifMode::OnKey) => self.h.take_gif_frame_request(),
                 _ => true,
             };
 
@@ -172,14 +171,25 @@ impl<S: Sketch> App<S> {
         };
         let surface_view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let dither_cfg = self.h.dither;
+        let dither_cfg = self.h.dither_config();
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("hipparchia-frame-encoder"),
         });
         // 1) scene at canvas size into the offscreen target (this is what the
         //    GIF records — unaffected by zoom)
-        scene.render(device, queue, &mut encoder, &offscreen.view, (cw, ch), clear, &fills, &strokes, &image_draws, &self.h.images);
+        scene.render(
+            device,
+            queue,
+            &mut encoder,
+            &offscreen.view,
+            (cw, ch),
+            clear,
+            &fills,
+            &strokes,
+            &image_draws,
+            self.h.images(),
+        );
 
         if let Some((algo, colors)) = dither_cfg {
             // dithering is post-processing: scene + readback copy first, dither
@@ -197,7 +207,7 @@ impl<S: Sketch> App<S> {
                     return;
                 }
             };
-            crate::dither::apply(&mut rgba, cw, ch, algo, colors);
+            dither::apply(&mut rgba, cw, ch, algo, colors);
 
             // write back into the canvas texture (rows padded to 256 bytes)
             let bpr = offscreen.bytes_per_row as usize;
@@ -293,7 +303,7 @@ impl<S: Sketch> ApplicationHandler for App<S> {
             }
             WindowEvent::RedrawRequested => {
                 self.render_frame();
-                if self.h.should_exit {
+                if self.h.should_exit() {
                     event_loop.exit();
                 }
             }

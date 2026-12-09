@@ -1,0 +1,7 @@
+# Large binary build outputs and downloaded toolchain caches are built by
+# scripts/build-artifacts.sh and must never be committed to git.
+dist/
+cache/
+linker/target/
+verify/target/
+.DS_Store

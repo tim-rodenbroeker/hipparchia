@@ -1,0 +1,728 @@
+//! **hipparchia-wasm** — `wasm-bindgen` bindings encapsulating
+//! [`hipparchia_core`] for browser hosts.
+//!
+//! Exposes [`HipparchiaCore`] (the full Hipparchia drawing context, WebGPU
+//! offscreen rendering with automatic CPU raster fallback, post-process
+//! dithering, and in-memory image registration) and [`GifRecorder`] (in-memory
+//! GIF89a encoding) with generated TypeScript type definitions.
+//!
+//! Designed as the browser-side core runtime behind a TypeScript glue layer
+//! that links compiled Rust sketch `.wasm` modules (built against
+//! `hipparchia-sketch`) to these core functions via the `"hipparchia"` wasm
+//! import namespace.
+
+use hipparchia_core::renderer::{
+    create_device_async, render_to_rgba_cpu, Offscreen, Renderer,
+};
+use hipparchia_core::{dither, Context, MemoryGifEncoder, GRAY_LEVELS, MAX_SIZE};
+use wasm_bindgen::prelude::*;
+
+/// Maximum canvas width and height in pixels (`128`).
+#[wasm_bindgen]
+pub fn max_size() -> u32 {
+    MAX_SIZE
+}
+
+/// Number of gray levels (`128`: `0` = black ..= `127` = white).
+#[wasm_bindgen]
+pub fn gray_levels() -> u8 {
+    GRAY_LEVELS
+}
+
+/// Sine of `x` degrees (Processing/Hipparchia convention).
+#[wasm_bindgen]
+pub fn sin_deg(x: f32) -> f32 {
+    hipparchia_core::sin(x)
+}
+
+/// Cosine of `x` degrees.
+#[wasm_bindgen]
+pub fn cos_deg(x: f32) -> f32 {
+    hipparchia_core::cos(x)
+}
+
+/// Tangent of `x` degrees.
+#[wasm_bindgen]
+pub fn tan_deg(x: f32) -> f32 {
+    hipparchia_core::tan(x)
+}
+
+/// Linearly remap `value` from `[from_min, from_max]` into `[to_min, to_max]`.
+#[wasm_bindgen]
+pub fn map_range(value: f32, from_min: f32, from_max: f32, to_min: f32, to_max: f32) -> f32 {
+    hipparchia_core::map(value, from_min, from_max, to_min, to_max)
+}
+
+/// Return a fresh non-zero 64-bit PRNG seed for initializing a guest sketch's
+/// `hp_random_seed` import.
+#[wasm_bindgen]
+pub fn next_random_seed() -> u64 {
+    hipparchia_core::next_seed()
+}
+
+/// Stroke cap style (matches `hipparchia_core::StrokeCap`).
+#[wasm_bindgen]
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrokeCap {
+    Rect = 0,
+}
+
+/// Spot highlight colors (matches `hipparchia_core::HighlightColor`).
+#[wasm_bindgen]
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HighlightColor {
+    Red = 0,
+    Green = 1,
+    Blue = 2,
+    Yellow = 3,
+    Magenta = 4,
+    Cyan = 5,
+}
+
+impl From<HighlightColor> for hipparchia_core::HighlightColor {
+    fn from(c: HighlightColor) -> Self {
+        match c {
+            HighlightColor::Red => Self::Red,
+            HighlightColor::Green => Self::Green,
+            HighlightColor::Blue => Self::Blue,
+            HighlightColor::Yellow => Self::Yellow,
+            HighlightColor::Magenta => Self::Magenta,
+            HighlightColor::Cyan => Self::Cyan,
+        }
+    }
+}
+
+/// Post-process dithering algorithm (matches `hipparchia_core::DitherAlgorithm`).
+#[wasm_bindgen]
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DitherAlgorithm {
+    Floyd = 0,
+    Bayer = 1,
+}
+
+impl From<DitherAlgorithm> for hipparchia_core::DitherAlgorithm {
+    fn from(a: DitherAlgorithm) -> Self {
+        match a {
+            DitherAlgorithm::Floyd => Self::Floyd,
+            DitherAlgorithm::Bayer => Self::Bayer,
+        }
+    }
+}
+
+/// GIF capture mode (matches `hipparchia_core::GifMode`).
+#[wasm_bindgen]
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GifMode {
+    EveryFrame = 0,
+    OnKey = 1,
+}
+
+impl From<GifMode> for hipparchia_core::GifMode {
+    fn from(m: GifMode) -> Self {
+        match m {
+            GifMode::EveryFrame => Self::EveryFrame,
+            GifMode::OnKey => Self::OnKey,
+        }
+    }
+}
+
+impl From<hipparchia_core::GifMode> for GifMode {
+    fn from(m: hipparchia_core::GifMode) -> Self {
+        match m {
+            hipparchia_core::GifMode::EveryFrame => Self::EveryFrame,
+            hipparchia_core::GifMode::OnKey => Self::OnKey,
+        }
+    }
+}
+
+/// Rectangle coordinate mode (matches `hipparchia_core::RectMode`).
+#[wasm_bindgen]
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RectMode {
+    Corner = 0,
+    Corners = 1,
+    Center = 2,
+    Radius = 3,
+}
+
+impl From<RectMode> for hipparchia_core::RectMode {
+    fn from(m: RectMode) -> Self {
+        match m {
+            RectMode::Corner => Self::Corner,
+            RectMode::Corners => Self::Corners,
+            RectMode::Center => Self::Center,
+            RectMode::Radius => Self::Radius,
+        }
+    }
+}
+
+/// Ellipse coordinate mode (matches `hipparchia_core::EllipseMode`).
+#[wasm_bindgen]
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EllipseMode {
+    Center = 0,
+    Radius = 1,
+    Corner = 2,
+    Corners = 3,
+}
+
+impl From<EllipseMode> for hipparchia_core::EllipseMode {
+    fn from(m: EllipseMode) -> Self {
+        match m {
+            EllipseMode::Center => Self::Center,
+            EllipseMode::Radius => Self::Radius,
+            EllipseMode::Corner => Self::Corner,
+            EllipseMode::Corners => Self::Corners,
+        }
+    }
+}
+
+struct GpuBackend {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    renderer: Renderer,
+    offscreen: Option<Offscreen>,
+}
+
+/// Browser-side Hipparchia core runtime holding the drawing [`Context`],
+/// optional WebGPU device/pipeline (with automatic CPU raster fallback), and
+/// the most recently rendered RGBA8 frame buffer.
+#[wasm_bindgen]
+pub struct HipparchiaCore {
+    ctx: Context,
+    gpu: Option<GpuBackend>,
+    last_rgba: Vec<u8>,
+    last_width: u32,
+    last_height: u32,
+}
+
+fn new_browser_context(width: u32, height: u32) -> Context {
+    let mut ctx = Context::new(width, height);
+    ctx.set_gif_io_enabled(false);
+    ctx.enable_log_capture();
+    ctx
+}
+
+#[wasm_bindgen]
+impl HipparchiaCore {
+    /// Create a core runtime initialized with the synchronous CPU rasterizer.
+    #[wasm_bindgen(constructor)]
+    pub fn new(width: u32, height: u32) -> Self {
+        let ctx = new_browser_context(width, height);
+        let (cw, ch) = ctx.canvas();
+        Self {
+            ctx,
+            gpu: None,
+            last_rgba: vec![0u8; (cw * ch * 4) as usize],
+            last_width: cw,
+            last_height: ch,
+        }
+    }
+
+    /// Asynchronously create a core runtime. When `prefer_webgpu` is `true`,
+    /// initializes `wgpu` on browser WebGPU (`navigator.gpu`) and falls back
+    /// transparently to the CPU rasterizer if WebGPU is unavailable.
+    pub async fn create(width: u32, height: u32, prefer_webgpu: bool) -> Self {
+        let mut core = Self::new(width, height);
+        if prefer_webgpu {
+            if let Ok((device, queue)) = create_device_async().await {
+                let renderer = Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+                core.ctx.set_gpu(device.clone(), queue.clone());
+                core.gpu = Some(GpuBackend {
+                    device,
+                    queue,
+                    renderer,
+                    offscreen: None,
+                });
+            }
+        }
+        core
+    }
+
+    /// Active rasterization backend: `"webgpu"` or `"cpu"`.
+    pub fn backend_name(&self) -> String {
+        if self.gpu.is_some() {
+            "webgpu".to_string()
+        } else {
+            "cpu".to_string()
+        }
+    }
+
+    /// Whether the active rasterization backend is WebGPU.
+    pub fn is_webgpu(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    /// Reset all sketch drawing state (preserving any initialized WebGPU device).
+    pub fn reset(&mut self, width: u32, height: u32) {
+        let mut ctx = new_browser_context(width, height);
+        if let Some(gpu) = &self.gpu {
+            ctx.set_gpu(gpu.device.clone(), gpu.queue.clone());
+        }
+        let (cw, ch) = ctx.canvas();
+        self.ctx = ctx;
+        self.last_width = cw;
+        self.last_height = ch;
+        self.last_rgba = vec![0u8; (cw * ch * 4) as usize];
+        if let Some(gpu) = &mut self.gpu {
+            gpu.offscreen = None;
+        }
+    }
+
+    // --- Context state queries ---
+
+    pub fn width(&self) -> u32 {
+        self.ctx.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.ctx.height
+    }
+
+    pub fn frame_count(&self) -> u64 {
+        self.ctx.frame_count
+    }
+
+    pub fn mouse_x(&self) -> f32 {
+        self.ctx.mouse_x
+    }
+
+    pub fn mouse_y(&self) -> f32 {
+        self.ctx.mouse_y
+    }
+
+    pub fn mouse_pressed(&self) -> bool {
+        self.ctx.mouse_pressed
+    }
+
+    pub fn set_mouse(&mut self, x: f32, y: f32, pressed: bool) {
+        self.ctx.mouse_x = x;
+        self.ctx.mouse_y = y;
+        self.ctx.mouse_pressed = pressed;
+    }
+
+    pub fn zoom_factor(&self) -> f32 {
+        self.ctx.zoom_factor()
+    }
+
+    pub fn should_exit(&self) -> bool {
+        self.ctx.should_exit()
+    }
+
+    pub fn duration(&self) -> Option<u64> {
+        self.ctx.duration()
+    }
+
+    pub fn is_recording_gif(&self) -> bool {
+        self.ctx.is_recording_gif()
+    }
+
+    pub fn requested_gif_fps(&self) -> Option<u16> {
+        self.ctx.requested_gif().map(|g| g.fps)
+    }
+
+    pub fn requested_gif_frames(&self) -> Option<u64> {
+        self.ctx.requested_gif().map(|g| g.frames)
+    }
+
+    pub fn requested_gif_mode(&self) -> Option<GifMode> {
+        self.ctx.requested_gif().map(|g| g.mode.into())
+    }
+
+    pub fn take_logs(&mut self) -> Vec<String> {
+        self.ctx.take_logs()
+    }
+
+    pub fn set_sketch_name(&mut self, name: &str) {
+        self.ctx.set_sketch_name(name);
+    }
+
+    // --- Lifecycle & canvas config ---
+
+    pub fn exit(&mut self) {
+        self.ctx.exit();
+    }
+
+    pub fn println(&mut self, msg: &str) {
+        self.ctx.println(msg);
+    }
+
+    pub fn dur(&mut self, frames: u64) {
+        self.ctx.dur(frames);
+    }
+
+    pub fn size(&mut self, w: u32, h: u32) {
+        self.ctx.size(w, h);
+    }
+
+    pub fn apply_pending_size(&mut self) {
+        self.ctx.apply_pending_size();
+        let (cw, ch) = self.ctx.canvas();
+        if (cw, ch) != (self.last_width, self.last_height) {
+            self.last_width = cw;
+            self.last_height = ch;
+            self.last_rgba = vec![0u8; (cw * ch * 4) as usize];
+            if let Some(gpu) = &mut self.gpu {
+                gpu.offscreen = None;
+            }
+        }
+    }
+
+    pub fn zoom(&mut self, factor: f32) {
+        if factor.is_finite() {
+            self.ctx.zoom(factor);
+        }
+    }
+
+    // --- Color / fill / stroke ---
+
+    pub fn background(&mut self, gray: u8) {
+        self.ctx.background(gray);
+    }
+
+    pub fn fill(&mut self, gray: u8) {
+        self.ctx.fill(gray);
+    }
+
+    pub fn highlight(&mut self, color: HighlightColor) {
+        self.ctx.highlight(color.into());
+    }
+
+    pub fn highlight_raw(&mut self, color: u32) {
+        if let Some(hc) = hipparchia_core::HighlightColor::from_u32(color) {
+            self.ctx.highlight(hc);
+        }
+    }
+
+    pub fn no_fill(&mut self) {
+        self.ctx.no_fill();
+    }
+
+    pub fn stroke(&mut self, gray: u8) {
+        self.ctx.stroke(gray);
+    }
+
+    pub fn stroke_weight(&mut self, w: f32) {
+        if w.is_finite() {
+            self.ctx.stroke_weight(w);
+        }
+    }
+
+    pub fn stroke_cap(&mut self, cap: StrokeCap) {
+        let _ = cap;
+        self.ctx.stroke_cap(hipparchia_core::StrokeCap::Rect);
+    }
+
+    pub fn stroke_cap_raw(&mut self, cap: u32) {
+        if cap == hipparchia_core::StrokeCap::Rect as u32 {
+            self.ctx.stroke_cap(hipparchia_core::StrokeCap::Rect);
+        }
+    }
+
+    pub fn no_stroke(&mut self) {
+        self.ctx.no_stroke();
+    }
+
+    // --- Shapes ---
+
+    pub fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32) {
+        self.ctx.line(x1, y1, x2, y2);
+    }
+
+    pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        self.ctx.rect(x, y, w, h);
+    }
+
+    pub fn square(&mut self, x: f32, y: f32, extent: f32) {
+        self.ctx.square(x, y, extent);
+    }
+
+    pub fn circle(&mut self, x: f32, y: f32, d: f32) {
+        self.ctx.circle(x, y, d);
+    }
+
+    pub fn ellipse(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        self.ctx.ellipse(x, y, w, h);
+    }
+
+    // --- Drawing modes ---
+
+    pub fn rect_mode(&mut self, mode: RectMode) {
+        self.ctx.rect_mode(mode.into());
+    }
+
+    pub fn rect_mode_raw(&mut self, mode: u32) {
+        if let Some(m) = hipparchia_core::RectMode::from_u32(mode) {
+            self.ctx.rect_mode(m);
+        }
+    }
+
+    pub fn ellipse_mode(&mut self, mode: EllipseMode) {
+        self.ctx.ellipse_mode(mode.into());
+    }
+
+    pub fn ellipse_mode_raw(&mut self, mode: u32) {
+        if let Some(m) = hipparchia_core::EllipseMode::from_u32(mode) {
+            self.ctx.ellipse_mode(m);
+        }
+    }
+
+    // --- Transform stack ---
+
+    pub fn push(&mut self) {
+        self.ctx.push();
+    }
+
+    pub fn pop(&mut self) {
+        self.ctx.pop();
+    }
+
+    pub fn translate(&mut self, x: f32, y: f32) {
+        self.ctx.translate(x, y);
+    }
+
+    pub fn rotate(&mut self, angle: f32) {
+        self.ctx.rotate(angle);
+    }
+
+    pub fn scale(&mut self, x: f32, y: f32) {
+        self.ctx.scale(x, y);
+    }
+
+    pub fn scale_uniform(&mut self, s: f32) {
+        self.ctx.scale_uniform(s);
+    }
+
+    // --- Dither & GIF config ---
+
+    pub fn dither(&mut self, algorithm: DitherAlgorithm, colors: u8) {
+        self.ctx.dither(algorithm.into(), colors);
+    }
+
+    pub fn dither_raw(&mut self, algorithm: u32, colors: u32) {
+        if let Some(algo) = hipparchia_core::DitherAlgorithm::from_u32(algorithm) {
+            self.ctx.dither(algo, colors.min(u8::MAX as u32) as u8);
+        }
+    }
+
+    pub fn save_gif(&mut self, fps: u16, frames: u64, mode: GifMode) {
+        self.ctx.save_gif(fps, frames, mode.into());
+    }
+
+    pub fn save_gif_raw(&mut self, fps: u32, frames: u64, mode: u32) {
+        let mode = hipparchia_core::GifMode::from_u32(mode)
+            .unwrap_or(hipparchia_core::GifMode::EveryFrame);
+        self.ctx
+            .save_gif(fps.min(u16::MAX as u32) as u16, frames, mode);
+    }
+
+    pub fn save_gif_to_raw(&mut self, path: &str, fps: u32, frames: u64, mode: u32) -> i32 {
+        let mode = hipparchia_core::GifMode::from_u32(mode)
+            .unwrap_or(hipparchia_core::GifMode::EveryFrame);
+        let res = self
+            .ctx
+            .save_gif_to(path, fps.min(u16::MAX as u32) as u16, frames, mode);
+        if res.is_ok() {
+            0
+        } else {
+            -1
+        }
+    }
+
+    // --- Images (registered in memory from fetched bytes) ---
+
+    /// Register encoded image bytes (PNG, JPEG, GIF, WebP, BMP) under `path` so
+    /// sketches calling `h.image(path, ...)` or `h.image_size(path, ...)` work
+    /// in the browser without a filesystem. Returns `[width, height]`.
+    pub fn register_image(&mut self, path: &str, bytes: &[u8]) -> Result<Vec<u32>, JsValue> {
+        let (w, h) = self
+            .ctx
+            .register_image_bytes(path, bytes)
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(vec![w, h])
+    }
+
+    pub fn image(&mut self, path: &str, x: f32, y: f32) {
+        self.ctx.image(path, x, y);
+    }
+
+    pub fn image_size(&mut self, path: &str, x: f32, y: f32, w: f32, h: f32) {
+        self.ctx.image_size(path, x, y, w, h);
+    }
+
+    // --- Frame progression & rendering ---
+
+    /// Advance the frame counter (`frame_count += 1`) and check `dur()`.
+    /// Call immediately before invoking the sketch's `hp_draw()`.
+    pub fn begin_frame(&mut self) {
+        self.ctx.frame_count += 1;
+        self.ctx.check_duration();
+    }
+
+    /// Consume recorded frame geometry, render to tightly packed RGBA8 using
+    /// WebGPU (if available) or the CPU raster fallback, apply post-process
+    /// dithering if enabled, and return the frame bytes.
+    pub async fn render_frame(&mut self) -> Result<Vec<u8>, JsValue> {
+        let (cw, ch) = self.ctx.canvas();
+        let dither_cfg = self.ctx.dither_config();
+        let (clear, fills, strokes, image_draws) = self.ctx.take_commands();
+
+        let mut rgba = if let Some(gpu) = &mut self.gpu {
+            let needs_new = gpu
+                .offscreen
+                .as_ref()
+                .map(|o| o.size() != (cw, ch))
+                .unwrap_or(true);
+            if needs_new {
+                gpu.offscreen = Some(Offscreen::new(&gpu.device, (cw, ch)));
+            }
+            let offscreen = gpu.offscreen.as_ref().unwrap();
+            let mut encoder =
+                gpu.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("hipparchia-wasm-encoder"),
+                    });
+            gpu.renderer.render(
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                &offscreen.view,
+                (cw, ch),
+                clear,
+                &fills,
+                &strokes,
+                &image_draws,
+                self.ctx.images(),
+            );
+            offscreen.encode_copy(&mut encoder);
+            gpu.queue.submit([encoder.finish()]);
+            offscreen
+                .map_readback_async(&gpu.device)
+                .await
+                .map_err(|e| JsValue::from_str(&e))?
+        } else {
+            render_to_rgba_cpu(
+                (cw, ch),
+                clear,
+                &fills,
+                &strokes,
+                &image_draws,
+                self.ctx.images(),
+            )
+        };
+
+        if let Some((algo, colors)) = dither_cfg {
+            dither::apply(&mut rgba, cw, ch, algo, colors);
+        }
+
+        self.last_width = cw;
+        self.last_height = ch;
+        self.last_rgba = rgba.clone();
+        Ok(rgba)
+    }
+
+    /// Synchronous CPU rasterization of the current frame (works regardless of
+    /// whether WebGPU was initialized).
+    pub fn render_frame_cpu(&mut self) -> Vec<u8> {
+        let (cw, ch) = self.ctx.canvas();
+        let dither_cfg = self.ctx.dither_config();
+        let (clear, fills, strokes, image_draws) = self.ctx.take_commands();
+
+        let mut rgba = render_to_rgba_cpu(
+            (cw, ch),
+            clear,
+            &fills,
+            &strokes,
+            &image_draws,
+            self.ctx.images(),
+        );
+        if let Some((algo, colors)) = dither_cfg {
+            dither::apply(&mut rgba, cw, ch, algo, colors);
+        }
+
+        self.last_width = cw;
+        self.last_height = ch;
+        self.last_rgba = rgba.clone();
+        rgba
+    }
+
+    /// Copy of the most recently rendered RGBA8 frame buffer.
+    pub fn last_frame_rgba(&self) -> Vec<u8> {
+        self.last_rgba.clone()
+    }
+}
+
+/// In-memory animated GIF89a encoder exposed to JS/TS.
+#[wasm_bindgen]
+pub struct GifRecorder {
+    encoder: Option<MemoryGifEncoder>,
+}
+
+#[wasm_bindgen]
+impl GifRecorder {
+    #[wasm_bindgen(constructor)]
+    pub fn new(width: u32, height: u32, fps: u16) -> Result<GifRecorder, JsValue> {
+        let encoder = MemoryGifEncoder::new(width, height, fps)
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(GifRecorder {
+            encoder: Some(encoder),
+        })
+    }
+
+    /// Append one tightly packed RGBA8 frame (`width * height * 4` bytes).
+    pub fn add_frame(&mut self, rgba: &[u8]) -> Result<(), JsValue> {
+        let enc = self
+            .encoder
+            .as_mut()
+            .ok_or_else(|| JsValue::from_str("GIF recorder already finished"))?;
+        enc.add_frame(rgba).map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Finalize the GIF stream and return the complete GIF89a bytes.
+    pub fn finish(&mut self) -> Result<Vec<u8>, JsValue> {
+        let enc = self
+            .encoder
+            .take()
+            .ok_or_else(|| JsValue::from_str("GIF recorder already finished"))?;
+        enc.finish().map_err(|e| JsValue::from_str(&e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_core_renders_highlight_and_shapes() {
+        let mut core = HipparchiaCore::new(32, 32);
+        assert_eq!(core.backend_name(), "cpu");
+        core.begin_frame();
+        core.background(0);
+        core.no_stroke();
+        core.highlight(HighlightColor::Green);
+        core.rect(8.0, 8.0, 16.0, 16.0);
+        let rgba = core.render_frame_cpu();
+        assert_eq!(rgba.len(), 32 * 32 * 4);
+        let center = (16 * 32 + 16) * 4;
+        assert_eq!(&rgba[center..center + 4], &[0, 255, 0, 255]);
+        assert_eq!(&rgba[0..4], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn core_captures_logs_and_gif_config() {
+        let mut core = HipparchiaCore::new(128, 128);
+        core.println("hello from browser");
+        core.save_gif(15, 30, GifMode::EveryFrame);
+        assert_eq!(core.take_logs(), vec!["hello from browser".to_string()]);
+        assert_eq!(core.requested_gif_fps(), Some(15));
+        assert_eq!(core.requested_gif_frames(), Some(30));
+        assert_eq!(core.requested_gif_mode(), Some(GifMode::EveryFrame));
+        assert!(!core.is_recording_gif());
+    }
+}

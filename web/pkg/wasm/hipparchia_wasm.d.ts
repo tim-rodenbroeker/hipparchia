@@ -1,0 +1,340 @@
+/* tslint:disable */
+/* eslint-disable */
+
+/**
+ * Post-process dithering algorithm (matches `hipparchia_core::DitherAlgorithm`).
+ */
+export enum DitherAlgorithm {
+    Floyd = 0,
+    Bayer = 1,
+}
+
+/**
+ * Ellipse coordinate mode (matches `hipparchia_core::EllipseMode`).
+ */
+export enum EllipseMode {
+    Center = 0,
+    Radius = 1,
+    Corner = 2,
+    Corners = 3,
+}
+
+/**
+ * GIF capture mode (matches `hipparchia_core::GifMode`).
+ */
+export enum GifMode {
+    EveryFrame = 0,
+    OnKey = 1,
+}
+
+/**
+ * In-memory animated GIF89a encoder exposed to JS/TS.
+ */
+export class GifRecorder {
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * Append one tightly packed RGBA8 frame (`width * height * 4` bytes).
+     */
+    add_frame(rgba: Uint8Array | number[]): void;
+    /**
+     * Finalize the GIF stream and return the complete GIF89a bytes.
+     */
+    finish(): Uint8Array;
+    constructor(width: number, height: number, fps: number);
+}
+
+/**
+ * Spot highlight colors (matches `hipparchia_core::HighlightColor`).
+ */
+export enum HighlightColor {
+    Red = 0,
+    Green = 1,
+    Blue = 2,
+    Yellow = 3,
+    Magenta = 4,
+    Cyan = 5,
+}
+
+/**
+ * Browser-side Hipparchia core runtime holding the drawing [`Context`],
+ * optional WebGPU device/pipeline (with automatic CPU raster fallback), and
+ * the most recently rendered RGBA8 frame buffer.
+ */
+export class HipparchiaCore {
+    free(): void;
+    [Symbol.dispose](): void;
+    apply_pending_size(): void;
+    /**
+     * Active rasterization backend: `"webgpu"` or `"cpu"`.
+     */
+    backend_name(): string;
+    background(gray: number): void;
+    /**
+     * Advance the frame counter (`frame_count += 1`) and check `dur()`.
+     * Call immediately before invoking the sketch's `hp_draw()`.
+     */
+    begin_frame(): void;
+    circle(x: number, y: number, d: number): void;
+    /**
+     * Asynchronously create a core runtime. When `prefer_webgpu` is `true`,
+     * initializes `wgpu` on browser WebGPU (`navigator.gpu`) and falls back
+     * transparently to the CPU rasterizer if WebGPU is unavailable.
+     */
+    static create(width: number, height: number, prefer_webgpu: boolean): Promise<HipparchiaCore>;
+    dither(algorithm: DitherAlgorithm, colors: number): void;
+    dither_raw(algorithm: number, colors: number): void;
+    dur(frames: bigint): void;
+    duration(): bigint | undefined;
+    ellipse(x: number, y: number, w: number, h: number): void;
+    ellipse_mode(mode: EllipseMode): void;
+    ellipse_mode_raw(mode: number): void;
+    exit(): void;
+    fill(gray: number): void;
+    frame_count(): bigint;
+    height(): number;
+    highlight(color: HighlightColor): void;
+    highlight_raw(color: number): void;
+    image(path: string, x: number, y: number): void;
+    image_size(path: string, x: number, y: number, w: number, h: number): void;
+    is_recording_gif(): boolean;
+    /**
+     * Whether the active rasterization backend is WebGPU.
+     */
+    is_webgpu(): boolean;
+    /**
+     * Copy of the most recently rendered RGBA8 frame buffer.
+     */
+    last_frame_rgba(): Uint8Array;
+    line(x1: number, y1: number, x2: number, y2: number): void;
+    mouse_pressed(): boolean;
+    mouse_x(): number;
+    mouse_y(): number;
+    /**
+     * Create a core runtime initialized with the synchronous CPU rasterizer.
+     */
+    constructor(width: number, height: number);
+    no_fill(): void;
+    no_stroke(): void;
+    pop(): void;
+    println(msg: string): void;
+    push(): void;
+    rect(x: number, y: number, w: number, h: number): void;
+    rect_mode(mode: RectMode): void;
+    rect_mode_raw(mode: number): void;
+    /**
+     * Register encoded image bytes (PNG, JPEG, GIF, WebP, BMP) under `path` so
+     * sketches calling `h.image(path, ...)` or `h.image_size(path, ...)` work
+     * in the browser without a filesystem. Returns `[width, height]`.
+     */
+    register_image(path: string, bytes: Uint8Array | number[]): Uint32Array;
+    /**
+     * Consume recorded frame geometry, render to tightly packed RGBA8 using
+     * WebGPU (if available) or the CPU raster fallback, apply post-process
+     * dithering if enabled, and return the frame bytes.
+     */
+    render_frame(): Promise<Uint8Array>;
+    /**
+     * Synchronous CPU rasterization of the current frame (works regardless of
+     * whether WebGPU was initialized).
+     */
+    render_frame_cpu(): Uint8Array;
+    requested_gif_fps(): number | undefined;
+    requested_gif_frames(): bigint | undefined;
+    requested_gif_mode(): GifMode | undefined;
+    /**
+     * Reset all sketch drawing state (preserving any initialized WebGPU device).
+     */
+    reset(width: number, height: number): void;
+    rotate(angle: number): void;
+    save_gif(fps: number, frames: bigint, mode: GifMode): void;
+    save_gif_raw(fps: number, frames: bigint, mode: number): void;
+    save_gif_to_raw(path: string, fps: number, frames: bigint, mode: number): number;
+    scale(x: number, y: number): void;
+    scale_uniform(s: number): void;
+    set_mouse(x: number, y: number, pressed: boolean): void;
+    set_sketch_name(name: string): void;
+    should_exit(): boolean;
+    size(w: number, h: number): void;
+    square(x: number, y: number, extent: number): void;
+    stroke(gray: number): void;
+    stroke_cap(cap: StrokeCap): void;
+    stroke_cap_raw(cap: number): void;
+    stroke_weight(w: number): void;
+    take_logs(): string[];
+    translate(x: number, y: number): void;
+    width(): number;
+    zoom(factor: number): void;
+    zoom_factor(): number;
+}
+
+/**
+ * Rectangle coordinate mode (matches `hipparchia_core::RectMode`).
+ */
+export enum RectMode {
+    Corner = 0,
+    Corners = 1,
+    Center = 2,
+    Radius = 3,
+}
+
+/**
+ * Stroke cap style (matches `hipparchia_core::StrokeCap`).
+ */
+export enum StrokeCap {
+    Rect = 0,
+}
+
+/**
+ * Cosine of `x` degrees.
+ */
+export function cos_deg(x: number): number;
+
+/**
+ * Number of gray levels (`128`: `0` = black ..= `127` = white).
+ */
+export function gray_levels(): number;
+
+/**
+ * Linearly remap `value` from `[from_min, from_max]` into `[to_min, to_max]`.
+ */
+export function map_range(value: number, from_min: number, from_max: number, to_min: number, to_max: number): number;
+
+/**
+ * Maximum canvas width and height in pixels (`128`).
+ */
+export function max_size(): number;
+
+/**
+ * Return a fresh non-zero 64-bit PRNG seed for initializing a guest sketch's
+ * `hp_random_seed` import.
+ */
+export function next_random_seed(): bigint;
+
+/**
+ * Sine of `x` degrees (Processing/Hipparchia convention).
+ */
+export function sin_deg(x: number): number;
+
+/**
+ * Tangent of `x` degrees.
+ */
+export function tan_deg(x: number): number;
+
+export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
+
+export interface InitOutput {
+    readonly memory: WebAssembly.Memory;
+    readonly __wbg_gifrecorder_free: (a: number, b: number) => void;
+    readonly __wbg_hipparchiacore_free: (a: number, b: number) => void;
+    readonly cos_deg: (a: number) => number;
+    readonly gifrecorder_add_frame: (a: number, b: number, c: number) => [number, number];
+    readonly gifrecorder_finish: (a: number) => [number, number, number, number];
+    readonly gifrecorder_new: (a: number, b: number, c: number) => [number, number, number];
+    readonly gray_levels: () => number;
+    readonly hipparchiacore_apply_pending_size: (a: number) => void;
+    readonly hipparchiacore_backend_name: (a: number) => [number, number];
+    readonly hipparchiacore_background: (a: number, b: number) => void;
+    readonly hipparchiacore_begin_frame: (a: number) => void;
+    readonly hipparchiacore_circle: (a: number, b: number, c: number, d: number) => void;
+    readonly hipparchiacore_create: (a: number, b: number, c: number) => any;
+    readonly hipparchiacore_dither: (a: number, b: number, c: number) => void;
+    readonly hipparchiacore_dither_raw: (a: number, b: number, c: number) => void;
+    readonly hipparchiacore_dur: (a: number, b: bigint) => void;
+    readonly hipparchiacore_duration: (a: number) => [number, bigint];
+    readonly hipparchiacore_ellipse: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly hipparchiacore_ellipse_mode: (a: number, b: number) => void;
+    readonly hipparchiacore_ellipse_mode_raw: (a: number, b: number) => void;
+    readonly hipparchiacore_exit: (a: number) => void;
+    readonly hipparchiacore_fill: (a: number, b: number) => void;
+    readonly hipparchiacore_frame_count: (a: number) => bigint;
+    readonly hipparchiacore_height: (a: number) => number;
+    readonly hipparchiacore_highlight: (a: number, b: number) => void;
+    readonly hipparchiacore_highlight_raw: (a: number, b: number) => void;
+    readonly hipparchiacore_image: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly hipparchiacore_image_size: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
+    readonly hipparchiacore_is_recording_gif: (a: number) => number;
+    readonly hipparchiacore_is_webgpu: (a: number) => number;
+    readonly hipparchiacore_last_frame_rgba: (a: number) => [number, number];
+    readonly hipparchiacore_line: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly hipparchiacore_mouse_pressed: (a: number) => number;
+    readonly hipparchiacore_mouse_x: (a: number) => number;
+    readonly hipparchiacore_mouse_y: (a: number) => number;
+    readonly hipparchiacore_new: (a: number, b: number) => number;
+    readonly hipparchiacore_no_fill: (a: number) => void;
+    readonly hipparchiacore_no_stroke: (a: number) => void;
+    readonly hipparchiacore_pop: (a: number) => void;
+    readonly hipparchiacore_println: (a: number, b: number, c: number) => void;
+    readonly hipparchiacore_push: (a: number) => void;
+    readonly hipparchiacore_rect: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly hipparchiacore_rect_mode: (a: number, b: number) => void;
+    readonly hipparchiacore_rect_mode_raw: (a: number, b: number) => void;
+    readonly hipparchiacore_register_image: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly hipparchiacore_render_frame: (a: number) => any;
+    readonly hipparchiacore_render_frame_cpu: (a: number) => [number, number];
+    readonly hipparchiacore_requested_gif_fps: (a: number) => number;
+    readonly hipparchiacore_requested_gif_frames: (a: number) => [number, bigint];
+    readonly hipparchiacore_requested_gif_mode: (a: number) => number;
+    readonly hipparchiacore_reset: (a: number, b: number, c: number) => void;
+    readonly hipparchiacore_rotate: (a: number, b: number) => void;
+    readonly hipparchiacore_save_gif: (a: number, b: number, c: bigint, d: number) => void;
+    readonly hipparchiacore_save_gif_raw: (a: number, b: number, c: bigint, d: number) => void;
+    readonly hipparchiacore_save_gif_to_raw: (a: number, b: number, c: number, d: number, e: bigint, f: number) => number;
+    readonly hipparchiacore_scale: (a: number, b: number, c: number) => void;
+    readonly hipparchiacore_scale_uniform: (a: number, b: number) => void;
+    readonly hipparchiacore_set_mouse: (a: number, b: number, c: number, d: number) => void;
+    readonly hipparchiacore_set_sketch_name: (a: number, b: number, c: number) => void;
+    readonly hipparchiacore_should_exit: (a: number) => number;
+    readonly hipparchiacore_size: (a: number, b: number, c: number) => void;
+    readonly hipparchiacore_square: (a: number, b: number, c: number, d: number) => void;
+    readonly hipparchiacore_stroke: (a: number, b: number) => void;
+    readonly hipparchiacore_stroke_cap: (a: number, b: number) => void;
+    readonly hipparchiacore_stroke_cap_raw: (a: number, b: number) => void;
+    readonly hipparchiacore_stroke_weight: (a: number, b: number) => void;
+    readonly hipparchiacore_take_logs: (a: number) => [number, number];
+    readonly hipparchiacore_translate: (a: number, b: number, c: number) => void;
+    readonly hipparchiacore_width: (a: number) => number;
+    readonly hipparchiacore_zoom: (a: number, b: number) => void;
+    readonly hipparchiacore_zoom_factor: (a: number) => number;
+    readonly map_range: (a: number, b: number, c: number, d: number, e: number) => number;
+    readonly max_size: () => number;
+    readonly next_random_seed: () => bigint;
+    readonly sin_deg: (a: number) => number;
+    readonly tan_deg: (a: number) => number;
+    readonly wasm_bindgen__convert__closures_____invoke__h0686e7ec85ff1c3c: (a: number, b: number, c: any, d: any) => void;
+    readonly wasm_bindgen__convert__closures_____invoke__h8e13918b2326bf59: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen__convert__closures_____invoke__hb2b971908ab647c9: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen__convert__closures_____invoke__hb2b971908ab647c9_77: (a: number, b: number, c: any) => void;
+    readonly __wbindgen_malloc: (a: number, b: number) => number;
+    readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
+    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
+    readonly __wbindgen_exn_store: (a: number) => void;
+    readonly __externref_table_alloc: () => number;
+    readonly __wbindgen_externrefs: WebAssembly.Table;
+    readonly __wbindgen_destroy_closure: (a: number, b: number) => void;
+    readonly __externref_table_dealloc: (a: number) => void;
+    readonly __externref_drop_slice: (a: number, b: number) => void;
+    readonly __wbindgen_start: () => void;
+}
+
+export type SyncInitInput = BufferSource | WebAssembly.Module;
+
+/**
+ * Instantiates the given `module`, which can either be bytes or
+ * a precompiled `WebAssembly.Module`.
+ *
+ * @param {{ module: SyncInitInput }} module - Passing `SyncInitInput` directly is deprecated.
+ *
+ * @returns {InitOutput}
+ */
+export function initSync(module: { module: SyncInitInput } | SyncInitInput): InitOutput;
+
+/**
+ * If `module_or_path` is {RequestInfo} or {URL}, makes a request and
+ * for everything else, calls `WebAssembly.instantiate` directly.
+ *
+ * @param {{ module_or_path: InitInput | Promise<InitInput> }} module_or_path - Passing `InitInput` directly is deprecated.
+ *
+ * @returns {Promise<InitOutput>}
+ */
+export default function __wbg_init (module_or_path?: { module_or_path: InitInput | Promise<InitInput> } | InitInput | Promise<InitInput>): Promise<InitOutput>;

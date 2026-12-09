@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Hipparchia Editor
+Comment=Live-reloading desktop editor for Hipparchia creative-coding sketches
+Exec=hipparchia-editor %f
+Icon=hipparchia-editor
+Terminal=false
+Categories=Development;Graphics;
+StartupWMClass=Hipparchia Editor

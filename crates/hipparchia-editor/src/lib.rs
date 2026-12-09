@@ -1,0 +1,17 @@
+pub mod app;
+pub mod code_editor;
+pub mod compiler;
+pub mod diagnostics;
+pub mod gif_export;
+pub mod help;
+pub mod library;
+pub mod output_pane;
+pub mod plugin;
+pub mod runner;
+pub mod settings;
+pub mod sidebar;
+pub mod starter;
+pub mod syntax;
+pub mod theme;
+pub mod toolchain;
+pub mod watcher;

@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Hipparchia — Rust Compiler in the Browser</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f1115;
+      --panel: #171a21;
+      --border: #2a2f3a;
+      --text: #e6e8ee;
+      --muted: #9aa3b2;
+      --accent: #7aa2f7;
+      --ok: #73daca;
+      --err: #f7768e;
+      --warn: #e0af68;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.45;
+      padding: 20px 24px 32px;
+      max-width: 1120px;
+      margin-inline: auto;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 1.35rem;
+      letter-spacing: -0.01em;
+    }
+    .subtitle {
+      color: var(--muted);
+      font-size: 0.85rem;
+      font-family: var(--mono);
+      margin-bottom: 14px;
+    }
+    .pill {
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--muted);
+    }
+    .pill[data-kind="ok"] { color: var(--ok); border-color: #264d47; }
+    .pill[data-kind="err"] { color: var(--err); border-color: #5a2632; }
+    .pill[data-kind="working"] { color: var(--warn); border-color: #544222; }
+    .progress-wrap {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 14px;
+    }
+    .progress-track {
+      height: 6px;
+      background: #232733;
+      border-radius: 999px;
+      overflow: hidden;
+      margin-top: 6px;
+    }
+    .progress-bar {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      transition: width 80ms linear;
+    }
+    .progress-label {
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 10px;
+    }
+    select, button {
+      font-family: var(--sans);
+      font-size: 0.9rem;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      padding: 7px 12px;
+      cursor: pointer;
+    }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #0b0e14;
+      font-weight: 600;
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .spacer { flex: 1; }
+    textarea {
+      width: 100%;
+      min-height: 330px;
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px;
+      font-family: var(--mono);
+      font-size: 0.86rem;
+      line-height: 1.5;
+      resize: vertical;
+      tab-size: 4;
+    }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+      gap: 10px;
+      margin: 14px 0;
+    }
+    .metric {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .metric-label {
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+    }
+    .metric-value {
+      font-family: var(--mono);
+      font-size: 1rem;
+      margin-top: 2px;
+    }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      margin-top: 12px;
+    }
+    .panel-title {
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+    pre {
+      margin: 0;
+      font-family: var(--mono);
+      font-size: 0.82rem;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 240px;
+      overflow: auto;
+    }
+    .verify-ok {
+      font-size: 0.85rem;
+      color: var(--ok);
+      margin-bottom: 6px;
+    }
+    .verify-err {
+      font-size: 0.85rem;
+      color: var(--err);
+    }
+    .verify-calls {
+      font-size: 0.8rem;
+      color: var(--muted);
+      font-family: var(--mono);
+      overflow-x: auto;
+    }
+    .hint {
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Hipparchia — Client-Side Rust Compiler (Experiment)</h1>
+    <span id="status-pill" class="pill" data-kind="idle">Starting...</span>
+  </header>
+  <div id="toolchain-info" class="subtitle">Loading pinned toolchain metadata...</div>
+
+  <div id="progress-wrap" class="progress-wrap">
+    <div id="progress-label" class="progress-label">Initializing worker...</div>
+    <div class="progress-track"><div id="progress-bar" class="progress-bar"></div></div>
+  </div>
+
+  <div class="toolbar">
+    <label for="example-select" class="hint">Example:</label>
+    <select id="example-select"></select>
+    <button id="error-snippet-btn" type="button">Insert Type Error</button>
+    <span class="spacer"></span>
+    <span class="hint">⌘/Ctrl+Enter to compile</span>
+    <button id="compile-btn" class="primary" type="button" disabled>Compile to .wasm</button>
+    <button id="download-btn" type="button" disabled>Download .wasm</button>
+  </div>
+
+  <textarea id="code" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+
+  <div id="metrics-grid" class="metrics">
+    <div class="metric"><div class="metric-label">Total</div><div class="metric-value">—</div></div>
+    <div class="metric"><div class="metric-label">rustc.wasm</div><div class="metric-value">—</div></div>
+    <div class="metric"><div class="metric-label">riwl_wasm link</div><div class="metric-value">—</div></div>
+    <div class="metric"><div class="metric-label">Run type</div><div class="metric-value">—</div></div>
+    <div class="metric"><div class="metric-label">Output .wasm</div><div class="metric-value">—</div></div>
+    <div class="metric"><div class="metric-label">Object .o</div><div class="metric-value">—</div></div>
+  </div>
+
+  <div id="verify-box" class="panel" style="min-height: 44px;">
+    <span class="hint">Compile a sketch to inspect its wasm32-unknown-unknown exports, "hipparchia" imports, and Frame 1 host call trace.</span>
+  </div>
+
+  <div class="panel">
+    <div class="panel-title">Compiler Output / Diagnostics</div>
+    <pre id="diagnostics">Waiting for toolchain initialization...</pre>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+[package]
+name = "hipparchia-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "WebAssembly (wasm-bindgen) bindings for hipparchia-core: WebGPU/CPU rendering, drawing context API, and in-memory GIF encoding for browser hosts"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+hipparchia-core = { path = "../hipparchia-core" }
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+wgpu = "=25.0.2"

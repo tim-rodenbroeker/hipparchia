@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Hipparchia Web Runtime Demo</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <main class="layout">
+      <header class="header">
+        <div>
+          <h1>Hipparchia Web Runtime</h1>
+          <p class="subtitle">
+            <code>hipparchia-core</code> (Wasm + WebGPU / CPU fallback) linking
+            compiled Rust <code>hipparchia-sketch</code> <code>.wasm</code>
+            modules via TypeScript bindings.
+          </p>
+        </div>
+        <div class="badges">
+          <span id="backend-badge" class="badge">backend: …</span>
+          <span id="size-badge" class="badge">128×128</span>
+        </div>
+      </header>
+
+      <section class="controls-bar">
+        <div class="sketch-picker" id="sketch-buttons"></div>
+        <label class="upload-btn">
+          Load .wasm…
+          <input id="wasm-file-input" type="file" accept=".wasm,application/wasm" hidden />
+        </label>
+      </section>
+
+      <section class="workspace">
+        <div class="stage-card">
+          <div class="stage-frame">
+            <canvas id="hipparchia-canvas" width="128" height="128"></canvas>
+          </div>
+          <div class="transport">
+            <button id="btn-play" type="button">Pause</button>
+            <button id="btn-step" type="button">Step</button>
+            <button id="btn-restart" type="button">Restart</button>
+            <label class="inline-select">
+              Zoom
+              <select id="select-zoom">
+                <option value="2">2× (256px)</option>
+                <option value="4" selected>4× (512px)</option>
+                <option value="5">5× (640px)</option>
+              </select>
+            </label>
+            <label class="inline-select">
+              Backend
+              <select id="select-backend">
+                <option value="auto" selected>WebGPU (auto fallback)</option>
+                <option value="cpu">CPU rasterizer</option>
+              </select>
+            </label>
+          </div>
+          <div class="telemetry" id="telemetry">Loading…</div>
+        </div>
+
+        <aside class="side-card">
+          <h2>GIF Export</h2>
+          <p class="hint">
+            Encodes a fresh run from frame 1 in the browser via
+            <code>GifRecorder</code> (128 KB budget).
+          </p>
+          <div class="export-actions">
+            <button id="btn-export-gif" type="button" class="primary">
+              Export GIF
+            </button>
+            <a id="gif-download" class="download-link hidden" download="sketch.gif">
+              Download GIF
+            </a>
+          </div>
+          <div id="export-status" class="export-status"></div>
+          <div id="gif-preview-wrap" class="gif-preview hidden">
+            <img id="gif-preview" alt="Exported Hipparchia GIF preview" />
+          </div>
+
+          <h2>Sketch Info &amp; Logs</h2>
+          <pre id="sketch-log" class="log-box">Ready.</pre>
+        </aside>
+      </section>
+    </main>
+
+    <script type="module" src="./dist/demo.js"></script>
+  </body>
+</html>

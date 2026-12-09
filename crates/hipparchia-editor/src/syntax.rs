@@ -1,0 +1,764 @@
+//! Zero-dependency monochrome Rust syntax highlighter plugin.
+//!
+//! Replaces heavy external grammar packs with a compact, single-pass Rust
+//! tokenizer styled strictly in the permacomputing monochrome palette
+//! (contrast, italics, and underlines). Pure `egui` — web-buildable.
+
+use crate::diagnostics::{CompilerDiagnostic, DiagnosticSeverity};
+use crate::plugin::{CommandSpec, EditorPlugin, KeybindingSpec, PluginRegistry};
+use crate::theme::MonoPalette;
+use eframe::egui::{
+    text::{LayoutJob, TextFormat, TextWrapping},
+    Color32, FontId, Stroke,
+};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+/// Built-in plugin providing monochrome Rust syntax highlighting.
+pub struct SyntaxPlugin;
+
+impl EditorPlugin for SyntaxPlugin {
+    fn id(&self) -> &'static str {
+        "syntax"
+    }
+
+    fn name(&self) -> &'static str {
+        "Rust Syntax Highlighting"
+    }
+
+    fn register(&self, reg: &mut PluginRegistry) {
+        reg.add_command(CommandSpec {
+            name: "toggle-syntax",
+            aliases: &[],
+            usage: "Toggle Rust syntax highlighting",
+            description: "Switch between monochrome Rust token highlighting and plain text",
+            plugin_id: self.id(),
+        });
+        reg.add_keybinding(KeybindingSpec {
+            keys: "Ctrl/Cmd+Shift+H",
+            context: "Global",
+            description: "Toggle syntax highlighting on/off",
+            plugin_id: self.id(),
+        });
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenKind {
+    Plain,
+    Keyword,
+    Type,
+    StringLit,
+    Number,
+    Comment,
+    MacroOrAttr,
+    Punct,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CacheKey {
+    code_hash: u64,
+    code_len: usize,
+    diagnostics_hash: u64,
+    dark_mode: bool,
+    syntax_enabled: bool,
+    highlighted_line: Option<usize>,
+    font_size_bits: u32,
+}
+
+/// Cached Rust syntax highlighter producing a non-wrapping `egui::text::LayoutJob`.
+#[derive(Default)]
+pub struct RustSyntaxHighlighter {
+    last_key: Option<CacheKey>,
+    last_job: Option<LayoutJob>,
+}
+
+impl RustSyntaxHighlighter {
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_job(
+        &mut self,
+        code: &str,
+        diagnostics: &[CompilerDiagnostic],
+        palette: MonoPalette,
+        syntax_enabled: bool,
+        highlighted_line: Option<usize>,
+        font_size: f32,
+    ) -> LayoutJob {
+        let key = CacheKey {
+            code_hash: hash_value(&code),
+            code_len: code.len(),
+            diagnostics_hash: hash_value(&diagnostics),
+            dark_mode: palette.dark_mode,
+            syntax_enabled,
+            highlighted_line,
+            font_size_bits: font_size.to_bits(),
+        };
+
+        if self.last_key.as_ref() == Some(&key) {
+            if let Some(job) = &self.last_job {
+                return job.clone();
+            }
+        }
+
+        let job = build_rust_layout_job(
+            code,
+            diagnostics,
+            palette,
+            syntax_enabled,
+            highlighted_line,
+            font_size,
+        );
+        self.last_key = Some(key);
+        self.last_job = Some(job.clone());
+        job
+    }
+}
+
+/// Builds a non-wrapping monochrome `LayoutJob` preserving the exact source text.
+pub fn build_rust_layout_job(
+    code: &str,
+    diagnostics: &[CompilerDiagnostic],
+    palette: MonoPalette,
+    syntax_enabled: bool,
+    highlighted_line: Option<usize>,
+    font_size: f32,
+) -> LayoutJob {
+    let mut job = LayoutJob {
+        wrap: TextWrapping::no_max_width(),
+        ..Default::default()
+    };
+    let font_id = FontId::monospace(font_size);
+
+    let mut block_comment_depth: usize = 0;
+    let mut offset = 0usize;
+    let mut line_no = 1usize;
+
+    while offset < code.len() {
+        let rest = &code[offset..];
+        let line_len = match rest.find('\n') {
+            Some(pos) => pos + 1,
+            None => rest.len(),
+        };
+        let line = &rest[..line_len];
+        offset += line_len;
+
+        let line_bg = line_background_color(line_no, diagnostics, highlighted_line, palette);
+        let underlines = collect_line_underlines(line_no, diagnostics);
+
+        if !syntax_enabled {
+            let mut col = 1usize;
+            append_token_with_underlines(
+                &mut job,
+                line,
+                &mut col,
+                &font_id,
+                palette.fg,
+                line_bg,
+                false,
+                palette,
+                &underlines,
+            );
+            line_no += 1;
+            continue;
+        }
+
+        let tokens = tokenize_rust_line(line, &mut block_comment_depth);
+        let mut col = 1usize;
+        for (kind, slice) in tokens {
+            let (fg, italics) = style_for_token(kind, palette);
+            if underlines.is_empty() {
+                job.append(
+                    slice,
+                    0.0,
+                    TextFormat {
+                        font_id: font_id.clone(),
+                        color: fg,
+                        background: line_bg,
+                        italics,
+                        ..Default::default()
+                    },
+                );
+                col += slice.chars().count();
+            } else {
+                append_token_with_underlines(
+                    &mut job,
+                    slice,
+                    &mut col,
+                    &font_id,
+                    fg,
+                    line_bg,
+                    italics,
+                    palette,
+                    &underlines,
+                );
+            }
+        }
+
+        line_no += 1;
+    }
+
+    job
+}
+
+fn style_for_token(kind: TokenKind, p: MonoPalette) -> (Color32, bool) {
+    match kind {
+        // Keywords, types & numbers: crisp primary foreground
+        TokenKind::Keyword => (p.fg, false),
+        TokenKind::Type => (p.fg, false),
+        TokenKind::Number => (p.fg, false),
+        // Strings & macros/attributes: primary foreground italic
+        TokenKind::StringLit => (p.fg, true),
+        TokenKind::MacroOrAttr => (p.fg, true),
+        // Identifiers & punctuation: muted gray
+        TokenKind::Plain => (p.muted, false),
+        TokenKind::Punct => (p.muted, false),
+        // Comments: muted gray italic
+        TokenKind::Comment => (p.muted, true),
+    }
+}
+
+fn tokenize_rust_line<'a>(
+    line: &'a str,
+    block_comment_depth: &mut usize,
+) -> Vec<(TokenKind, &'a str)> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+
+    while i < len {
+        // Inside multi-line /* ... */ comment
+        if *block_comment_depth > 0 {
+            let start = i;
+            while i < len {
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    *block_comment_depth += 1;
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    *block_comment_depth -= 1;
+                    i += 2;
+                    if *block_comment_depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += char_len_at(line, i);
+                }
+            }
+            out.push((TokenKind::Comment, &line[start..i]));
+            continue;
+        }
+
+        // Whitespace
+        if bytes[i].is_ascii_whitespace() {
+            let start = i;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            out.push((TokenKind::Plain, &line[start..i]));
+            continue;
+        }
+
+        // Line comment //
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            out.push((TokenKind::Comment, &line[i..]));
+            break;
+        }
+
+        // Block comment /*
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let start = i;
+            *block_comment_depth = 1;
+            i += 2;
+            while i < len && *block_comment_depth > 0 {
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    *block_comment_depth += 1;
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    *block_comment_depth -= 1;
+                    i += 2;
+                } else {
+                    i += char_len_at(line, i);
+                }
+            }
+            out.push((TokenKind::Comment, &line[start..i]));
+            continue;
+        }
+
+        // Attributes #[...] or #![...]
+        if bytes[i] == b'#'
+            && ((i + 1 < len && bytes[i + 1] == b'[')
+                || (i + 2 < len && bytes[i + 1] == b'!' && bytes[i + 2] == b'['))
+        {
+            let start = i;
+            let mut bracket_depth = 0usize;
+            while i < len {
+                match bytes[i] {
+                    b'[' => bracket_depth += 1,
+                    b']' => {
+                        bracket_depth = bracket_depth.saturating_sub(1);
+                        if bracket_depth == 0 {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += char_len_at(line, i);
+            }
+            out.push((TokenKind::MacroOrAttr, &line[start..i]));
+            continue;
+        }
+
+        // String literal "..."
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 1;
+                    i += char_len_at(line, i);
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += char_len_at(line, i);
+                }
+            }
+            out.push((TokenKind::StringLit, &line[start..i]));
+            continue;
+        }
+
+        // Char literal 'a' / '\n' vs lifetime 'a
+        if bytes[i] == b'\'' {
+            let start = i;
+            if let Some(end) = match_char_literal(line, i) {
+                i = end;
+                out.push((TokenKind::StringLit, &line[start..i]));
+                continue;
+            }
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.push((TokenKind::MacroOrAttr, &line[start..i]));
+            continue;
+        }
+
+        // Numbers
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric()
+                    || bytes[i] == b'_'
+                    || (bytes[i] == b'.'
+                        && i + 1 < len
+                        && bytes[i + 1].is_ascii_digit()))
+            {
+                i += 1;
+            }
+            out.push((TokenKind::Number, &line[start..i]));
+            continue;
+        }
+
+        // Identifiers, keywords, types, macros
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &line[start..i];
+            if i < len && bytes[i] == b'!' {
+                i += 1;
+                out.push((TokenKind::MacroOrAttr, &line[start..i]));
+            } else if is_rust_keyword(ident) {
+                out.push((TokenKind::Keyword, ident));
+            } else if is_rust_type(ident) {
+                out.push((TokenKind::Type, ident));
+            } else {
+                out.push((TokenKind::Plain, ident));
+            }
+            continue;
+        }
+
+        // Punctuation / operators
+        let start = i;
+        i += char_len_at(line, i);
+        out.push((TokenKind::Punct, &line[start..i]));
+    }
+
+    out
+}
+
+fn match_char_literal(line: &str, start: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = start + 1;
+    if i >= len {
+        return None;
+    }
+    if bytes[i] == b'\\' {
+        i += 1;
+        if i >= len {
+            return None;
+        }
+        i += char_len_at(line, i);
+        while i < len && bytes[i] != b'\'' && i - start <= 10 {
+            if bytes[i] == b'\n' {
+                return None;
+            }
+            i += char_len_at(line, i);
+        }
+        if i < len && bytes[i] == b'\'' {
+            return Some(i + 1);
+        }
+        None
+    } else {
+        let ch_len = char_len_at(line, i);
+        let after = i + ch_len;
+        if after < len && bytes[after] == b'\'' {
+            Some(after + 1)
+        } else {
+            None
+        }
+    }
+}
+
+fn char_len_at(s: &str, byte_idx: usize) -> usize {
+    s[byte_idx..].chars().next().map_or(1, char::len_utf8)
+}
+
+fn is_rust_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "as" | "async"
+            | "await"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+    )
+}
+
+fn is_rust_type(ident: &str) -> bool {
+    if matches!(
+        ident,
+        "bool"
+            | "char"
+            | "str"
+            | "f32"
+            | "f64"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+    ) {
+        return true;
+    }
+    // PascalCase types / enums (Sketch, Context, GifMode, Option, Vec, etc.)
+    ident
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase())
+        && ident.chars().any(|c| c.is_ascii_lowercase())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_token_with_underlines(
+    job: &mut LayoutJob,
+    text: &str,
+    col_cursor: &mut usize,
+    font_id: &FontId,
+    fg: Color32,
+    line_bg: Color32,
+    italics: bool,
+    palette: MonoPalette,
+    underlines: &[(usize, usize, DiagnosticSeverity)],
+) {
+    let mut chunk_start_byte = 0usize;
+    let mut current_sev: Option<DiagnosticSeverity> = None;
+    let mut has_started = false;
+
+    for (byte_idx, ch) in text.char_indices() {
+        let col = *col_cursor;
+        *col_cursor += 1;
+
+        let sev = if ch == '\n' || ch == '\r' {
+            None
+        } else {
+            strongest_underline_at(col, underlines)
+        };
+
+        if !has_started {
+            has_started = true;
+            current_sev = sev;
+            chunk_start_byte = byte_idx;
+        } else if sev != current_sev {
+            let slice = &text[chunk_start_byte..byte_idx];
+            append_styled_slice(
+                job,
+                slice,
+                font_id,
+                fg,
+                line_bg,
+                italics,
+                palette,
+                current_sev,
+            );
+            chunk_start_byte = byte_idx;
+            current_sev = sev;
+        }
+    }
+
+    if has_started && chunk_start_byte < text.len() {
+        let slice = &text[chunk_start_byte..];
+        append_styled_slice(
+            job,
+            slice,
+            font_id,
+            fg,
+            line_bg,
+            italics,
+            palette,
+            current_sev,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_styled_slice(
+    job: &mut LayoutJob,
+    slice: &str,
+    font_id: &FontId,
+    fg: Color32,
+    line_bg: Color32,
+    italics: bool,
+    palette: MonoPalette,
+    underline_sev: Option<DiagnosticSeverity>,
+) {
+    let underline = match underline_sev {
+        Some(DiagnosticSeverity::Error) => Stroke::new(2.0, palette.fg),
+        Some(DiagnosticSeverity::Warning) => Stroke::new(1.0, palette.muted),
+        _ => Stroke::NONE,
+    };
+    job.append(
+        slice,
+        0.0,
+        TextFormat {
+            font_id: font_id.clone(),
+            color: fg,
+            background: line_bg,
+            italics,
+            underline,
+            ..Default::default()
+        },
+    );
+}
+
+fn strongest_underline_at(
+    col: usize,
+    underlines: &[(usize, usize, DiagnosticSeverity)],
+) -> Option<DiagnosticSeverity> {
+    let mut best: Option<DiagnosticSeverity> = None;
+    for &(start, end, sev) in underlines {
+        let end_eff = end.max(start + 1);
+        if col >= start && col < end_eff {
+            best = Some(match best {
+                Some(prev) => prev.min(sev),
+                None => sev,
+            });
+        }
+    }
+    best
+}
+
+fn collect_line_underlines(
+    line_no: usize,
+    diagnostics: &[CompilerDiagnostic],
+) -> Vec<(usize, usize, DiagnosticSeverity)> {
+    let mut out = Vec::new();
+    for d in diagnostics {
+        if line_no < d.line_start || line_no > d.line_end {
+            continue;
+        }
+        let col_start = if line_no == d.line_start {
+            d.column_start.max(1)
+        } else {
+            1
+        };
+        let col_end = if line_no == d.line_end {
+            d.column_end.max(col_start + 1)
+        } else {
+            usize::MAX
+        };
+        out.push((col_start, col_end, d.severity));
+    }
+    out
+}
+
+fn line_background_color(
+    line_no: usize,
+    diagnostics: &[CompilerDiagnostic],
+    highlighted_line: Option<usize>,
+    palette: MonoPalette,
+) -> Color32 {
+    if highlighted_line == Some(line_no) {
+        return palette.surface;
+    }
+
+    let has_diag = diagnostics.iter().any(|d| {
+        line_no >= d.line_start
+            && line_no <= d.line_end
+            && matches!(
+                d.severity,
+                DiagnosticSeverity::Error | DiagnosticSeverity::Warning
+            )
+    });
+    if has_diag {
+        palette.surface
+    } else {
+        Color32::TRANSPARENT
+    }
+}
+
+fn hash_value<T: Hash>(value: &T) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Converts a 1-based `(line, col)` location into a 0-based Unicode character
+/// offset suitable for `egui::text::CCursor::new`.
+pub fn line_col_to_char_index(code: &str, target_line: usize, target_col: usize) -> usize {
+    let target_line = target_line.max(1);
+    let target_col = target_col.max(1);
+
+    let mut current_line = 1usize;
+    let mut current_col = 1usize;
+    let mut char_idx = 0usize;
+
+    for ch in code.chars() {
+        if current_line == target_line && current_col >= target_col {
+            return char_idx;
+        }
+        if ch == '\n' {
+            if current_line == target_line {
+                return char_idx;
+            }
+            current_line += 1;
+            current_col = 1;
+        } else {
+            current_col += 1;
+        }
+        char_idx += 1;
+    }
+
+    char_idx
+}
+
+/// Converts a 0-based Unicode character offset back to 1-based `(line, col)`.
+pub fn char_index_to_line_col(code: &str, target_char_idx: usize) -> (usize, usize) {
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for (idx, ch) in code.chars().enumerate() {
+        if idx >= target_char_idx {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_job_preserves_exact_source_text_and_produces_monochrome_sections() {
+        let code = "// comment\nuse hipparchia::prelude::*;\nfn main() {\n    let x: u32 = \"oops\";\n}\n";
+        let diag = CompilerDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: Some("E0308".to_string()),
+            message: "mismatched types".to_string(),
+            label: Some("expected `u32`, found `&str`".to_string()),
+            notes: Vec::new(),
+            line_start: 4,
+            line_end: 4,
+            column_start: 18,
+            column_end: 24,
+            rendered: String::new(),
+        };
+
+        let palette = MonoPalette::for_mode(true);
+        let job = build_rust_layout_job(code, &[diag], palette, true, None, 13.0);
+        assert_eq!(job.text, code);
+        assert!(
+            job.sections.len() > 6,
+            "expected multiple tokenized syntax sections"
+        );
+        assert!(
+            job.sections.iter().any(|s| s.format.underline != Stroke::NONE),
+            "expected diagnostic underline on error span"
+        );
+        // Every color in the syntax job must be strictly monochrome (r == g == b)
+        for sec in &job.sections {
+            let c = sec.format.color;
+            assert_eq!(c.r(), c.g());
+            assert_eq!(c.g(), c.b());
+        }
+    }
+
+    #[test]
+    fn line_col_round_trips_with_char_index() {
+        let code = "line1\nline2\nline3";
+        assert_eq!(line_col_to_char_index(code, 1, 1), 0);
+        assert_eq!(line_col_to_char_index(code, 2, 1), 6);
+        assert_eq!(line_col_to_char_index(code, 2, 4), 9);
+        assert_eq!(char_index_to_line_col(code, 0), (1, 1));
+        assert_eq!(char_index_to_line_col(code, 6), (2, 1));
+        assert_eq!(char_index_to_line_col(code, 9), (2, 4));
+    }
+}

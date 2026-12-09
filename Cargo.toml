@@ -1,3 +1,14 @@
+[workspace]
+members = [
+    ".",
+    "crates/hipparchia-core",
+    "crates/hipparchia-sketch",
+    "crates/hipparchia-host",
+    "crates/hipparchia-editor",
+    "crates/hipparchia-wasm",
+]
+resolver = "2"
+
 [package]
 name = "hipparchia"
 version = "0.1.0"
@@ -5,9 +16,12 @@ edition = "2021"
 description = "Hipparchia - creative coding framework (Rust/WebGPU, GIF-only, 128x128 max, 128 gray levels)"
 
 [dependencies]
+hipparchia-core = { path = "crates/hipparchia-core" }
 wgpu = "=25.0.2"
 winit = { version = "=0.30.13", default-features = false, features = ["x11", "rwh_06"] }
 pollster = "1"
-bytemuck = { version = "1", features = ["derive"] }
-gif = "0.14.2"
 image = "0.25"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

@@ -6,30 +6,56 @@ user-facing docs live at https://timrodenbroeker.github.io/hipparchia/ .)
 ## Project structure
 
 ```
-├── Cargo.toml
+├── Cargo.toml                  # Cargo workspace + `hipparchia` native window crate
 ├── src/
-│   ├── lib.rs          # Sketch trait, run() (window), run_headless(), constants, prelude
-│   ├── app.rs          # sketch window: winit event loop + live WebGPU surface
-│   ├── context.rs      # Context struct: the single home of all fields + canvas state
-│   ├── color.rs        # gray levels + fill/stroke state: background/fill/stroke/...
-│   ├── shapes.rs       # line/rect/square/ellipse/circle (transformed by the current matrix)
-│   ├── modes.rs        # rect_mode/ellipse_mode: Processing-style argument modes (Corner/Corners/Center/Radius)
-│   ├── transform.rs    # matrix stack: push/pop/translate/rotate/scale
-│   ├── math.rs         # sin/cos/tan/map (free functions, re-exported + prelude)
-│   ├── random.rs       # random_unit/random_max/random_range (xorshift PRNG)
-│   ├── gif.rs          # GIF recording: save_gif/save_gif_to
-│   ├── image.rs        # image/image_size: load image files, draw textured quads
-│   ├── dither.rs       # dither() post-process: Floyd-Steinberg / Bayer quantization
-│   └── renderer/       # WebGPU: mod.rs (device), pipeline.rs (scene), blit.rs (window), readback.rs
+│   ├── lib.rs                  # re-exports hipparchia-core + run() (window)
+│   ├── app.rs                  # sketch window: winit event loop + live WebGPU surface
+│   └── blit.rs                 # nearest-neighbor window blit for zoom preview
+├── crates/
+│   ├── hipparchia-core/        # window-free core: Context, shapes, transform, image, dither, GIF, offscreen wgpu renderer
+│   ├── hipparchia-sketch/      # wasm32-unknown-unknown guest SDK (same user-facing API, extern "C" imports)
+│   ├── hipparchia-host/        # wasmtime host runtime (SketchRunner, fuel-bounded execution, assets_dir images, GIF export)
+│   └── hipparchia-editor/      # desktop egui editor with side-by-side code editing and live wasm preview
 ├── examples/
-│   ├── *.rs            # the example sketches (see https://timrodenbroeker.github.io/hipparchia/examples/)
-│   └── ref_*.rs        # one demo sketch per reference entry (see https://timrodenbroeker.github.io/hipparchia/reference/)
-└── docs/               # the Hugo website (deployed to GitHub Pages)
+│   ├── *.rs                    # the example sketches (see https://timrodenbroeker.github.io/hipparchia/examples/)
+│   └── ref_*.rs                # one demo sketch per reference entry (see https://timrodenbroeker.github.io/hipparchia/reference/)
+└── docs/                       # the Hugo website (deployed to GitHub Pages)
 ```
 
-The `Context` API is split by category into one `impl Context` block per
-module; the `Context` struct itself (all fields) lives only in `context.rs`.
-Sketches import everything they need with `use hipparchia::prelude::*;`.
+The `Context` API lives in `crates/hipparchia-core/src/` split by category into
+one `impl Context` block per module; the `Context` struct itself (all fields)
+lives only in `crates/hipparchia-core/src/context.rs`. Sketches import
+everything they need with `use hipparchia::prelude::*;`.
+
+## Workspace crates
+
+- **`hipparchia-core`** — window-free core (`Context`, drawing commands,
+  offscreen WebGPU rasterization, dithering, GIF recording; no `winit`).
+- **`hipparchia`** — user-facing native crate built on `hipparchia-core`
+  (`run()` window runner + `run_headless()`). `cargo run --example <name>`
+  works unchanged from the repo root.
+- **`hipparchia-sketch`** — guest SDK for `wasm32-unknown-unknown` with the
+  same user-facing API (`Sketch`, `Context`, `run()`, `prelude`). Its `Context`
+  methods call `extern "C"` imports from wasm module `"hipparchia"`, and `run()`
+  registers the sketch for exported `hp_setup()` / `hp_draw()`.
+- **`hipparchia-host`** — Wasmtime host (`SketchRunner`, `Frame`, `SketchError`)
+  linking `"hipparchia"` imports to `hipparchia-core`, with fuel-bounded
+  execution, sandboxed `assets_dir` image loading, and GIF export.
+- **`hipparchia-editor`** — desktop `eframe`/`egui` editor with side-by-side
+  code editing and live `wasm32-unknown-unknown` sketch reload powered by
+  `hipparchia-host`.
+
+## Running the editor
+
+Requires the `wasm32-unknown-unknown` Rust target (`rustup target add wasm32-unknown-unknown`):
+
+```bash
+cargo run -p hipparchia-editor
+cargo run -p hipparchia-editor -- examples/dither.rs
+```
+
+When launched from this workspace, generated per-sketch builds compile against
+the local `crates/hipparchia-sketch` crate automatically.
 
 ## Adding a sketch
 
@@ -74,7 +100,8 @@ without a window — used by the automated tests and for CI.
 ## Tests
 
 ```bash
-cargo test --lib     # unit + headless end-to-end tests (GIF magic, dur, dither, ...)
+cargo test --workspace                                       # all unit, headless, and wasm e2e tests
+cargo build -p hipparchia-sketch --target wasm32-unknown-unknown
 ```
 
 ## Docs website

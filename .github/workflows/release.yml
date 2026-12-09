@@ -1,0 +1,245 @@
+name: Release Hipparchia Editor
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag / version (e.g. v0.1.0; defaults to crates/hipparchia-editor/Cargo.toml version)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  resolve-version:
+    name: Resolve release version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine tag and version
+        id: ver
+        run: |
+          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            CRATE_VER="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("crates/hipparchia-editor/Cargo.toml").read_text())["package"]["version"])')"
+            TAG="v${CRATE_VER}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag=${TAG} version=${VERSION}"
+
+  build-macos:
+    name: Package macOS (${{ matrix.arch }})
+    needs: resolve-version
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos-${{ matrix.arch }}
+
+      - name: Build release binary
+        run: cargo build --release -p hipparchia-editor --target ${{ matrix.target }}
+
+      - name: Package, sign, verify, and notarize DMG
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          bash crates/hipparchia-editor/packaging/macos/package_macos.sh \
+            --target "${{ matrix.target }}" \
+            --version "${{ needs.resolve-version.outputs.version }}" \
+            --bin "target/${{ matrix.target }}/release/hipparchia-editor" \
+            --out-dir dist
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hipparchia-editor-macos-${{ matrix.arch }}
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  build-windows:
+    name: Package Windows (x86_64)
+    needs: resolve-version
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows-x86_64
+
+      - name: Build release binary
+        run: cargo build --release -p hipparchia-editor --target x86_64-pc-windows-msvc
+
+      - name: Package and verify Windows ZIP
+        shell: pwsh
+        run: |
+          ./crates/hipparchia-editor/packaging/windows/package_windows.ps1 `
+            -Version "${{ needs.resolve-version.outputs.version }}" `
+            -BinPath "target\x86_64-pc-windows-msvc\release\hipparchia-editor.exe" `
+            -OutDir dist
+
+      - name: Upload Windows ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hipparchia-editor-windows-x86_64
+          path: dist/*.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: Package Linux (x86_64)
+    needs: resolve-version
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libfontconfig1-dev \
+            libvulkan1 \
+            mesa-vulkan-drivers \
+            xz-utils
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux-x86_64
+
+      - name: Build release binary
+        run: cargo build --release -p hipparchia-editor --target x86_64-unknown-linux-gnu
+
+      - name: Package and verify Linux tarball
+        run: |
+          bash crates/hipparchia-editor/packaging/linux/package_linux.sh \
+            --version "${{ needs.resolve-version.outputs.version }}" \
+            --bin "target/x86_64-unknown-linux-gnu/release/hipparchia-editor" \
+            --out-dir dist
+
+      - name: Upload Linux tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hipparchia-editor-linux-x86_64
+          path: dist/*.tar.xz
+          if-no-files-found: error
+
+  draft-release:
+    name: Create draft GitHub Release
+    needs: [resolve-version, build-macos, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums and job summary
+        run: |
+          (
+            cd release-assets
+            sha256sum Hipparchia-Editor-* > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+          {
+            echo "## Hipparchia Editor ${{ needs.resolve-version.outputs.tag }} Release Artifacts"
+            echo ""
+            echo "| Artifact | Size | SHA-256 |"
+            echo "| --- | ---: | --- |"
+            for f in release-assets/Hipparchia-Editor-*; do
+              name="$(basename "$f")"
+              bytes="$(stat -c%s "$f")"
+              mib="$(python3 -c "print(f'{$bytes / 1024 / 1024:.2f} MiB')")"
+              hash="$(sha256sum "$f" | awk '{print $1}')"
+              echo "| \`$name\` | $mib | \`$hash\` |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create or update draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve-version.outputs.tag }}
+        run: |
+          RUST_VER="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("crates/hipparchia-editor/packaging/toolchain-manifest.toml").read_text())["rust_version"])')"
+          NOTES="Draft release of Hipparchia Editor ${TAG}.
+
+          Each platform archive bundles a self-contained minimal Rust ${RUST_VER} toolchain (\`rustc\`, \`cargo\`, and \`rust-std\` for \`wasm32-unknown-unknown\`) plus \`hipparchia-sketch\`, so no local Rust, Xcode, Visual Studio, or system linker setup is required."
+
+          EXISTING="$(gh release list --limit 100 --json tagName --jq ".[] | select(.tagName == \"${TAG}\") | .tagName" | head -n 1)"
+          if [[ -n "$EXISTING" ]]; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --draft \
+              --target "${{ github.sha }}" \
+              --title "Hipparchia Editor ${TAG}" \
+              --notes "$NOTES"
+          fi

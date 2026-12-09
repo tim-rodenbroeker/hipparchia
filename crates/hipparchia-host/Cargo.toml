@@ -1,0 +1,15 @@
+[package]
+name = "hipparchia-host"
+version = "0.1.0"
+edition = "2021"
+description = "Wasmtime host runtime for Hipparchia wasm32 sketches backed by hipparchia-core"
+
+[dependencies]
+hipparchia-core = { path = "../hipparchia-core" }
+wasmtime = { version = "36", default-features = false, features = ["cranelift", "runtime", "std"] }
+wgpu = "=25.0.2"
+thiserror = "2"
+
+[dev-dependencies]
+wat = "1"
+image = "0.25"

@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Build, clippy & test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libfontconfig1-dev \
+            libvulkan1 \
+            mesa-vulkan-drivers
+          ls -la /usr/share/vulkan/icd.d/
+
+      - name: Verify Windows software DX12 adapter (WARP)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_VideoController | Select-Object Name, Status | Format-Table -AutoSize
+          if (-not (Test-Path "$env:SystemRoot\System32\d3d12.dll")) { throw "Missing d3d12.dll" }
+          if (-not (Test-Path "$env:SystemRoot\System32\d3d10warp.dll")) { throw "Missing d3d10warp.dll" }
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build workspace
+        run: |
+          cargo build --workspace --all-targets
+          cargo build -p hipparchia-sketch --target wasm32-unknown-unknown
+          cargo build -p hipparchia-wasm --target wasm32-unknown-unknown
+
+      - name: Clippy
+        run: |
+          cargo clippy --workspace --lib --bins --tests -- -D warnings
+          cargo clippy -p hipparchia-sketch --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy -p hipparchia-wasm --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Test workspace
+        run: cargo test --workspace
