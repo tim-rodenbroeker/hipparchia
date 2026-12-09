@@ -108,11 +108,14 @@ sed \
 # Generate AppIcon.icns
 python3 "$PACKAGING_DIR/make_icon.py" --icns "$APP_DIR/Contents/Resources/AppIcon.icns"
 
-# Fetch, verify, and assemble minimal Rust toolchain + crates/hipparchia-sketch
-FETCH_ARGS=(--host "$TARGET" --dest "$APP_DIR/Contents/Resources")
-if [[ -n "$CACHE_DIR" ]]; then
-    FETCH_ARGS+=(--cache-dir "$CACHE_DIR")
+# Fetch, verify, and assemble minimal Rust toolchain + crates/hipparchia-sketch.
+# Keep the download cache outside the .app bundle so codesign does not treat
+# Contents/.toolchain-cache as a nested bundle subcomponent and the raw archives
+# are not packaged into the .dmg.
+if [[ -z "$CACHE_DIR" ]]; then
+    CACHE_DIR="$OUT_DIR/.toolchain-cache"
 fi
+FETCH_ARGS=(--host "$TARGET" --dest "$APP_DIR/Contents/Resources" --cache-dir "$CACHE_DIR")
 python3 "$PACKAGING_DIR/fetch_toolchain.py" "${FETCH_ARGS[@]}"
 
 # Strip extended attributes before signing

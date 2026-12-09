@@ -218,6 +218,19 @@ def dir_size_bytes(path: Path) -> int:
     return total
 
 
+def default_cache_dir(dest: Path) -> Path:
+    resolved = dest.resolve()
+    # When assembling into a macOS .app bundle (<out>/App.app/Contents/Resources),
+    # keep the download cache alongside the bundle instead of inside Contents/.
+    if (
+        resolved.name == "Resources"
+        and resolved.parent.name == "Contents"
+        and resolved.parent.parent.suffix == ".app"
+    ):
+        return resolved.parent.parent.parent / ".toolchain-cache"
+    return resolved.parent / ".toolchain-cache"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -261,7 +274,7 @@ def main() -> int:
     host_cfg = hosts[args.host]
     rust_std_cfg = manifest["rust_std"]
 
-    cache_dir = args.cache_dir or (args.dest.resolve().parent / ".toolchain-cache")
+    cache_dir = args.cache_dir or default_cache_dir(args.dest)
 
     rustc_tar = download_and_verify(host_cfg["rustc_url"], host_cfg["rustc_sha256"], cache_dir)
     cargo_tar = download_and_verify(host_cfg["cargo_url"], host_cfg["cargo_sha256"], cache_dir)
