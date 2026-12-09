@@ -9,6 +9,7 @@ PACKAGING_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$PACKAGING_DIR/../../.." && pwd)"
 
 HOST_TRIPLE="x86_64-unknown-linux-gnu"
+MAX_GLIBC="2.31"
 VERSION=""
 BIN_PATH=""
 OUT_DIR=""
@@ -19,6 +20,7 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --version) VERSION="$2"; shift 2 ;;
         --bin) BIN_PATH="$2"; shift 2 ;;
+        --max-glibc) MAX_GLIBC="$2"; shift 2 ;;
         --out-dir) OUT_DIR="$2"; shift 2 ;;
         --cache-dir) CACHE_DIR="$2"; shift 2 ;;
         --skip-verify) SKIP_VERIFY=1; shift ;;
@@ -37,9 +39,16 @@ mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 
 if [[ -z "$BIN_PATH" ]]; then
-    echo "[build] cargo build --release -p hipparchia-editor --target $HOST_TRIPLE"
-    cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --release -p hipparchia-editor --target "$HOST_TRIPLE"
-    BIN_PATH="$REPO_ROOT/target/$HOST_TRIPLE/release/hipparchia-editor"
+    TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+    if command -v cargo-zigbuild >/dev/null 2>&1; then
+        ZIG_TARGET="${HOST_TRIPLE}.${MAX_GLIBC}"
+        echo "[build] cargo zigbuild --release -p hipparchia-editor --target $ZIG_TARGET"
+        cargo zigbuild --manifest-path "$REPO_ROOT/Cargo.toml" --release -p hipparchia-editor --target "$ZIG_TARGET"
+    else
+        echo "[build] cargo-zigbuild not found; building with cargo build --release -p hipparchia-editor --target $HOST_TRIPLE" >&2
+        cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --release -p hipparchia-editor --target "$HOST_TRIPLE"
+    fi
+    BIN_PATH="$TARGET_DIR/$HOST_TRIPLE/release/hipparchia-editor"
 fi
 
 if [[ ! -f "$BIN_PATH" ]]; then
@@ -69,6 +78,10 @@ if [[ -n "$CACHE_DIR" ]]; then
     FETCH_ARGS+=(--cache-dir "$CACHE_DIR")
 fi
 python3 "$PACKAGING_DIR/fetch_toolchain.py" "${FETCH_ARGS[@]}"
+
+# Verify every packaged ELF (editor binary + bundled Rust toolchain) stays within the GLIBC ceiling.
+echo "[verify] checking required GLIBC symbol versions (<= ${MAX_GLIBC}) across packaged ELFs..."
+python3 "$SCRIPT_DIR/check_glibc.py" --max-glibc "$MAX_GLIBC" --min-elfs 4 "$STAGE_DIR"
 
 cat > "$STAGE_DIR/install.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -130,5 +143,6 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     {
         echo "### Linux (x86_64) Package Summary"
         echo "- Artifact: \`$ARCHIVE_NAME\` (${ARCHIVE_MIB} MiB)"
+        echo "- Target GLIBC floor: \`<= ${MAX_GLIBC}\` (verified across all packaged ELFs)"
     } >> "$GITHUB_STEP_SUMMARY"
 fi

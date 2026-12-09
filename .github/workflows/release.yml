@@ -159,6 +159,7 @@ jobs:
             libfontconfig1-dev \
             libvulkan1 \
             mesa-vulkan-drivers \
+            python3-venv \
             xz-utils
 
       - name: Setup Rust toolchain
@@ -166,19 +167,28 @@ jobs:
         with:
           targets: x86_64-unknown-linux-gnu
 
+      - name: Install cargo-zigbuild and Zig
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zigbuild"
+          "$RUNNER_TEMP/zigbuild/bin/pip" install --no-cache-dir \
+            cargo-zigbuild==0.24.1 \
+            ziglang==0.17.1
+          echo "$RUNNER_TEMP/zigbuild/bin" >> "$GITHUB_PATH"
+
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-linux-x86_64
+          key: release-linux-x86_64-glibc231
 
-      - name: Build release binary
-        run: cargo build --release -p hipparchia-editor --target x86_64-unknown-linux-gnu
+      - name: Build release binary (glibc 2.31)
+        run: cargo zigbuild --release -p hipparchia-editor --target x86_64-unknown-linux-gnu.2.31
 
       - name: Package and verify Linux tarball
         run: |
           bash crates/hipparchia-editor/packaging/linux/package_linux.sh \
             --version "${{ needs.resolve-version.outputs.version }}" \
             --bin "target/x86_64-unknown-linux-gnu/release/hipparchia-editor" \
+            --max-glibc 2.31 \
             --out-dir dist
 
       - name: Upload Linux tarball artifact
