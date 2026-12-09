@@ -3,6 +3,9 @@
 //! Principles:
 //! - Strictly monochrome chrome: black, white, and two grays (`surface`, `muted`),
 //!   with light/dark mode implemented purely by inversion.
+//! - Syntax tokens use a separate nine-color palette (`SyntaxPalette`) in dark
+//!   and light mode (types: cyan on dark, red on light; numbers: yellow on
+//!   dark, blue on light); only the chrome stays monochrome.
 //! - One embedded open-licensed monospace font (`Hack-Regular.ttf`) for both
 //!   proportional and monospace text families.
 //! - Zero gradients, shadows, rounded corners, icons, or animations.
@@ -84,6 +87,67 @@ impl MonoPalette {
             (true, false) => Color32::from_rgb(0, 130, 45),
             (false, true) => Color32::from_rgb(245, 85, 85),
             (false, false) => Color32::from_rgb(190, 20, 20),
+        }
+    }
+}
+
+/// Nine-color syntax-highlighting palette for the dark and light themes.
+///
+/// Uses exactly: `#000000`, `#ffffff`, `#aaaaaa`, `#ff0000`, `#ffff00`,
+/// `#0000ff`, `#00ff00`, `#00ffff`, `#ff00ff`.
+/// Hues are identical in both modes except three readability swaps on the
+/// inverted background: `plain` is white in dark / black in light, `ty` is
+/// cyan in dark / red in light (`#00ffff` on white is unreadable), and
+/// `number` is yellow in dark / blue in light (`#ffff00` on white is
+/// unreadable).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyntaxPalette {
+    /// Identifiers & whitespace.
+    pub plain: Color32,
+    /// Rust keywords (`fn`, `let`, ...).
+    pub keyword: Color32,
+    /// Types (`u32`, `String`, PascalCase, ...) — `#00ffff` in dark, `#ff0000` in light.
+    pub ty: Color32,
+    /// String & char literals.
+    pub string: Color32,
+    /// Numeric literals (`#ffff00` in dark, `#0000ff` in light).
+    pub number: Color32,
+    /// Line & block comments.
+    pub comment: Color32,
+    /// Macros (`foo!`) & attributes (`#[...]`).
+    pub macro_or_attr: Color32,
+    /// Punctuation & operators.
+    pub punct: Color32,
+}
+
+impl SyntaxPalette {
+    pub const fn for_mode(dark_mode: bool) -> Self {
+        let plain = if dark_mode {
+            Color32::from_rgb(0xff, 0xff, 0xff) // #ffffff
+        } else {
+            Color32::from_rgb(0x00, 0x00, 0x00) // #000000
+        };
+        // #00ffff and #ffff00 are unreadable on the light background, so
+        // light mode highlights types in red and numbers in blue instead.
+        let ty = if dark_mode {
+            Color32::from_rgb(0x00, 0xff, 0xff) // #00ffff
+        } else {
+            Color32::from_rgb(0xff, 0x00, 0x00) // #ff0000
+        };
+        let number = if dark_mode {
+            Color32::from_rgb(0xff, 0xff, 0x00) // #ffff00
+        } else {
+            Color32::from_rgb(0x00, 0x00, 0xff) // #0000ff
+        };
+        Self {
+            plain,
+            keyword: Color32::from_rgb(0xff, 0x00, 0xff),       // #ff00ff
+            ty,
+            string: Color32::from_rgb(0x00, 0xff, 0x00),        // #00ff00
+            number,
+            comment: Color32::from_rgb(0xaa, 0xaa, 0xaa),       // #aaaaaa
+            macro_or_attr: Color32::from_rgb(0xff, 0x00, 0x00), // #ff0000
+            punct: Color32::from_rgb(0x00, 0x00, 0xff),         // #0000ff
         }
     }
 }
@@ -285,6 +349,47 @@ mod tests {
         assert_eq!(dark.fg.r() as u16 + light.fg.r() as u16, 255);
         assert_eq!(dark.surface.r() as u16 + light.surface.r() as u16, 255);
         assert_eq!(dark.muted.r() as u16 + light.muted.r() as u16, 255);
+    }
+
+    #[test]
+    fn syntax_palette_uses_the_nine_requested_colors_in_both_modes() {
+        let requested = [
+            Color32::from_rgb(0x00, 0x00, 0x00), // #000000
+            Color32::from_rgb(0xff, 0xff, 0xff), // #ffffff
+            Color32::from_rgb(0xaa, 0xaa, 0xaa), // #aaaaaa
+            Color32::from_rgb(0xff, 0x00, 0x00), // #ff0000
+            Color32::from_rgb(0xff, 0xff, 0x00), // #ffff00
+            Color32::from_rgb(0x00, 0x00, 0xff), // #0000ff
+            Color32::from_rgb(0x00, 0xff, 0x00), // #00ff00
+            Color32::from_rgb(0x00, 0xff, 0xff), // #00ffff
+            Color32::from_rgb(0xff, 0x00, 0xff), // #ff00ff
+        ];
+        let dark = SyntaxPalette::for_mode(true);
+        let light = SyntaxPalette::for_mode(false);
+        // Across the two themes, all nine requested colors are used ...
+        let all = [
+            dark.plain, dark.keyword, dark.ty, dark.string, dark.number, dark.comment,
+            dark.macro_or_attr, dark.punct,
+            light.plain, light.keyword, light.ty, light.string, light.number, light.comment,
+            light.macro_or_attr, light.punct,
+        ];
+        let present = requested.iter().filter(|c| all.contains(c)).count();
+        assert_eq!(present, 9, "all nine requested colors must be used");
+        // ... and the two themes differ only where readability on the
+        // inverted background demands it: plain text (white/black), types
+        // (cyan on dark, red on light), and numbers (yellow on dark, blue
+        // on light).
+        assert_eq!(dark.keyword, light.keyword);
+        assert_eq!(dark.string, light.string);
+        assert_eq!(dark.comment, light.comment);
+        assert_eq!(dark.macro_or_attr, light.macro_or_attr);
+        assert_eq!(dark.punct, light.punct);
+        assert_eq!(dark.plain, Color32::WHITE);
+        assert_eq!(light.plain, Color32::BLACK);
+        assert_eq!(dark.ty, Color32::from_rgb(0x00, 0xff, 0xff)); // #00ffff
+        assert_eq!(light.ty, Color32::from_rgb(0xff, 0x00, 0x00)); // #ff0000
+        assert_eq!(dark.number, Color32::from_rgb(0xff, 0xff, 0x00)); // #ffff00
+        assert_eq!(light.number, Color32::from_rgb(0x00, 0x00, 0xff)); // #0000ff
     }
 
     #[test]
