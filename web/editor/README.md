@@ -1,0 +1,27 @@
+# Hipparchia Web Editor
+
+Single-page browser editor that joins the in-browser Rust compiler worker (`web/rustc-in-browser`) with the browser WebAssembly runtime (`web/pkg`) in the same monochrome permacomputing terminal UI as `crates/hipparchia-editor`.
+
+## Run Locally
+
+One command builds any missing artifacts (reusing `web/build.sh` and `web/rustc-in-browser/scripts/build-artifacts.sh`; large toolchain binaries stay gitignored under `web/rustc-in-browser/dist/`) and serves the editor, runtime, and compiler assets on one localhost port:
+
+```bash
+./web/editor/run.sh
+```
+
+Open: **http://127.0.0.1:4174/editor/** (visiting `http://127.0.0.1:4174/` redirects automatically).
+
+Optional environment variables and flags:
+- `PORT=4174 HOST=127.0.0.1 ./web/editor/run.sh` — change bind host or port.
+- `CARGO_TARGET_DIR=$HOME/Library/Caches/hipparchia-shared-target ./web/editor/run.sh` — share Cargo build artifacts across checkouts when rebuilding `riwl_wasm.wasm` or `hipparchia-wasm`.
+- `./web/editor/run.sh --rebuild` — force rebuilding all runtime, TypeScript, and toolchain outputs.
+
+## Features
+
+- **In-browser Rust compilation + live reload:** Reuses `web/rustc-in-browser/public/worker.js` (`rustc.wasm` + `riwl_wasm.wasm` + `sysroot.bundle`) and `web/pkg` (`loadSketch` / `WebSketchRunner`, WebGPU with CPU fallback).
+- **Save & auto-compile:** Press `Cmd/Ctrl+S` (or `Cmd/Ctrl+Enter` / `[SAVE]`) to compile immediately, or pause typing (~550 ms) with `[AUTO:ON]` to trigger live reload automatically.
+- **Fault-tolerant preview:** On a compile or runtime error, the last working sketch keeps running uninterrupted while `rustc` diagnostics with `file:line:col` appear in `[3: OUTPUT]` (click to jump) and mark the affected lines in `[1: CODE]` (`[E]` / `[W]`).
+- **Playback:** `[LOOP:ON]` by default, with `[PLAY]`/`[PAUSE]`, `[RESTART]`, `[STEP]`, canvas zoom, and `AUTO`/`CPU` backend selector. Stops the animation loop when paused or backgrounded.
+- **Examples & local persistence:** Starts from `examples.json` generated from the repo's `examples/`; edits are stored locally in `localStorage` with `[RESET]` to restore the original example.
+- **Shortcuts:** `Cmd/Ctrl+S` compile, `Cmd/Ctrl+P` play/pause, `Cmd/Ctrl+L` loop toggle, `Cmd/Ctrl+J` toggle output pane, `Cmd/Ctrl+I` invert dark/light monochrome palette.

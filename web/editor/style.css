@@ -1,0 +1,527 @@
+/* Permacomputing monochrome terminal theme for Hipparchia Web Editor.
+ * Strictly black, white, and two grays (light mode is exact 255 - v inversion).
+ * Zero gradients, shadows, rounded corners, icons, external fonts, or animations.
+ */
+
+:root,
+html[data-theme="dark"] {
+  --bg: #000000;
+  --fg: #ffffff;
+  --surface: #181818;
+  --muted: #989898;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --font-size: 13px;
+  --line-height: 20px;
+}
+
+html[data-theme="light"] {
+  --bg: #ffffff;
+  --fg: #000000;
+  --surface: #e7e7e7;
+  --muted: #676767;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  border-radius: 0;
+  box-shadow: none;
+  transition: none;
+  animation: none;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: var(--font-size);
+  line-height: var(--line-height);
+}
+
+.shell {
+  display: flex;
+  flex-direction: column;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+/* Top bar & subbar */
+.topbar,
+.subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 8px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--muted);
+  flex-shrink: 0;
+  white-space: nowrap;
+  overflow-x: auto;
+}
+
+.topbar-group,
+.subbar-group,
+.statusbar-group,
+.pane-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.brand {
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.sep,
+.muted {
+  color: var(--muted);
+}
+
+.inline-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* Square-bracket text buttons */
+.tbtn {
+  appearance: none;
+  background: transparent;
+  color: var(--fg);
+  border: 0;
+  padding: 1px 3px;
+  margin: 0;
+  font: inherit;
+  cursor: pointer;
+  line-height: 1.3;
+}
+
+.tbtn:hover:not(:disabled),
+.tbtn:focus-visible:not(:disabled) {
+  background: var(--fg);
+  color: var(--bg);
+  outline: none;
+}
+
+.tbtn:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+
+.tbtn.is-dirty,
+.tbtn.is-alert {
+  font-weight: 700;
+  text-decoration: underline;
+}
+
+select {
+  appearance: none;
+  -webkit-appearance: none;
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--muted);
+  padding: 1px 6px;
+  font: inherit;
+  line-height: 1.3;
+  cursor: pointer;
+}
+
+select:focus-visible {
+  outline: none;
+  border-color: var(--fg);
+  background: var(--surface);
+}
+
+/* Main workspace split */
+.main-split {
+  display: flex;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+.pane-code {
+  flex: 1.15 1 0;
+  border-right: 1px solid var(--muted);
+}
+
+.pane-render {
+  flex: 0.85 1 0;
+  min-width: 340px;
+}
+
+.pane-output {
+  flex: 0 0 185px;
+  border-top: 1px solid var(--muted);
+}
+
+.pane-output.is-hidden {
+  display: none;
+}
+
+/* Numbered pane headers: inverted when focused, subtle surface when unfocused */
+.pane-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 2px 8px;
+  background: var(--surface);
+  color: var(--fg);
+  border-bottom: 1px solid var(--muted);
+  flex-shrink: 0;
+  font-weight: 700;
+  user-select: none;
+}
+
+.pane.is-focused > .pane-header {
+  background: var(--fg);
+  color: var(--bg);
+  border-bottom-color: var(--fg);
+}
+
+.pane-meta {
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.pane.is-focused > .pane-header .pane-meta {
+  color: var(--bg);
+}
+
+.pane-header .tbtn-header {
+  color: inherit;
+}
+
+.pane.is-focused > .pane-header .tbtn-header:hover:not(:disabled),
+.pane.is-focused > .pane-header .tbtn-header:focus-visible:not(:disabled) {
+  background: var(--bg);
+  color: var(--fg);
+}
+
+/* Pane 1: Code editor with exact 1:1 line-number gutter + error line marking */
+.code-body {
+  display: flex;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: hidden;
+  position: relative;
+  background: var(--bg);
+}
+
+.code-gutter {
+  flex: 0 0 68px;
+  overflow: hidden;
+  padding: 8px 6px 8px 4px;
+  border-right: 1px solid var(--muted);
+  background: var(--bg);
+  color: var(--muted);
+  user-select: none;
+  font-size: var(--font-size);
+  line-height: var(--line-height);
+}
+
+.gutter-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: var(--line-height);
+  line-height: var(--line-height);
+  white-space: pre;
+}
+
+.gutter-row.is-error {
+  color: var(--fg);
+  font-weight: 700;
+}
+
+.gutter-row.is-warning {
+  color: var(--fg);
+}
+
+.gutter-row.is-jump {
+  background: var(--surface);
+}
+
+.gutter-badge {
+  display: inline-block;
+  width: 24px;
+  text-align: left;
+  font-weight: 700;
+}
+
+.gutter-badge.is-error {
+  background: var(--fg);
+  color: var(--bg);
+  padding: 0 1px;
+}
+
+.gutter-badge.is-warning {
+  text-decoration: underline;
+}
+
+.gutter-num {
+  flex: 1;
+  text-align: right;
+}
+
+.gutter-tilde {
+  height: var(--line-height);
+  line-height: var(--line-height);
+  color: var(--muted);
+  text-align: left;
+  padding-left: 4px;
+}
+
+.code-stage {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.code-highlights {
+  position: absolute;
+  inset: 0;
+  padding: 8px 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.hl-row {
+  height: var(--line-height);
+  width: 100%;
+}
+
+.hl-row.is-error {
+  background: var(--surface);
+  border-left: 3px solid var(--fg);
+}
+
+.hl-row.is-warning {
+  background: var(--surface);
+  border-left: 2px solid var(--muted);
+}
+
+.hl-row.is-jump {
+  background: var(--surface);
+  border-top: 1px solid var(--muted);
+  border-bottom: 1px solid var(--muted);
+}
+
+.code-input {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 8px 12px;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: transparent;
+  color: var(--fg);
+  caret-color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: var(--font-size);
+  line-height: var(--line-height);
+  tab-size: 4;
+  white-space: pre;
+  overflow: auto;
+}
+
+.code-input::selection {
+  background: var(--fg);
+  color: var(--bg);
+}
+
+/* Pane 2: Render viewport */
+.render-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px;
+  background: var(--bg);
+}
+
+.canvas-box {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--muted);
+  background: #000000;
+  line-height: 0;
+}
+
+#hipparchia-canvas {
+  display: block;
+  width: 512px;
+  height: 512px;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  background: #000000;
+}
+
+.render-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  text-align: center;
+  background: var(--bg);
+  color: var(--fg);
+  line-height: var(--line-height);
+  white-space: pre-wrap;
+}
+
+.render-overlay[hidden] {
+  display: none;
+}
+
+.render-notice {
+  padding: 2px 8px;
+  border: 1px solid var(--fg);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: 12px;
+  text-align: center;
+}
+
+/* Pane 3: Compiler & runtime output */
+.output-body {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+  padding: 6px 8px;
+  background: var(--bg);
+}
+
+.diag-list {
+  list-style: none;
+  margin: 0 0 6px 0;
+  padding: 0;
+}
+
+.diag-list:empty {
+  display: none;
+  margin: 0;
+}
+
+.diag-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  padding: 2px 4px;
+  border: 0;
+  border-bottom: 1px solid var(--surface);
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.diag-item:hover,
+.diag-item:focus-visible {
+  background: var(--fg);
+  color: var(--bg);
+  outline: none;
+}
+
+.diag-tag {
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.diag-loc {
+  flex-shrink: 0;
+  text-decoration: underline;
+}
+
+.diag-msg {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.output-raw {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.output-raw.has-error {
+  color: var(--fg);
+}
+
+/* Inverted 1-line bottom status bar */
+.statusbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 2px 8px;
+  background: var(--fg);
+  color: var(--bg);
+  border-top: 1px solid var(--fg);
+  flex-shrink: 0;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.statusbar .sep {
+  color: var(--bg);
+  opacity: 0.6;
+}
+
+@media (max-width: 900px) {
+  .main-split {
+    flex-direction: column;
+  }
+  .pane-code {
+    border-right: 0;
+    border-bottom: 1px solid var(--muted);
+  }
+  .pane-render {
+    min-width: 0;
+  }
+}
