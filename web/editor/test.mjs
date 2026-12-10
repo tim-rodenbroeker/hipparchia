@@ -53,6 +53,11 @@ import {
 } from "./dist/diagnostics.js";
 import { createTokenizerState, tokenizeRustLine } from "./dist/syntax.js";
 import {
+  applyEdit,
+  computeClosingCharDedent,
+  computeEnterIndent,
+} from "./dist/indent.js";
+import {
   buildExampleUrl,
   findExampleByQuery,
   parseExampleParam,
@@ -793,4 +798,126 @@ test("WebLLM is never loaded when Coach is off and loads lazily only after opt-i
   assert.ok(!swSrc.includes("mlc-ai"));
   assert.ok(COACH_WEB_MODELS.length >= 3);
   assert.ok(COACH_WEB_MODELS.some((m) => !m.id.toLowerCase().includes("qwen")));
+});
+
+function enterAtMarker(marked) {
+  const pos = marked.indexOf("|");
+  assert.ok(pos !== -1, "missing cursor marker |");
+  const code = marked.slice(0, pos) + marked.slice(pos + 1);
+  const op = computeEnterIndent(code, pos, pos);
+  const res = applyEdit(code, op);
+  return `${res.code.slice(0, res.cursor)}|${res.code.slice(res.cursor)}`;
+}
+
+test("web auto-indent keeps leading whitespace and indents after {, (, [ ignoring spaces/comments", () => {
+  assert.equal(enterAtMarker("    let x = 1;|"), "    let x = 1;\n    |");
+  assert.equal(enterAtMarker("        background(0);|"), "        background(0);\n        |");
+  assert.equal(enterAtMarker("|    let x = 1;"), "\n|    let x = 1;");
+
+  assert.equal(enterAtMarker("fn draw() {|"), "fn draw() {\n    |");
+  assert.equal(enterAtMarker("    if x > 0 {   |"), "    if x > 0 {   \n        |");
+  assert.equal(
+    enterAtMarker("    fn draw() { // render frame|"),
+    "    fn draw() { // render frame\n        |",
+  );
+  assert.equal(
+    enterAtMarker("    fn draw() { /* block */  |"),
+    "    fn draw() { /* block */  \n        |",
+  );
+  assert.equal(enterAtMarker("    rect(|"), "    rect(\n        |");
+  assert.equal(enterAtMarker("    let pts = [|"), "    let pts = [\n        |");
+
+  // Comment ending in `{` must not add indent, while string containing `//` before `{` must.
+  assert.equal(enterAtMarker("    // note: {|"), "    // note: {\n    |");
+  assert.equal(enterAtMarker('    if s == "//" {|'), '    if s == "//" {\n        |');
+  assert.equal(
+    enterAtMarker("    fn f<'a>(c: char) { // '\"'|"),
+    "    fn f<'a>(c: char) { // '\"'\n        |",
+  );
+});
+
+test("web auto-indent splits between matching braces/brackets/parens and dedents closing delimiters", () => {
+  assert.equal(enterAtMarker("fn draw() {|}"), "fn draw() {\n    |\n}");
+  assert.equal(enterAtMarker("    if true {|}"), "    if true {\n        |\n    }");
+  assert.equal(enterAtMarker("    if true { | }"), "    if true {\n        |\n    }");
+  assert.equal(
+    enterAtMarker("    PixelShader::new(|);"),
+    "    PixelShader::new(\n        |\n    );",
+  );
+  assert.equal(enterAtMarker("    let a = [|];"), "    let a = [\n        |\n    ];");
+
+  for (const closer of ["}", ")", "]"]) {
+    const src = "fn draw() {\n    if true {\n        ";
+    const op = computeClosingCharDedent(src, src.length, src.length, closer);
+    assert.ok(op, `expected dedent for ${closer}`);
+    const res = applyEdit(src, op);
+    assert.equal(
+      `${res.code.slice(0, res.cursor)}|${res.code.slice(res.cursor)}`,
+      `fn draw() {\n    if true {\n    ${closer}|`,
+    );
+  }
+
+  // Dedent from 4 spaces to col 0; no dedent at col 0 or after non-blank text.
+  const four = "fn draw() {\n    ";
+  const op4 = computeClosingCharDedent(four, four.length, four.length, "}");
+  assert.ok(op4);
+  const res4 = applyEdit(four, op4);
+  assert.equal(res4.code, "fn draw() {\n}");
+  assert.equal(res4.cursor, "fn draw() {\n}".length);
+
+  assert.equal(computeClosingCharDedent("", 0, 0, "}"), null);
+  assert.equal(computeClosingCharDedent("    foo", 7, 7, "}"), null);
+});
+
+test("web auto-indent handles multi-line raw strings (WGSL) and suppresses rules in comments/normal strings", () => {
+  assert.equal(
+    enterAtMarker('        self.shader = PixelShader::new(\n            r#"|'),
+    '        self.shader = PixelShader::new(\n            r#"\n            |',
+  );
+  assert.equal(
+    enterAtMarker(
+      '        let s = PixelShader::new(r#"\n            fn shade(uv: vec2f, color: vec4f) -> vec4f {|',
+    ),
+    '        let s = PixelShader::new(r#"\n            fn shade(uv: vec2f, color: vec4f) -> vec4f {\n                |',
+  );
+  assert.equal(
+    enterAtMarker(
+      '        let s = PixelShader::new(r#"\n            fn shade(uv: vec2f, color: vec4f) -> vec4f {\n                let c = color;|',
+    ),
+    '        let s = PixelShader::new(r#"\n            fn shade(uv: vec2f, color: vec4f) -> vec4f {\n                let c = color;\n                |',
+  );
+  assert.equal(
+    enterAtMarker(
+      '        let s = PixelShader::new(r#"\n            fn shade(uv: vec2f, color: vec4f) -> vec4f {|}',
+    ),
+    '        let s = PixelShader::new(r#"\n            fn shade(uv: vec2f, color: vec4f) -> vec4f {\n                |\n            }',
+  );
+  assert.equal(
+    enterAtMarker('        let s = PixelShader::new(r#"\n            // wgsl comment {|'),
+    '        let s = PixelShader::new(r#"\n            // wgsl comment {\n            |',
+  );
+
+  const wgslDedentSrc =
+    '        let s = PixelShader::new(r#"\n            fn shade(uv: vec2f, color: vec4f) -> vec4f {\n                ';
+  const wgslOp = computeClosingCharDedent(
+    wgslDedentSrc,
+    wgslDedentSrc.length,
+    wgslDedentSrc.length,
+    "}",
+  );
+  assert.ok(wgslOp);
+  const wgslRes = applyEdit(wgslDedentSrc, wgslOp);
+  assert.equal(
+    `${wgslRes.code.slice(0, wgslRes.cursor)}|${wgslRes.code.slice(wgslRes.cursor)}`,
+    '        let s = PixelShader::new(r#"\n            fn shade(uv: vec2f, color: vec4f) -> vec4f {\n            }|',
+  );
+
+  // Normal strings and block comments do not trigger brace rules or closing-char dedent.
+  assert.equal(enterAtMarker('    let s = "hello {|'), '    let s = "hello {\n    |');
+  assert.equal(enterAtMarker('    let s = "{|}'), '    let s = "{\n    |}');
+  assert.equal(enterAtMarker("    /*\n        note {|"), "    /*\n        note {\n        |");
+  const inBlock = "    /*\n        ";
+  assert.equal(computeClosingCharDedent(inBlock, inBlock.length, inBlock.length, "}"), null);
+  const inStr = '    let s = "\n        ';
+  assert.equal(computeClosingCharDedent(inStr, inStr.length, inStr.length, "}"), null);
 });

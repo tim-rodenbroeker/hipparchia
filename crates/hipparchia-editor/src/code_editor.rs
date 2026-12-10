@@ -9,6 +9,7 @@ use crate::autocomplete::{
     AutocompleteState,
 };
 use crate::diagnostics::{CompilerDiagnostic, DiagnosticSeverity};
+use crate::indent::{apply_edit, compute_closing_char_dedent, compute_enter_indent, TextEditOp};
 use crate::syntax::{char_index_to_line_col, line_col_to_char_index, RustSyntaxHighlighter};
 use crate::theme::{MonoPalette, FONT_SIZE};
 use eframe::egui::{
@@ -92,9 +93,9 @@ pub fn show_code_editor(
                     ui.ctx().memory_mut(|m| m.request_focus(editor_id));
                 }
 
-                // Intercept completion / doc-lookup keys BEFORE TextEdit consumes them.
-                // Never intercept Tab/Enter when the completion popup is closed.
+                // Intercept completion / doc-lookup / auto-indent keys BEFORE TextEdit consumes them.
                 let mut accepted_this_frame = false;
+                let mut auto_edited_this_frame = false;
                 let editor_currently_focused = ui.ctx().memory(|m| m.has_focus(editor_id));
                 let saved_cursor_char: Option<usize> = TextEdit::load_state(ui.ctx(), editor_id)
                     .and_then(|s| s.cursor.char_range())
@@ -171,6 +172,19 @@ pub fn show_code_editor(
                         {
                             autocomplete.close_doc_popup();
                         }
+
+                        if !accepted_this_frame
+                            && handle_auto_indent_events(
+                                ui.ctx(),
+                                editor_id,
+                                code,
+                                !autocomplete.is_open(),
+                            )
+                        {
+                            auto_edited_this_frame = true;
+                            result.changed = true;
+                            autocomplete.close();
+                        }
                     } else if autocomplete.doc_popup.is_some()
                         && ui
                             .ctx()
@@ -216,6 +230,13 @@ pub fn show_code_editor(
                 if let Some(range) = text_output.cursor_range {
                     let cur_char: usize = range.primary.index.into();
                     result.cursor_line_col = Some(char_index_to_line_col(code, cur_char));
+                    if auto_edited_this_frame {
+                        let cursor_rect = text_output
+                            .galley
+                            .pos_from_cursor(range.primary)
+                            .translate(text_output.galley_pos.to_vec2());
+                        ui.scroll_to_rect(cursor_rect, None);
+                    }
                     if !read_only && !accepted_this_frame {
                         if text_output.response.changed() {
                             autocomplete.update_on_edit(code, cur_char);
@@ -463,4 +484,398 @@ pub fn show_code_editor(
         });
 
     result
+}
+
+fn is_plain_enter(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::Key {
+            key: Key::Enter,
+            pressed: true,
+            modifiers,
+            ..
+        } if modifiers.matches_logically(Modifiers::NONE)
+    )
+}
+
+fn closing_delim_text(event: &egui::Event) -> Option<char> {
+    if let egui::Event::Text(text) = event {
+        let mut chars = text.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            if matches!(ch, '}' | ')' | ']') {
+                return Some(ch);
+            }
+        }
+    }
+    None
+}
+
+fn is_event_order_barrier(event: &egui::Event) -> bool {
+    match event {
+        egui::Event::Paste(_)
+        | egui::Event::Cut
+        | egui::Event::Ime(_)
+        | egui::Event::AccessKitActionRequest(_) => true,
+        egui::Event::Key {
+            pressed: true,
+            key,
+            modifiers,
+            ..
+        } => {
+            modifiers.command
+                || matches!(
+                    key,
+                    Key::Backspace
+                        | Key::Delete
+                        | Key::Tab
+                        | Key::ArrowLeft
+                        | Key::ArrowRight
+                        | Key::ArrowUp
+                        | Key::ArrowDown
+                        | Key::Home
+                        | Key::End
+                        | Key::PageUp
+                        | Key::PageDown
+                )
+        }
+        _ => false,
+    }
+}
+
+fn has_upcoming_indent_trigger(
+    events: &[egui::Event],
+    from_idx: usize,
+    allow_enter: bool,
+) -> bool {
+    for ev in &events[from_idx..] {
+        if (allow_enter && is_plain_enter(ev)) || closing_delim_text(ev).is_some() {
+            return true;
+        }
+        if is_event_order_barrier(ev) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Intercept plain `Enter` and closing-delimiter (`}`, `)`, `]`) text events
+/// before `TextEdit` processes them, applying auto-indent/auto-dedent in one
+/// undo step while preserving chronological event ordering within the frame.
+fn handle_auto_indent_events(
+    ctx: &egui::Context,
+    editor_id: egui::Id,
+    code: &mut String,
+    allow_enter: bool,
+) -> bool {
+    let has_trigger = ctx.input(|i| has_upcoming_indent_trigger(&i.events, 0, allow_enter));
+    if !has_trigger {
+        return false;
+    }
+
+    let Some(mut state) = TextEdit::load_state(ctx, editor_id) else {
+        return false;
+    };
+
+    let mut cursor_range = state
+        .cursor
+        .char_range()
+        .unwrap_or_else(|| CCursorRange::one(CCursor::new(code.chars().count())));
+    let mut undoer = state.undoer();
+    let now = ctx.input(|i| i.time);
+    let mut any_edit = false;
+
+    ctx.input_mut(|i| {
+        let mut consumed = vec![false; i.events.len()];
+        for (idx, consumed_slot) in consumed.iter_mut().enumerate() {
+            if !has_upcoming_indent_trigger(&i.events, idx, allow_enter) {
+                break;
+            }
+
+            let ev = &i.events[idx];
+            if allow_enter && is_plain_enter(ev) {
+                let range = cursor_range.as_sorted_char_range();
+                let start: usize = range.start.into();
+                let end: usize = range.end.into();
+                let op = compute_enter_indent(code, start, end);
+                undoer.add_undo(&(cursor_range, code.clone()));
+                apply_edit(code, &op);
+                cursor_range = CCursorRange::one(CCursor::new(op.cursor));
+                undoer.feed_state(now, &(cursor_range, code.clone()));
+                undoer.add_undo(&(cursor_range, code.clone()));
+                *consumed_slot = true;
+                any_edit = true;
+            } else if let Some(ch) = closing_delim_text(ev) {
+                let range = cursor_range.as_sorted_char_range();
+                let start: usize = range.start.into();
+                let end: usize = range.end.into();
+                if let Some(op) = compute_closing_char_dedent(code, start, end, ch) {
+                    undoer.add_undo(&(cursor_range, code.clone()));
+                    apply_edit(code, &op);
+                    cursor_range = CCursorRange::one(CCursor::new(op.cursor));
+                    undoer.feed_state(now, &(cursor_range, code.clone()));
+                    undoer.add_undo(&(cursor_range, code.clone()));
+                    *consumed_slot = true;
+                    any_edit = true;
+                } else if has_upcoming_indent_trigger(&i.events, idx + 1, allow_enter) {
+                    let op = TextEditOp {
+                        replace_start: start,
+                        replace_end: end,
+                        insert_text: ch.to_string(),
+                        cursor: start + 1,
+                    };
+                    apply_edit(code, &op);
+                    cursor_range = CCursorRange::one(CCursor::new(op.cursor));
+                    *consumed_slot = true;
+                    any_edit = true;
+                }
+            } else if let egui::Event::Text(text) = ev {
+                if !text.is_empty()
+                    && text != "\n"
+                    && text != "\r"
+                    && has_upcoming_indent_trigger(&i.events, idx + 1, allow_enter)
+                {
+                    let range = cursor_range.as_sorted_char_range();
+                    let start: usize = range.start.into();
+                    let end: usize = range.end.into();
+                    let inserted_chars = text.chars().count();
+                    let op = TextEditOp {
+                        replace_start: start,
+                        replace_end: end,
+                        insert_text: text.clone(),
+                        cursor: start + inserted_chars,
+                    };
+                    apply_edit(code, &op);
+                    cursor_range = CCursorRange::one(CCursor::new(op.cursor));
+                    *consumed_slot = true;
+                    any_edit = true;
+                }
+            } else if is_event_order_barrier(ev) {
+                break;
+            }
+        }
+
+        if any_edit {
+            let mut keep_idx = 0usize;
+            i.events.retain(|_| {
+                let keep = !consumed[keep_idx];
+                keep_idx += 1;
+                keep
+            });
+        }
+    });
+
+    if any_edit {
+        state.cursor.set_char_range(Some(cursor_range));
+        state.set_undoer(undoer);
+        state.store(ctx, editor_id);
+    }
+
+    any_edit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestHarness {
+        ctx: egui::Context,
+        code: String,
+        highlighter: RustSyntaxHighlighter,
+        autocomplete: AutocompleteState,
+        palette: MonoPalette,
+        time: f64,
+    }
+
+    impl TestHarness {
+        fn new(initial: &str, cursor_char: usize) -> Self {
+            let mut harness = Self {
+                ctx: egui::Context::default(),
+                code: initial.to_string(),
+                highlighter: RustSyntaxHighlighter::default(),
+                autocomplete: AutocompleteState::default(),
+                palette: MonoPalette::for_mode(true),
+                time: 0.0,
+            };
+            // Frame 1: render, focus editor, and position caret at `cursor_char`.
+            let (line, col) = char_index_to_line_col(&harness.code, cursor_char);
+            harness.run_frame(Vec::new(), true, Some((line, col)));
+            // Frame 2: settle focus and let TextEdit's undoer snapshot initial state.
+            let res = harness.run_frame(Vec::new(), false, None);
+            assert!(res.has_focus, "editor should have focus after setup");
+            harness
+        }
+
+        fn run_frame(
+            &mut self,
+            events: Vec<egui::Event>,
+            request_focus: bool,
+            pending_jump: Option<(usize, usize)>,
+        ) -> CodeEditorResult {
+            self.time += 0.1;
+            let raw = egui::RawInput {
+                time: Some(self.time),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut outcome = CodeEditorResult::default();
+            let mut out = self.ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    outcome = show_code_editor(
+                        ui,
+                        &mut self.code,
+                        false,
+                        true,
+                        &[],
+                        &mut self.highlighter,
+                        &mut self.autocomplete,
+                        self.palette,
+                        pending_jump,
+                        None,
+                        request_focus,
+                    );
+                });
+            });
+            out.textures_delta.clear();
+            outcome
+        }
+
+        fn press_enter(&mut self) -> CodeEditorResult {
+            self.run_frame(
+                vec![egui::Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                false,
+                None,
+            )
+        }
+
+        fn type_text(&mut self, text: &str) -> CodeEditorResult {
+            self.run_frame(vec![egui::Event::Text(text.to_string())], false, None)
+        }
+
+        fn press_undo(&mut self) -> CodeEditorResult {
+            self.run_frame(
+                vec![egui::Event::Key {
+                    key: Key::Z,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                }],
+                false,
+                None,
+            )
+        }
+    }
+
+    #[test]
+    fn headless_enter_indents_and_undoes_in_one_step() {
+        let initial = "fn draw() {";
+        let mut h = TestHarness::new(initial, initial.chars().count());
+
+        let res = h.press_enter();
+        assert!(res.changed);
+        assert_eq!(h.code, "fn draw() {\n    ");
+        assert_eq!(res.cursor_line_col, Some((2, 5)));
+
+        // Single undo restores both the newline and the indentation.
+        h.press_undo();
+        assert_eq!(h.code, initial);
+    }
+
+    #[test]
+    fn headless_enter_between_braces_splits_and_undoes_in_one_step() {
+        let initial = "    if true {}";
+        let mut h = TestHarness::new(initial, "    if true {".chars().count());
+
+        let res = h.press_enter();
+        assert!(res.changed);
+        assert_eq!(h.code, "    if true {\n        \n    }");
+        assert_eq!(res.cursor_line_col, Some((2, 9)));
+
+        h.press_undo();
+        assert_eq!(h.code, initial);
+    }
+
+    #[test]
+    fn headless_closing_brace_dedents_and_undoes_in_one_step() {
+        let initial = "fn draw() {\n    if true {\n        ";
+        let mut h = TestHarness::new(initial, initial.chars().count());
+
+        let res = h.type_text("}");
+        assert!(res.changed);
+        assert_eq!(h.code, "fn draw() {\n    if true {\n    }");
+        assert_eq!(res.cursor_line_col, Some((3, 6)));
+
+        h.press_undo();
+        assert_eq!(h.code, initial);
+    }
+
+    #[test]
+    fn headless_enter_accepts_autocomplete_without_double_newline() {
+        let initial = "fn draw() {\n    backgr";
+        let mut h = TestHarness::new(initial, initial.chars().count());
+        h.autocomplete
+            .trigger_manual(&h.code, initial.chars().count());
+        assert!(h.autocomplete.is_open());
+
+        let res = h.press_enter();
+        assert!(res.changed);
+        assert!(!h.autocomplete.is_open());
+        assert!(h.code.contains("background"));
+        // Must not have inserted a trailing newline after accepting completion.
+        assert_eq!(h.code.lines().count(), 2);
+    }
+
+    #[test]
+    fn headless_fast_typing_open_brace_and_enter_in_same_frame() {
+        let initial = "    fn draw() ";
+        let mut h = TestHarness::new(initial, initial.chars().count());
+
+        let res = h.run_frame(
+            vec![
+                egui::Event::Text("{".to_string()),
+                egui::Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            false,
+            None,
+        );
+        assert!(res.changed);
+        assert_eq!(h.code, "    fn draw() {\n        ");
+        assert_eq!(res.cursor_line_col, Some((2, 9)));
+    }
+
+    #[test]
+    fn headless_wgsl_raw_string_enter_and_dedent() {
+        let initial =
+            "        let s = PixelShader::new(r#\"\n            fn shade(uv: vec2f, color: vec4f) -> vec4f {";
+        let mut h = TestHarness::new(initial, initial.chars().count());
+
+        let res = h.press_enter();
+        assert!(res.changed);
+        assert_eq!(
+            h.code,
+            "        let s = PixelShader::new(r#\"\n            fn shade(uv: vec2f, color: vec4f) -> vec4f {\n                "
+        );
+        assert_eq!(res.cursor_line_col, Some((3, 17)));
+
+        let res = h.type_text("}");
+        assert!(res.changed);
+        assert_eq!(
+            h.code,
+            "        let s = PixelShader::new(r#\"\n            fn shade(uv: vec2f, color: vec4f) -> vec4f {\n            }"
+        );
+        assert_eq!(res.cursor_line_col, Some((3, 14)));
+    }
 }
