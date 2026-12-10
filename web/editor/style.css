@@ -800,13 +800,32 @@ body {
   display: none;
 }
 
+.diag-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 1px 4px;
+  color: var(--fg);
+  background: transparent;
+}
+
+.diag-row:hover {
+  background: var(--surface);
+}
+
+.diag-row.is-selected {
+  background: var(--fg);
+  color: var(--bg);
+}
+
 .diag-item {
   display: block;
-  width: 100%;
-  padding: 1px 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+  padding: 0;
   border: 0;
   background: transparent;
-  color: var(--fg);
+  color: inherit;
   font-family: inherit;
   font-size: var(--font-size);
   line-height: var(--line-height);
@@ -817,13 +836,33 @@ body {
   cursor: pointer;
 }
 
-.diag-item:hover {
-  background: var(--surface);
+.diag-fix-btn {
+  appearance: none;
+  flex: 0 0 auto;
+  padding: 0 2px;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: var(--font-size);
+  font-weight: 700;
+  line-height: var(--line-height);
+  white-space: pre;
+  cursor: pointer;
 }
 
-.diag-item.is-selected {
+.diag-fix-btn:hover,
+.diag-fix-btn:focus-visible {
   background: var(--fg);
   color: var(--bg);
+  outline: none;
+}
+
+.diag-row.is-selected .diag-fix-btn:hover,
+.diag-row.is-selected .diag-fix-btn:focus-visible {
+  background: var(--bg);
+  color: var(--fg);
 }
 
 .output-raw-view {

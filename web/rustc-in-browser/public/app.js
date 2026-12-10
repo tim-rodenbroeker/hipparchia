@@ -257,13 +257,14 @@ async function boot() {
     els.code.value = [
       "use hipparchia::prelude::*;",
       "",
+      "#[derive(Default)]",
       "struct Broken;",
       "impl Sketch for Broken {",
-      "    fn draw(&mut self, h: &mut Context) {",
-      '        h.background("not_a_u8"); // intentional type error',
+      "    fn draw(&mut self) {",
+      '        background("not_a_u8"); // intentional type error',
       "    }",
       "}",
-      "fn main() { hipparchia::run(Broken); }",
+      "sketch!(Broken);",
       "",
     ].join("\n");
   });

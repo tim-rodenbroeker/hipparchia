@@ -18,7 +18,8 @@ wasm-pack build "${REPO_ROOT}/crates/hipparchia-wasm" \
 # the generated wasm artifacts.
 rm -f "${REPO_ROOT}/web/pkg/wasm/.gitignore" "${REPO_ROOT}/web/pkg/wasm/package.json"
 
-echo "==> 2. Compiling TypeScript glue package, demo, and editor"
+echo "==> 2. Syncing editor templates and compiling TypeScript glue package, demo, and editor"
+node "${REPO_ROOT}/web/editor/sync-templates.mjs"
 npx --yes --package=typescript tsc -p "${REPO_ROOT}/web/tsconfig.json"
 npx --yes --package=typescript tsc -p "${REPO_ROOT}/web/demo/tsconfig.json"
 npx --yes --package=typescript tsc -p "${REPO_ROOT}/web/editor/tsconfig.json"

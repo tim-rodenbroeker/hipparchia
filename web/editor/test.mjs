@@ -1,0 +1,160 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  extractStarterSource,
+  generateTemplatesTs,
+  parseBoilerplates,
+} from "./sync-templates.mjs";
+import {
+  appendSketchMacro,
+  detectMissingSketchMacro,
+  hasMissingMainError,
+  parseRustcDiagnostics,
+} from "./dist/diagnostics.js";
+import {
+  BUNDLED_TEMPLATES,
+  DEFAULT_SKETCH_SOURCE,
+} from "./dist/templates.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..", "..");
+
+test("templates.ts and compiled templates.js match starter.rs and boilerplates.md verbatim", () => {
+  const starterRs = fs.readFileSync(
+    path.join(REPO_ROOT, "crates", "hipparchia-editor", "src", "starter.rs"),
+    "utf8",
+  );
+  const boilerplatesMd = fs.readFileSync(
+    path.join(REPO_ROOT, "docs", "content", "boilerplates.md"),
+    "utf8",
+  );
+  const templatesTs = fs.readFileSync(
+    path.join(__dirname, "src", "templates.ts"),
+    "utf8",
+  );
+
+  const expectedStarter = extractStarterSource(starterRs);
+  const expectedTemplates = parseBoilerplates(boilerplatesMd);
+  assert.equal(expectedTemplates.length, 5);
+  assert.equal(
+    templatesTs,
+    generateTemplatesTs(expectedStarter, expectedTemplates),
+    "web/editor/src/templates.ts is out of sync; run `node web/editor/sync-templates.mjs`",
+  );
+
+  assert.equal(DEFAULT_SKETCH_SOURCE, expectedStarter);
+  assert.equal(BUNDLED_TEMPLATES.length, expectedTemplates.length);
+  for (let i = 0; i < expectedTemplates.length; i++) {
+    assert.deepEqual(BUNDLED_TEMPLATES[i], expectedTemplates[i]);
+  }
+});
+
+test("parseRustcDiagnostics + hasMissingMainError recognize rustc E0601 output", () => {
+  const stderr = [
+    "error[E0601]: `main` function not found in crate `sketch`",
+    "  --> /work/sketch.rs:8:2",
+    "   |",
+    "8  | }",
+    "   |  ^ consider adding a `main` function to `/work/sketch.rs`",
+    "",
+    "error: aborting due to 1 previous error",
+  ].join("\n");
+
+  const diags = parseRustcDiagnostics(stderr);
+  assert.equal(diags.length, 1);
+  assert.equal(diags[0].severity, "error");
+  assert.equal(diags[0].code, "E0601");
+  assert.equal(diags[0].line, 8);
+  assert.equal(diags[0].col, 2);
+  assert.equal(hasMissingMainError(diags), true);
+
+  const otherErr = [
+    "error[E0308]: mismatched types",
+    " --> /work/sketch.rs:5:16",
+    "  |",
+    '5 |     background("bad");',
+    "  |                ^^^^^ expected `u8`, found `&str`",
+  ].join("\n");
+  assert.equal(hasMissingMainError(parseRustcDiagnostics(otherErr)), false);
+});
+
+test("detectMissingSketchMacro matches desktop rules for impl Sketch, fn draw, comments, strings, and ambiguity", () => {
+  const single = `
+use hipparchia::prelude::*;
+
+#[derive(Default)]
+struct Rain;
+
+// impl Sketch for FakeInComment {}
+/* outer /* impl Sketch for NestedComment {} */ still comment */
+const S: &str = "impl Sketch for InString {}";
+const R: &str = r#"impl Sketch for InRawString {}"#;
+
+impl Sketch for Rain {
+    fn draw(&mut self) {
+        background(0);
+    }
+}
+`;
+  assert.equal(detectMissingSketchMacro(single), "sketch!(Rain);");
+
+  const qualified = `
+#[derive(Default)]
+struct Orbit;
+impl hipparchia::Sketch for Orbit {
+    fn draw(&mut self) {}
+}
+`;
+  assert.equal(detectMissingSketchMacro(qualified), "sketch!(Orbit);");
+
+  const ambiguous = `
+struct A;
+impl Sketch for A {}
+struct B;
+impl Sketch for B {}
+`;
+  assert.equal(detectMissingSketchMacro(ambiguous), null);
+
+  assert.equal(detectMissingSketchMacro("struct Helper { x: f32 }\n"), null);
+
+  const drawOnly = `
+use hipparchia::prelude::*;
+
+fn draw() {
+    background(0);
+    circle(64.0, 64.0, 40.0);
+}
+`;
+  assert.equal(detectMissingSketchMacro(drawOnly), "sketch!(fn draw);");
+
+  assert.equal(detectMissingSketchMacro("fn draw(x: f32) {}\n"), null);
+  assert.equal(detectMissingSketchMacro("// fn draw() {}\n"), null);
+
+  const drawInsideImpl = `
+struct Foo;
+impl Foo {
+    fn draw() {}
+}
+`;
+  assert.equal(detectMissingSketchMacro(drawInsideImpl), null);
+});
+
+test("appendSketchMacro formats trailing newlines cleanly", () => {
+  assert.equal(
+    appendSketchMacro("impl Sketch for A {}", "sketch!(A);"),
+    "impl Sketch for A {}\n\nsketch!(A);\n",
+  );
+  assert.equal(
+    appendSketchMacro("impl Sketch for A {}\n", "sketch!(A);"),
+    "impl Sketch for A {}\n\nsketch!(A);\n",
+  );
+  assert.equal(
+    appendSketchMacro("impl Sketch for A {}\n\n", "sketch!(A);"),
+    "impl Sketch for A {}\n\nsketch!(A);\n",
+  );
+  assert.equal(appendSketchMacro("   \n", "sketch!(fn draw);"), "sketch!(fn draw);\n");
+});

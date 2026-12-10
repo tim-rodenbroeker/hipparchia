@@ -235,6 +235,7 @@ function handleCompile(msg) {
     "--target",
     "wasm32-unknown-unknown",
     "-Cpanic=abort",
+    "-Coverflow-checks=off",
     "--emit=obj",
     "--color",
     "never",

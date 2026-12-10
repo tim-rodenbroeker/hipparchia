@@ -1,5 +1,5 @@
 import { loadSketch, } from "../../pkg/dist/index.js";
-import { lineColToOffset, offsetToLineCol, parseRustcDiagnostics, } from "./diagnostics.js";
+import { appendSketchMacro, detectMissingSketchMacro, hasMissingMainError, lineColToOffset, offsetToLineCol, parseRustcDiagnostics, } from "./diagnostics.js";
 import { renderHighlightedCodeHtml } from "./syntax.js";
 import { BUNDLED_TEMPLATES, DEFAULT_SKETCH_SOURCE, } from "./templates.js";
 import { ensureServiceWorkerReady } from "./pwa.js";
@@ -514,6 +514,18 @@ function updateOutputToolbar() {
     tabRaw.textContent = outputTab === "raw" ? "[RAW*]" : "[RAW]";
     outputToolchainEl.textContent = `rustc ${rustcVersion}`;
 }
+function applyMissingSketchMacroFix(snippet) {
+    const nextSource = appendSketchMacro(codeEl.value, snippet);
+    codeEl.value = nextSource;
+    persistCurrentCode();
+    const lines = nextSource.replace(/\n$/, "").split("\n");
+    const lastLine = Math.max(1, lines.length);
+    jumpToLineCol(lastLine, 1);
+    updateTopBarButtons();
+    if (toolchainReady) {
+        requestCompile();
+    }
+}
 function renderDiagnosticsList() {
     if (currentDiagnostics.length > 0 && selectedDiagIdx >= currentDiagnostics.length) {
         selectedDiagIdx = currentDiagnostics.length - 1;
@@ -532,16 +544,20 @@ function renderDiagnosticsList() {
         problemsEmpty.textContent = buildStatusDetail;
         return;
     }
+    const missingMainFix = hasMissingMainError(currentDiagnostics)
+        ? detectMissingSketchMacro(codeEl.value)
+        : null;
     problemsEmpty.hidden = true;
     for (let idx = 0; idx < currentDiagnostics.length; idx++) {
         const diag = currentDiagnostics[idx];
         const li = document.createElement("li");
+        li.className = "diag-row";
+        if (focusedPane === "output" && idx === selectedDiagIdx) {
+            li.classList.add("is-selected");
+        }
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "diag-item";
-        if (focusedPane === "output" && idx === selectedDiagIdx) {
-            btn.classList.add("is-selected");
-        }
         btn.title = "Click or press Enter to jump to line";
         const tag = diag.severity === "error" ? "[ERR]" : "[WRN]";
         const headline = diag.code ? `[${diag.code}] ${diag.message}` : diag.message;
@@ -556,6 +572,18 @@ function renderDiagnosticsList() {
             jumpToLineCol(diag.line, diag.col);
         });
         li.appendChild(btn);
+        if (diag.severity === "error" && diag.code === "E0601" && missingMainFix !== null) {
+            const fixBtn = document.createElement("button");
+            fixBtn.type = "button";
+            fixBtn.className = "diag-fix-btn";
+            fixBtn.textContent = `[ADD ${missingMainFix}]`;
+            fixBtn.title = `Append \`${missingMainFix}\` to this file`;
+            fixBtn.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                applyMissingSketchMacroFix(missingMainFix);
+            });
+            li.appendChild(fixBtn);
+        }
         diagListEl.appendChild(li);
     }
 }
@@ -570,7 +598,7 @@ function renderOutputPane() {
         sections.push(`[GIF EXPORT ERROR]\n${gifExportError}`);
     }
     if (sketchLogs.length > 0) {
-        sections.push(`[SKETCH PRINTLN]\n${sketchLogs.join("\n")}`);
+        sections.push(`[SKETCH LOG]\n${sketchLogs.join("\n")}`);
     }
     if (lastRawCompilerOutput.trim().length > 0) {
         sections.push(lastRawCompilerOutput.trim());
@@ -1432,7 +1460,7 @@ function renderHelpOverlayContent() {
     const modules = [
         ["syntax", "Rust Syntax Highlighting (9-color + greyscale)"],
         ["explorer", "File Explorer (My Sketches, Templates, Examples)"],
-        ["output", "Output & Diagnostics (Problems / Raw + println)"],
+        ["output", "Output & Diagnostics (Problems / Raw + log)"],
         ["gif-export", "GIF Export & 128 KB Budget Preview"],
         ["compiler", "In-Browser rustc.wasm + WebGPU/CPU Runtime"],
     ];
@@ -1591,6 +1619,9 @@ function bindEvents() {
         persistCurrentCode();
         jumpHighlightLine = null;
         updateCodeView();
+        if (hasMissingMainError(currentDiagnostics)) {
+            renderDiagnosticsList();
+        }
         updateTopBarButtons();
         updateStatusBar();
         scheduleAutoCompile();
@@ -2017,9 +2048,12 @@ async function loadExamples() {
         }
     }
     const savedExample = storageGet("activeExample");
+    const defaultExampleId = examples.some((e) => e.id === "rectangle")
+        ? "rectangle"
+        : examples[0]?.id;
     const initialId = savedExample && examples.some((e) => e.id === savedExample)
         ? savedExample
-        : examples[0]?.id;
+        : defaultExampleId;
     if (initialId) {
         selectExampleById(initialId, false);
     }

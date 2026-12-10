@@ -38,7 +38,9 @@ if [[ "$REBUILD" -eq 1 ]] || \
   "${WEB_DIR}/build.sh"
 fi
 
-# 2. Ensure web/editor TypeScript is compiled and up to date.
+# 2. Ensure templates.ts is synced from starter.rs & boilerplates.md, then compile TypeScript.
+node "${SCRIPT_DIR}/sync-templates.mjs"
+
 NEEDS_TSC=0
 if [[ "$REBUILD" -eq 1 ]]; then
   NEEDS_TSC=1
