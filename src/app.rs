@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use hipparchia_core::renderer::{install_error_handler, Offscreen, Renderer};
-use hipparchia_core::{dither, sketch_name, with_context, Context, GifMode, Sketch, MAX_SIZE};
+use hipparchia_core::{sketch_name, with_context, Context, GifMode, Sketch, MAX_SIZE};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -178,13 +178,12 @@ impl<S: Sketch> App<S> {
         };
         let surface_view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let dither_cfg = self.h.dither_config();
-
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("hipparchia-frame-encoder"),
         });
-        // 1) scene at canvas size into the offscreen target (this is what the
-        //    GIF records — unaffected by zoom)
+        // 1) scene + pixel shaders + GPU dithering at canvas size into the
+        //    offscreen target (this is what the window blits and the GIF
+        //    records — unaffected by zoom)
         scene.render_frame(
             device,
             queue,
@@ -196,77 +195,23 @@ impl<S: Sketch> App<S> {
             self.h.images(),
         );
 
-        if let Some((algo, colors)) = dither_cfg {
-            // dithering is post-processing: scene + readback copy first, dither
-            // the pixels on the CPU, write them back into the canvas texture,
-            // then blit (window) — GIF records the same dithered buffer
+        // 2) copy (only when recording a GIF) and blit in one submit — live
+        //    preview skips GPU->CPU readback completely even when dithering is on
+        if recording {
             offscreen.encode_copy(&mut encoder);
-            queue.submit([encoder.finish()]);
+        }
+        blit.render(device, &mut encoder, &offscreen.view, &surface_view);
+        queue.submit([encoder.finish()]);
 
-            let mut rgba = match offscreen.map_readback(device) {
-                Ok(pixels) => pixels,
-                Err(e) => {
-                    eprintln!("dither: readback failed: {e}");
-                    frame.present();
-                    window.request_redraw();
-                    return;
-                }
-            };
-            dither::apply(&mut rgba, cw, ch, algo, colors);
-
-            // write back into the canvas texture (rows padded to 256 bytes)
-            let bpr = offscreen.bytes_per_row as usize;
-            let mut padded = vec![0u8; bpr * ch as usize];
-            for y in 0..ch as usize {
-                padded[y * bpr..y * bpr + cw as usize * 4]
-                    .copy_from_slice(&rgba[y * cw as usize * 4..(y + 1) * cw as usize * 4]);
-            }
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &offscreen.texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &padded,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(offscreen.bytes_per_row),
-                    rows_per_image: Some(ch),
-                },
-                wgpu::Extent3d { width: cw, height: ch, depth_or_array_layers: 1 },
-            );
-
-            if recording {
-                let path = self.h.gif_path().unwrap_or_default();
-                if self.h.record_gif_frame(cw, ch, &rgba) {
-                    println!("GIF saved: {path} ({cw}x{ch}, {} frames)", self.h.frame_count);
-                }
-            }
-
-            let mut blit_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("hipparchia-blit-encoder"),
-            });
-            blit.render(device, &mut blit_encoder, &offscreen.view, &surface_view);
-            queue.submit([blit_encoder.finish()]);
-        } else {
-            // no dithering: copy (if recording) and blit in one submit
-            if recording {
-                offscreen.encode_copy(&mut encoder);
-            }
-            blit.render(device, &mut encoder, &offscreen.view, &surface_view);
-            queue.submit([encoder.finish()]);
-
-            if recording {
-                match offscreen.map_readback(device) {
-                    Ok(rgba) => {
-                        let path = self.h.gif_path().unwrap_or_default();
-                        if self.h.record_gif_frame(cw, ch, &rgba) {
-                            println!("GIF saved: {path} ({cw}x{ch}, {} frames)", self.h.frame_count);
-                        }
+        if recording {
+            match offscreen.map_readback(device) {
+                Ok(rgba) => {
+                    let path = self.h.gif_path().unwrap_or_default();
+                    if self.h.record_gif_frame(cw, ch, &rgba) {
+                        println!("GIF saved: {path} ({cw}x{ch}, {} frames)", self.h.frame_count);
                     }
-                    Err(e) => eprintln!("save_gif: readback failed: {e}"),
                 }
+                Err(e) => eprintln!("save_gif: readback failed: {e}"),
             }
         }
 

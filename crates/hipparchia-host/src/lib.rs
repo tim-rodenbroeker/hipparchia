@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use hipparchia_core::renderer::{create_device, Offscreen, Renderer};
 use hipparchia_core::{
-    dither, Context, DitherAlgorithm, EllipseMode, GifConfig, GifMode, HighlightColor, RectMode,
+    Context, DitherAlgorithm, EllipseMode, GifConfig, GifMode, HighlightColor, RectMode,
     StrokeCap, UniformValue, MAX_SIZE,
 };
 use wasmtime::{Caller, Config, Engine, Extern, Instance, Linker, Module, Store, Trap};
@@ -207,12 +207,11 @@ impl SketchRunner {
         }
         call_export_void(&mut self.store, &self.instance, "hp_draw", self.fuel_limit)?;
 
-        let (cw, ch, dither_cfg, frame_cmds) = {
+        let (cw, ch, frame_cmds) = {
             let ctx = &mut self.store.data_mut().ctx;
             let (cw, ch) = ctx.canvas();
-            let dither_cfg = ctx.dither_config();
             let frame_cmds = ctx.take_frame_commands();
-            (cw, ch, dither_cfg, frame_cmds)
+            (cw, ch, frame_cmds)
         };
 
         let needs_new_offscreen = self
@@ -225,7 +224,7 @@ impl SketchRunner {
         }
         let offscreen = self.offscreen.as_ref().unwrap();
 
-        let mut rgba = {
+        let rgba = {
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -247,10 +246,6 @@ impl SketchRunner {
                 .map_readback(&self.device)
                 .map_err(SketchError::Render)?
         };
-
-        if let Some((algo, colors)) = dither_cfg {
-            dither::apply(&mut rgba, cw, ch, algo, colors);
-        }
 
         self.frame_width = cw;
         self.frame_height = ch;
@@ -348,12 +343,7 @@ impl SketchRunner {
             }
             call_export_void(&mut store, &instance, "hp_draw", self.fuel_limit)?;
 
-            let (dither_cfg, frame_cmds) = {
-                let ctx = &mut store.data_mut().ctx;
-                let dither_cfg = ctx.dither_config();
-                let frame_cmds = ctx.take_frame_commands();
-                (dither_cfg, frame_cmds)
-            };
+            let frame_cmds = store.data_mut().ctx.take_frame_commands();
 
             let mut encoder = self
                 .device
@@ -372,13 +362,9 @@ impl SketchRunner {
             );
             offscreen.encode_copy(&mut encoder);
             self.queue.submit([encoder.finish()]);
-            let mut rgba = offscreen
+            let rgba = offscreen
                 .map_readback(&self.device)
                 .map_err(SketchError::Render)?;
-
-            if let Some((algo, colors)) = dither_cfg {
-                dither::apply(&mut rgba, cw, ch, algo, colors);
-            }
 
             let finished = store.data_mut().ctx.record_gif_frame(cw, ch, &rgba);
             if finished || store.data().ctx.should_exit() {

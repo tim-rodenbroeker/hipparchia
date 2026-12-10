@@ -6,8 +6,8 @@ description: "Dithering algorithm used by dither(): error diffusion or ordered m
 
 | Variant | Description |
 |---|---|
-| `DitherAlgorithm::Floyd` | Floyd-Steinberg error diffusion: each pixel's quantization error is distributed to its right, bottom-left, bottom and bottom-right neighbors. Smooth gradients, slight noise texture. |
-| `DitherAlgorithm::Bayer` | Ordered dithering with a 4x4 Bayer matrix: each pixel is compared against a threshold from the matrix. Regular, crosshatch-like pattern, no error accumulation. |
+| `DitherAlgorithm::Floyd` | Floyd-Steinberg error diffusion: each gray pixel's quantization error is distributed to its right, bottom-left, bottom and bottom-right neighbors (redistributed among remaining gray neighbors at `highlight()` borders). Smooth gradients, slight noise texture. |
+| `DitherAlgorithm::Bayer` | Ordered dithering with a 4x4 Bayer matrix: each gray pixel is compared against a threshold from the matrix (`highlight()` pixels stay untouched). Regular, crosshatch-like pattern, no error accumulation. |
 
 ```rust
 use hipparchia::prelude::*;

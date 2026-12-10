@@ -62,6 +62,8 @@ pub struct Context {
     pub(crate) do_fill: bool,
     /// Whether shapes are stroked (`stroke` sets this, `no_stroke` clears it).
     pub(crate) do_stroke: bool,
+    /// Whether the current fill color comes from `highlight()` (spot color).
+    pub(crate) fill_is_highlight: bool,
     /// Spot color locked by the first `highlight` call (None = not chosen yet).
     pub(crate) highlight_color: Option<crate::color::HighlightColor>,
     /// Whether the "spot color already locked" warning was already printed.
@@ -149,6 +151,7 @@ impl Context {
             stroke_weight: 1.0,
             do_fill: true,
             do_stroke: true,
+            fill_is_highlight: false,
             highlight_color: None,
             highlight_color_warned: false,
             rect_mode: RectMode::Corner, // Processing default
@@ -198,6 +201,7 @@ impl Context {
             stroke_weight: 0.0,
             do_fill: false,
             do_stroke: false,
+            fill_is_highlight: false,
             highlight_color: None,
             highlight_color_warned: false,
             rect_mode: RectMode::Corner,
@@ -462,7 +466,11 @@ impl Context {
                 PendingRenderStep::Shader(draw) => steps.push(RenderStep::Shader(draw)),
             }
         }
-        FrameCommands { clear, steps }
+        FrameCommands {
+            clear,
+            steps,
+            dither: self.dither,
+        }
     }
 
     /// Hand the recorded geometry to the renderer and reset for the next frame.

@@ -94,6 +94,7 @@ impl Context {
     /// Set the fill gray level (0 = black, 127 = white).
     pub fn fill(&mut self, gray: u8) {
         self.fill = gray_color(gray);
+        self.fill_is_highlight = false;
         self.do_fill = true;
     }
 
@@ -112,6 +113,7 @@ impl Context {
             _ => {}
         }
         self.fill = self.highlight_color.unwrap().rgba();
+        self.fill_is_highlight = true;
         self.do_fill = true;
     }
 

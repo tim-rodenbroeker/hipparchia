@@ -14,9 +14,7 @@
 use hipparchia_core::renderer::{
     create_device_async, render_frame_to_rgba_cpu, Offscreen, Renderer,
 };
-use hipparchia_core::{
-    dither, Context, MemoryGifEncoder, UniformValue, GRAY_LEVELS, MAX_SIZE,
-};
+use hipparchia_core::{Context, MemoryGifEncoder, UniformValue, GRAY_LEVELS, MAX_SIZE};
 use wasm_bindgen::prelude::*;
 
 /// Maximum canvas width and height in pixels (`128`).
@@ -622,14 +620,13 @@ impl HipparchiaCore {
     }
 
     /// Consume recorded frame geometry, render to tightly packed RGBA8 using
-    /// WebGPU (if available) or the CPU raster fallback, apply post-process
-    /// dithering if enabled, and return the frame bytes.
+    /// WebGPU (if available, including GPU dithering) or the CPU raster
+    /// fallback (with CPU dithering), and return the frame bytes.
     pub async fn render_frame(&mut self) -> Result<Vec<u8>, JsValue> {
         let (cw, ch) = self.ctx.canvas();
-        let dither_cfg = self.ctx.dither_config();
         let frame_cmds = self.ctx.take_frame_commands();
 
-        let mut rgba = if let Some(gpu) = &mut self.gpu {
+        let rgba = if let Some(gpu) = &mut self.gpu {
             let needs_new = gpu
                 .offscreen
                 .as_ref()
@@ -669,10 +666,6 @@ impl HipparchiaCore {
             pixels
         };
 
-        if let Some((algo, colors)) = dither_cfg {
-            dither::apply(&mut rgba, cw, ch, algo, colors);
-        }
-
         self.last_width = cw;
         self.last_height = ch;
         self.last_rgba = rgba.clone();
@@ -683,16 +676,12 @@ impl HipparchiaCore {
     /// whether WebGPU was initialized).
     pub fn render_frame_cpu(&mut self) -> Vec<u8> {
         let (cw, ch) = self.ctx.canvas();
-        let dither_cfg = self.ctx.dither_config();
         let frame_cmds = self.ctx.take_frame_commands();
 
-        let (mut rgba, skipped_shaders) =
+        let (rgba, skipped_shaders) =
             render_frame_to_rgba_cpu((cw, ch), &frame_cmds, self.ctx.images());
         if skipped_shaders {
             self.ctx.report_cpu_shader_fallback_once();
-        }
-        if let Some((algo, colors)) = dither_cfg {
-            dither::apply(&mut rgba, cw, ch, algo, colors);
         }
 
         self.last_width = cw;
@@ -804,5 +793,29 @@ mod tests {
         assert!(err_logs[0].contains("line 2"), "got: {}", err_logs[0]);
         core.draw_shader_id(bad);
         assert!(core.take_logs().is_empty());
+    }
+
+    #[test]
+    fn cpu_core_dither_preserves_highlight_spot_color() {
+        for algo in [DitherAlgorithm::Bayer, DitherAlgorithm::Floyd] {
+            let mut core = HipparchiaCore::new(32, 32);
+            core.dither(algo, 2);
+            core.begin_frame();
+            core.background(64);
+            core.no_stroke();
+            core.highlight(HighlightColor::Magenta);
+            core.rect(8.0, 8.0, 16.0, 16.0);
+            let rgba = core.render_frame_cpu();
+            let center = (16 * 32 + 16) * 4;
+            assert_eq!(
+                &rgba[center..center + 4],
+                &[255, 0, 255, 255],
+                "{algo:?} must preserve exact Magenta spot color"
+            );
+            // Corner gray pixel must be quantized to 0 or 255 and achromatic
+            assert_eq!(rgba[0], rgba[1]);
+            assert_eq!(rgba[1], rgba[2]);
+            assert!(rgba[0] == 0 || rgba[0] == 255);
+        }
     }
 }

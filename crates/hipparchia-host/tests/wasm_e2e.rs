@@ -730,3 +730,71 @@ sketch!(BrokenShader);
     // Canvas preserved at background(100) (~201)
     assert!((runner.frame().rgba[0] as i32 - 201).abs() <= 1);
 }
+
+#[test]
+fn wasm_host_gpu_dither_preserves_highlight_in_preview_and_gif() {
+    for (tag, algo_src) in [
+        ("hl-dither-floyd", "DitherAlgorithm::Floyd"),
+        ("hl-dither-bayer", "DitherAlgorithm::Bayer"),
+    ] {
+        let code = format!(
+            r#"
+use hipparchia::prelude::*;
+
+#[derive(Default)]
+struct HlDither;
+
+impl Sketch for HlDither {{
+    fn setup(&mut self) {{
+        size(32, 32);
+        dither({algo_src}, 2);
+        dur(2);
+    }}
+
+    fn draw(&mut self) {{
+        no_stroke();
+        for y in 0..height() {{
+            let level = map(y as f32, 0.0, height() as f32, 0.0, 127.0) as u8;
+            fill(level);
+            rect(0.0, y as f32, width() as f32, 1.0);
+        }}
+        highlight(HighlightColor::Green);
+        rect(8.0, 8.0, 16.0, 16.0);
+    }}
+}}
+
+sketch!(HlDither);
+"#
+        );
+        let wasm = compile_inline_wasm(&code, "hipparchia", tag);
+        let _gpu = gpu_test_lock();
+        let mut runner = SketchRunner::new(&wasm, repo_root()).expect("load ok");
+        runner.setup().expect("setup ok");
+        runner.step().expect("step ok");
+        let frame = runner.frame();
+        let center = (16 * 32 + 16) * 4;
+        assert_eq!(
+            &frame.rgba[center..center + 4],
+            &[0, 255, 0, 255],
+            "{tag}: highlight center must stay pure green in preview"
+        );
+        // Export GIF and verify decoded frame also keeps green highlight
+        let dir = temp_test_dir(tag);
+        let gif_path = dir.join("out.gif");
+        runner.export_gif(&gif_path, 15, 2).expect("export_gif ok");
+        let file = std::fs::File::open(&gif_path).expect("open gif");
+        let decoder =
+            image::codecs::gif::GifDecoder::new(std::io::BufReader::new(file)).expect("decode gif");
+        let frames = image::AnimationDecoder::into_frames(decoder)
+            .collect_frames()
+            .expect("collect frames");
+        assert_eq!(frames.len(), 2);
+        let px = frames[0].buffer().get_pixel(16, 16);
+        assert_eq!(
+            px.0,
+            [0, 255, 0, 255],
+            "{tag}: highlight center must stay pure green in exported GIF"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

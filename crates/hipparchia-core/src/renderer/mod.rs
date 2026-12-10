@@ -5,6 +5,7 @@
 //! vertex shader via a resolution uniform. Fills and strokes are both emitted
 //! as triangles — strokes as quads around each segment (see `crate::shapes`).
 
+mod dither_gpu;
 mod pipeline;
 mod readback;
 pub mod software;

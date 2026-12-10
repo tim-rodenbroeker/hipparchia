@@ -122,7 +122,7 @@ pub fn run_headless<S: Sketch + 'static>(
         h.check_duration();
         with_context(&mut h, || sketch.draw());
         let frame = h.take_frame_commands();
-        let mut rgba = renderer::render_frame_to_rgba(
+        let rgba = renderer::render_frame_to_rgba(
             &device,
             &queue,
             &mut renderer,
@@ -130,10 +130,6 @@ pub fn run_headless<S: Sketch + 'static>(
             &frame,
             h.images(),
         )?;
-        // post-process dithering (if enabled) before the frame is recorded
-        if let Some((algo, colors)) = h.dither_config() {
-            dither::apply(&mut rgba, cw, ch, algo, colors);
-        }
         let path = h.gif_path().unwrap_or_default();
         if h.record_gif_frame(cw, ch, &rgba) {
             println!("GIF saved: {path} ({cw}x{ch}, {} frames)", h.frame_count);

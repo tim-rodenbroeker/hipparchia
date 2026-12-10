@@ -17,6 +17,15 @@ dither(DitherAlgorithm::Floyd, 3); // 3 gray levels: black, mid gray, white
 dither(DitherAlgorithm::Bayer, 4); // 4 gray levels, ordered pattern
 ```
 
-Dithering is applied to the offscreen canvas each frame, after drawing and
-before both the window blit and the GIF encoding — the preview and the export
-always match. Without `dither`, all 128 gray levels are available.
+Dithering runs on the GPU as a post-process on the offscreen canvas each frame
+(4x4 Bayer as a fragment pass, Floyd-Steinberg as a compute pass), after all
+drawing and shaders and before both the window blit and GIF encoding — the
+preview and export always match. When WebGPU is unavailable (for example in the
+browser CPU fallback), a byte-identical CPU implementation runs instead.
+Without `dither`, all 128 gray levels are available.
+
+Pixels drawn with `highlight()` are excluded from dithering via an explicit
+highlight mask and keep their exact spot color in both the preview and the
+exported GIF. For Floyd-Steinberg, quantization error never crosses into
+highlight pixels; error that would flow into a highlight neighbor is
+redistributed to the remaining gray neighbors.

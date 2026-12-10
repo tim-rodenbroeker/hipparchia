@@ -63,7 +63,8 @@ sketch!(Vignette);
 - **Greyscale & dithering**: Hipparchia converts each shader's RGB output
   (clamped to `0..1`) to Rec. 601 luminance
   (`0.299 * r + 0.587 * g + 0.114 * b`) and quantizes it to the 128 gray levels
-  (`round(luma * 127.0) / 127.0`), matching `image()` and `fill()`. If
+  (`round(luma * 127.0) / 127.0`), matching `image()` and `fill()`. Pixels
+  drawn with `highlight()` are left unchanged at their exact spot color. If
   `dither(...)` is enabled, dithering runs after all drawing and shaders, so
   both the preview window and exported GIF show the final result.
 - **Validation**: WGSL is validated immediately with `naga`. Errors report line
