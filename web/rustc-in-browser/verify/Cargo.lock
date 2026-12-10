@@ -844,18 +844,20 @@ dependencies = [
 
 [[package]]
 name = "hipparchia-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "gif",
  "image",
+ "js-sys",
+ "naga",
  "pollster",
  "wgpu",
 ]
 
 [[package]]
 name = "hipparchia-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hipparchia-core",
  "thiserror 2.0.21",

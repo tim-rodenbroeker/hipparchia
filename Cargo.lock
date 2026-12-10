@@ -1876,7 +1876,7 @@ checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
 name = "hipparchia"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hipparchia-core",
  "hipparchia-sketch",
@@ -1888,7 +1888,7 @@ dependencies = [
 
 [[package]]
 name = "hipparchia-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "gif",
@@ -1901,7 +1901,7 @@ dependencies = [
 
 [[package]]
 name = "hipparchia-editor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dirs",
  "eframe",
@@ -1917,7 +1917,7 @@ dependencies = [
 
 [[package]]
 name = "hipparchia-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hipparchia-core",
  "image",
@@ -1929,11 +1929,11 @@ dependencies = [
 
 [[package]]
 name = "hipparchia-sketch"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "hipparchia-wasm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hipparchia-core",
  "js-sys",
