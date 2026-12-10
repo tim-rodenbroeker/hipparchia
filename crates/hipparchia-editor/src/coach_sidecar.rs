@@ -786,9 +786,41 @@ fn main() {
     let health_hits = AtomicUsize::new(0);
     for stream in listener.incoming().flatten() {
         let mut s = stream;
-        let mut buf = [0u8; 8192];
-        let n = s.read(&mut buf).unwrap_or(0);
-        let req = String::from_utf8_lossy(&buf[..n]);
+        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut header_end: Option<usize> = None;
+        let mut content_length: usize = 0;
+        loop {
+            if let Some(end) = header_end {
+                if data.len() >= end + content_length {
+                    break;
+                }
+            }
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    data.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let headers = String::from_utf8_lossy(&data[..end]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_length = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let req = String::from_utf8_lossy(&data);
         if req.starts_with("GET /health") {
             let hit = health_hits.fetch_add(1, Ordering::Relaxed);
             if hit == 0 {
@@ -825,6 +857,7 @@ fn main() {
             );
             let _ = s.write_all(resp.as_bytes());
         }
+        let _ = s.flush();
     }
 }
 "##;
