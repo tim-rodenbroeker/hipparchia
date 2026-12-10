@@ -10,7 +10,9 @@
 //! Hidden and inert when the Coach is turned off or disabled via `--no-ai` / `ai=off`.
 
 use crate::coach::{
-    CoachMode, CoachPromptContext, CodeVerifyResult, DEFAULT_COACH_ENDPOINT, DEFAULT_COACH_MODEL,
+    format_coach_error, format_code_rationale, format_explain_response, CoachMode,
+    CoachPromptContext, CodeDiffSummary, CodeVerifyResult, DiffLineKind,
+    DEFAULT_COACH_CONTEXT_WINDOW, DEFAULT_COACH_ENDPOINT, DEFAULT_COACH_MODEL,
 };
 use crate::coach_catalogue::CoachRefDoc;
 use crate::coach_models::{
@@ -118,6 +120,7 @@ pub struct CoachPaneState {
     pub sidecar_start_id: u64,
     pub sidecar_cancel: Option<Arc<AtomicBool>>,
     pub sidecar_endpoint: Option<String>,
+    pub sidecar_context_size: Option<usize>,
     pub sidecar_model_id: Option<String>,
     pub sidecar_used_gpu: bool,
     pub sidecar_notice: Option<String>,
@@ -141,6 +144,8 @@ pub struct CoachPaneState {
     pub response_text: String,
     pub retrieved_docs: Vec<&'static CoachRefDoc>,
     pub code_verify: Option<CodeVerifyResult>,
+    pub code_diff: Option<CodeDiffSummary>,
+    pub request_sketch_source: Option<String>,
     pub focused_diagnostic_summary: Option<String>,
     pub last_context: Option<CoachPromptContext>,
 }
@@ -174,6 +179,7 @@ impl Default for CoachPaneState {
             sidecar_start_id: 0,
             sidecar_cancel: None,
             sidecar_endpoint: None,
+            sidecar_context_size: None,
             sidecar_model_id: None,
             sidecar_used_gpu: false,
             sidecar_notice: None,
@@ -193,6 +199,8 @@ impl Default for CoachPaneState {
             response_text: String::new(),
             retrieved_docs: Vec::new(),
             code_verify: None,
+            code_diff: None,
+            request_sketch_source: None,
             focused_diagnostic_summary: None,
             last_context: None,
         }
@@ -269,6 +277,16 @@ impl CoachPaneState {
         match self.engine {
             CoachEngine::BuiltIn => &self.builtin_model_id,
             CoachEngine::External => &self.model,
+        }
+    }
+
+    /// Returns the active context window size in tokens for the selected engine.
+    pub fn active_context_window(&self) -> usize {
+        match self.engine {
+            CoachEngine::BuiltIn => self
+                .sidecar_context_size
+                .unwrap_or(crate::coach_sidecar::DEFAULT_CONTEXT_SIZE as usize),
+            CoachEngine::External => DEFAULT_COACH_CONTEXT_WINDOW,
         }
     }
 
@@ -1296,12 +1314,41 @@ pub fn show_coach_panel(
                             }
 
                             if let Some(err) = &state.server_error {
+                                let formatted = format_coach_error(err);
                                 egui::Frame::NONE
                                     .fill(palette.surface)
                                     .stroke(palette.strong_rule())
                                     .inner_margin(Margin::same(6))
                                     .show(ui, |ui| {
-                                        ui.label(RichText::new(err).color(palette.fg).small());
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&formatted.summary)
+                                                    .color(palette.fg)
+                                                    .small(),
+                                            )
+                                            .wrap(),
+                                        );
+                                        if let Some(details) = &formatted.details {
+                                            ui.add_space(3.0);
+                                            egui::CollapsingHeader::new(
+                                                RichText::new("[DETAILS]")
+                                                    .color(palette.muted)
+                                                    .small(),
+                                            )
+                                            .id_salt("coach_error_details")
+                                            .default_open(false)
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(details)
+                                                            .color(palette.muted)
+                                                            .small(),
+                                                    )
+                                                    .wrap()
+                                                    .selectable(true),
+                                                );
+                                            });
+                                        }
                                         ui.add_space(4.0);
                                         ui.horizontal(|ui| {
                                             if state.engine == CoachEngine::External {
@@ -1322,27 +1369,127 @@ pub fn show_coach_panel(
                                 ui.add_space(6.0);
                             }
 
-                            if state.response_text.is_empty() && !state.streaming {
-                                let intro = match state.mode {
-                                    CoachMode::Hint => {
-                                        "HINT mode: short nudge + reference link (no full code).\nClick [EXPLAIN] on any problem below, or ask about your sketch."
+                            if state.mode == CoachMode::Code {
+                                if let Some(diff) = &state.code_diff {
+                                    if !diff.prose.is_empty() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&diff.prose).color(palette.fg),
+                                            )
+                                            .wrap()
+                                            .selectable(true),
+                                        );
+                                        ui.add_space(6.0);
                                     }
-                                    CoachMode::Explain => {
-                                        "EXPLAIN mode: beginner-friendly explanation of errors and Hipparchia APIs.\nClick [EXPLAIN] on any problem below, or ask a question."
+                                    if diff.hunks.is_empty() {
+                                        ui.label(
+                                            RichText::new("(No lines changed.)")
+                                                .color(palette.muted)
+                                                .small(),
+                                        );
+                                    } else {
+                                        for (h_idx, hunk) in diff.hunks.iter().enumerate() {
+                                            if h_idx > 0 {
+                                                ui.add_space(4.0);
+                                            }
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&hunk.header)
+                                                        .color(palette.muted)
+                                                        .monospace()
+                                                        .small(),
+                                                )
+                                                .selectable(true),
+                                            );
+                                            for line in &hunk.lines {
+                                                let (prefix, color, strong, bg) = match line.kind {
+                                                    DiffLineKind::Add => {
+                                                        ('+', palette.fg, true, Some(palette.surface))
+                                                    }
+                                                    DiffLineKind::Del => {
+                                                        ('-', palette.muted, false, Some(palette.surface))
+                                                    }
+                                                    DiffLineKind::Context => {
+                                                        (' ', palette.muted, false, None)
+                                                    }
+                                                };
+                                                let mut rt = RichText::new(format!(
+                                                    "{prefix}{}",
+                                                    line.text
+                                                ))
+                                                .color(color)
+                                                .monospace()
+                                                .small();
+                                                if strong {
+                                                    rt = rt.strong();
+                                                }
+                                                if let Some(fill) = bg {
+                                                    rt = rt.background_color(fill);
+                                                }
+                                                ui.add(
+                                                    egui::Label::new(rt).wrap().selectable(true),
+                                                );
+                                            }
+                                        }
                                     }
-                                    CoachMode::Code => {
-                                        "CODE mode: suggests a minimal fix and compiles it with rustc before [APPLY] appears."
+                                } else if state.streaming || state.verifying_code {
+                                    let rationale = format_code_rationale(&state.response_text);
+                                    let display = if rationale.is_empty() {
+                                        "Generating minimal fix..."
+                                    } else {
+                                        rationale.as_str()
+                                    };
+                                    ui.add(
+                                        egui::Label::new(RichText::new(display).color(palette.fg))
+                                            .wrap()
+                                            .selectable(true),
+                                    );
+                                } else if state.response_text.is_empty() {
+                                    ui.label(
+                                        RichText::new(
+                                            "CODE mode: suggests a minimal fix, shows changed lines, and compiles with rustc before [APPLY] appears.",
+                                        )
+                                        .color(palette.muted)
+                                        .small(),
+                                    );
+                                } else {
+                                    let rationale = format_code_rationale(&state.response_text);
+                                    if !rationale.is_empty() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&rationale).color(palette.fg),
+                                            )
+                                            .wrap()
+                                            .selectable(true),
+                                        );
                                     }
-                                };
-                                ui.label(RichText::new(intro).color(palette.muted).small());
+                                }
                             } else {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&state.response_text).color(palette.fg),
-                                    )
-                                    .wrap()
-                                    .selectable(true),
-                                );
+                                let visible_text = if state.mode == CoachMode::Explain {
+                                    format_explain_response(&state.response_text, !state.streaming)
+                                } else {
+                                    state.response_text.clone()
+                                };
+                                if visible_text.is_empty() && !state.streaming {
+                                    let intro = match state.mode {
+                                        CoachMode::Hint => {
+                                            "HINT mode: short nudge + reference link (no full code).\nClick [EXPLAIN] on any problem below, or ask about your sketch."
+                                        }
+                                        CoachMode::Explain => {
+                                            "EXPLAIN mode: beginner-friendly prose explanation of errors and Hipparchia APIs.\nClick [EXPLAIN] on any problem below, or ask a question."
+                                        }
+                                        CoachMode::Code => unreachable!(),
+                                    };
+                                    ui.label(RichText::new(intro).color(palette.muted).small());
+                                } else if !visible_text.is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&visible_text).color(palette.fg),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                }
                             }
 
                             if state.streaming {
@@ -1510,13 +1657,19 @@ mod tests {
 
         // Once sidecar is up on loopback, built-in engine is ready with its own endpoint & model ID.
         state.sidecar_endpoint = Some("http://127.0.0.1:45678/v1".to_string());
+        state.sidecar_context_size = Some(4096);
         state.builtin_model_id = "qwen2.5-coder-0.5b".to_string();
         assert_eq!(
             state.active_chat_endpoint(),
             Some("http://127.0.0.1:45678/v1")
         );
         assert_eq!(state.active_chat_model(), "qwen2.5-coder-0.5b");
+        assert_eq!(state.active_context_window(), 4096);
         assert!(state.is_chat_ready());
+        // If sidecar started with a custom context size, active_context_window tracks it.
+        state.sidecar_context_size = Some(8192);
+        assert_eq!(state.active_context_window(), 8192);
+        state.sidecar_context_size = Some(4096);
 
         // While downloading or starting, built-in engine is not ready for chat.
         state.sidecar_starting = true;

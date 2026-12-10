@@ -24,6 +24,10 @@ import {
   detectWebGpuSupport,
   FakeCoachBackend,
   findCoachModel,
+  formatCoachError,
+  formatCodeDiffSummary,
+  formatCodeRationale,
+  formatExplainResponse,
   formatSizeMB,
   isWebLlmRuntimeLoaded,
   parseAiPolicy,
@@ -31,9 +35,11 @@ import {
   WebLlmCoachBackend,
   type AiPolicy,
   type CoachBackend,
+  type CoachErrorDisplay,
   type CoachMode,
   type CoachPromptContext,
   type CodeVerifyResult,
+  type DiffHunk,
 } from "./coach.js";
 import type { CoachRefDoc } from "./coach_catalogue.js";
 import {
@@ -379,7 +385,8 @@ let coachVerifying = false;
 let coachRequestSeq = 0;
 let coachAbortController: AbortController | null = null;
 let coachResponseText = "";
-let coachErrorText: string | null = null;
+let coachCodeDiffView: { prose: string; hunks: DiffHunk[]; diffText: string } | null = null;
+let coachError: CoachErrorDisplay | null = null;
 let coachFocusedDiagSummary: string | null = null;
 let coachRetrievedDocs: CoachRefDoc[] = [];
 let coachCodeVerify: CodeVerifyResult | null = null;
@@ -755,7 +762,8 @@ function renderCoachOptInDialog(): void {
 
     const meta = document.createElement("div");
     meta.className = "small muted";
-    meta.textContent = `Download: ~${formatSizeMB(m.downloadMB)} | VRAM: ~${formatSizeMB(m.vramMB)} | ${m.recommendedRamGB}+ GB RAM | ${m.license}`;
+    const ctxLabel = `${Math.round(m.contextWindow / 1024)}K ctx`;
+    meta.textContent = `Download: ~${formatSizeMB(m.downloadMB)} | VRAM: ~${formatSizeMB(m.vramMB)} | ${ctxLabel} | ${m.recommendedRamGB}+ GB RAM | ${m.license}`;
 
     main.append(title, meta);
     label.append(radio, main);
@@ -800,7 +808,7 @@ async function ensureCoachModelLoaded(): Promise<boolean> {
     return true;
   }
   coachLoadingModel = true;
-  coachErrorText = null;
+  coachError = null;
   coachProgressWrap.hidden = false;
   coachProgressText.textContent = `Loading ${model.label}...`;
   coachProgressFill.style.width = "4%";
@@ -819,7 +827,7 @@ async function ensureCoachModelLoaded(): Promise<boolean> {
   } catch (err) {
     coachLoadingModel = false;
     coachProgressWrap.hidden = true;
-    coachErrorText = `Failed to load local model ${model.label}: ${String(err)}`;
+    coachError = formatCoachError(err);
     renderCoachPane();
     return false;
   }
@@ -833,7 +841,8 @@ async function removeCoachModel(): Promise<void> {
   await coachBackend.removeModel(modelId);
   coachOptedIn = false;
   coachResponseText = "";
-  coachErrorText = null;
+  coachCodeDiffView = null;
+  coachError = null;
   coachRetrievedDocs = [];
   coachCodeVerify = null;
   coachFocusedDiagSummary = null;
@@ -889,8 +898,9 @@ async function runCoachRequest(
   const mySeq = coachRequestSeq;
   const abort = new AbortController();
   coachAbortController = abort;
-  coachErrorText = null;
+  coachError = null;
   coachResponseText = "";
+  coachCodeDiffView = null;
   coachCodeVerify = null;
   coachFocusedDiagSummary = focusedDiagnostic
     ? `line ${focusedDiagnostic.line}:${focusedDiagnostic.col} ${
@@ -900,21 +910,32 @@ async function runCoachRequest(
       }`
     : null;
 
-  const promptCtx: CoachPromptContext = {
+  const sketchAtRequest = codeEl.value;
+  const basePromptCtx: CoachPromptContext = {
     mode,
     question,
-    sketchSource: codeEl.value,
+    sketchSource: sketchAtRequest,
     diagnostics: [...currentDiagnostics],
     focusedDiagnostic,
+    contextWindow: coachBackend.activeContextWindow(coachSelectedModelId),
   };
-  const assembled = assembleCoachPrompt(promptCtx);
+  let assembled = assembleCoachPrompt(basePromptCtx);
   coachRetrievedDocs = assembled.retrievedDocs;
-  coachLastContext = promptCtx;
+  coachLastContext = basePromptCtx;
   renderCoachPane();
 
   const ready = await ensureCoachModelLoaded();
   if (!ready || mySeq !== coachRequestSeq || abort.signal.aborted) {
     return;
+  }
+
+  // Re-assemble if loading fell back to a smaller context window.
+  const activeCtx = coachBackend.activeContextWindow(coachSelectedModelId);
+  if (activeCtx !== assembled.contextWindow) {
+    const updatedCtx: CoachPromptContext = { ...basePromptCtx, contextWindow: activeCtx };
+    assembled = assembleCoachPrompt(updatedCtx);
+    coachRetrievedDocs = assembled.retrievedDocs;
+    coachLastContext = updatedCtx;
   }
 
   coachStreaming = true;
@@ -928,9 +949,15 @@ async function runCoachRequest(
       onDelta: (chunk) => {
         if (mySeq !== coachRequestSeq || abort.signal.aborted) return;
         coachResponseText += chunk;
-        coachResponseEl.hidden = false;
+        const visible =
+          mode === "explain"
+            ? formatExplainResponse(coachResponseText, false)
+            : mode === "code"
+              ? formatCodeRationale(coachResponseText) || "Generating minimal fix..."
+              : coachResponseText;
+        coachResponseEl.hidden = visible.length === 0;
         coachIntroEl.hidden = true;
-        coachResponseEl.textContent = coachResponseText;
+        coachResponseEl.textContent = visible;
         coachBodyEl.scrollTop = coachBodyEl.scrollHeight;
       },
     });
@@ -944,15 +971,33 @@ async function runCoachRequest(
       coachResponseText = full;
     }
 
-    if (mode === "code") {
+    if (mode === "explain") {
+      coachResponseText = formatExplainResponse(coachResponseText, true);
+    } else if (mode === "code") {
       coachVerifying = true;
       renderCoachPane();
-      const verify = await verifyCodeFixWith(coachResponseText, compileCandidateViaWorker);
+      const errorLine =
+        focusedDiagnostic?.line ??
+        basePromptCtx.diagnostics.find((d) => d.severity === "error")?.line ??
+        basePromptCtx.diagnostics[0]?.line ??
+        null;
+      const verify = await verifyCodeFixWith(coachResponseText, compileCandidateViaWorker, {
+        originalSource: sketchAtRequest,
+        errorLine,
+      });
       if (mySeq !== coachRequestSeq || abort.signal.aborted) {
         return;
       }
       coachVerifying = false;
       coachCodeVerify = verify;
+      if (verify.ok) {
+        coachCodeDiffView = formatCodeDiffSummary(
+          coachResponseText,
+          sketchAtRequest,
+          verify.code,
+          2,
+        );
+      }
     }
 
     renderCoachPane();
@@ -962,9 +1007,85 @@ async function runCoachRequest(
     }
     coachStreaming = false;
     coachVerifying = false;
-    coachErrorText = `Coach error: ${String(err)}`;
+    coachError = formatCoachError(err);
     renderCoachPane();
   }
+}
+
+function renderCoachErrorBox(): void {
+  coachErrorBoxEl.replaceChildren();
+  coachErrorBoxEl.hidden = coachError === null;
+  if (coachError === null) return;
+
+  const summaryEl = document.createElement("div");
+  summaryEl.className = "coach-error-summary";
+  summaryEl.textContent = coachError.summary;
+  coachErrorBoxEl.appendChild(summaryEl);
+
+  if (coachError.details && coachError.details !== coachError.summary) {
+    const detailsEl = document.createElement("details");
+    detailsEl.className = "coach-error-details";
+    const toggleEl = document.createElement("summary");
+    toggleEl.textContent = "[DETAILS]";
+    const preEl = document.createElement("pre");
+    preEl.className = "coach-error-raw";
+    preEl.textContent = coachError.details;
+    detailsEl.append(toggleEl, preEl);
+    coachErrorBoxEl.appendChild(detailsEl);
+  }
+}
+
+function renderCoachResponseContent(): void {
+  if (coachMode === "code" && coachCodeDiffView !== null) {
+    const frag = document.createDocumentFragment();
+    if (coachCodeDiffView.prose) {
+      const proseSpan = document.createElement("span");
+      proseSpan.className = "coach-diff-prose";
+      proseSpan.textContent = `${coachCodeDiffView.prose}\n\n`;
+      frag.appendChild(proseSpan);
+    }
+    if (coachCodeDiffView.hunks.length === 0) {
+      const noneSpan = document.createElement("span");
+      noneSpan.className = "coach-diff-hunk";
+      noneSpan.textContent = "(No lines changed.)";
+      frag.appendChild(noneSpan);
+    } else {
+      for (let hIdx = 0; hIdx < coachCodeDiffView.hunks.length; hIdx++) {
+        const hunk = coachCodeDiffView.hunks[hIdx];
+        if (hIdx > 0) {
+          frag.appendChild(document.createTextNode("\n"));
+        }
+        const headerEl = document.createElement("span");
+        headerEl.className = "coach-diff-hunk";
+        headerEl.textContent = `${hunk.header}\n`;
+        frag.appendChild(headerEl);
+        for (let lIdx = 0; lIdx < hunk.lines.length; lIdx++) {
+          const line = hunk.lines[lIdx];
+          const prefix = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
+          const span = document.createElement("span");
+          span.className = `coach-diff-line is-${line.kind}`;
+          const newline = lIdx < hunk.lines.length - 1 || hIdx < coachCodeDiffView.hunks.length - 1 ? "\n" : "";
+          span.textContent = `${prefix}${line.text}${newline}`;
+          frag.appendChild(span);
+        }
+      }
+    }
+    coachResponseEl.hidden = false;
+    coachResponseEl.replaceChildren(frag);
+    return;
+  }
+
+  const displayText =
+    coachMode === "explain"
+      ? formatExplainResponse(coachResponseText, !coachStreaming)
+      : coachMode === "code"
+        ? coachStreaming || coachVerifying
+          ? formatCodeRationale(coachResponseText) || "Generating minimal fix..."
+          : formatCodeRationale(coachResponseText)
+        : coachResponseText;
+  const hasText = displayText.length > 0;
+  coachResponseEl.hidden = !hasText;
+  coachResponseEl.textContent = displayText;
 }
 
 function renderCoachPane(): void {
@@ -993,22 +1114,18 @@ function renderCoachPane(): void {
     coachDiagBannerEl.textContent = `DIAG: ${coachFocusedDiagSummary}`;
   }
 
-  coachErrorBoxEl.hidden = coachErrorText === null;
-  if (coachErrorText !== null) {
-    coachErrorBoxEl.textContent = coachErrorText;
-  }
+  renderCoachErrorBox();
+  renderCoachResponseContent();
 
-  const hasText = coachResponseText.length > 0;
-  coachResponseEl.hidden = !hasText;
-  coachResponseEl.textContent = coachResponseText;
-  coachIntroEl.hidden = hasText || coachStreaming || coachLoadingModel;
+  const hasVisibleResponse = !coachResponseEl.hidden;
+  coachIntroEl.hidden = hasVisibleResponse || coachStreaming || coachLoadingModel;
   if (!coachIntroEl.hidden) {
     coachIntroEl.textContent =
       coachMode === "hint"
         ? "HINT mode: short nudge + reference link (no full code).\nClick [EXPLAIN] on any problem below, or ask about your sketch."
         : coachMode === "explain"
-          ? "EXPLAIN mode: beginner-friendly explanation of errors and Hipparchia APIs.\nClick [EXPLAIN] on any problem below, or ask a question."
-          : "CODE mode: suggests a minimal fix and compiles it with rustc before [APPLY] appears.";
+          ? "EXPLAIN mode: beginner-friendly prose explanation of errors and Hipparchia APIs.\nClick [EXPLAIN] on any problem below, or ask a question."
+          : "CODE mode: suggests a minimal fix, shows changed lines, and compiles with rustc before [APPLY] appears.";
   }
 
   coachRefsEl.replaceChildren();
@@ -3465,11 +3582,18 @@ function bindEvents(): void {
   });
 
   // Coach panel & opt-in modal controls
+  const currentCoachDiag = (): CompilerDiagnostic | null =>
+    currentDiagnostics[selectedDiagIdx] ??
+    currentDiagnostics.find((d) => d.severity === "error") ??
+    currentDiagnostics[0] ??
+    null;
+
   coachModeHintBtn.addEventListener("click", () => {
     coachMode = "hint";
     coachCodeVerify = null;
+    coachCodeDiffView = null;
     if (coachLastContext) {
-      void runCoachRequest("hint", coachLastContext.question, coachLastContext.focusedDiagnostic);
+      void runCoachRequest("hint", coachLastContext.question, currentCoachDiag());
     } else {
       renderCoachPane();
     }
@@ -3477,8 +3601,9 @@ function bindEvents(): void {
   coachModeExplainBtn.addEventListener("click", () => {
     coachMode = "explain";
     coachCodeVerify = null;
+    coachCodeDiffView = null;
     if (coachLastContext) {
-      void runCoachRequest("explain", coachLastContext.question, coachLastContext.focusedDiagnostic);
+      void runCoachRequest("explain", coachLastContext.question, currentCoachDiag());
     } else {
       renderCoachPane();
     }
@@ -3486,8 +3611,9 @@ function bindEvents(): void {
   coachModeCodeBtn.addEventListener("click", () => {
     coachMode = "code";
     coachCodeVerify = null;
+    coachCodeDiffView = null;
     if (coachLastContext) {
-      void runCoachRequest("code", coachLastContext.question, coachLastContext.focusedDiagnostic);
+      void runCoachRequest("code", coachLastContext.question, currentCoachDiag());
     } else {
       renderCoachPane();
     }
@@ -3517,11 +3643,7 @@ function bindEvents(): void {
     ev.preventDefault();
     const q = coachInputEl.value;
     coachInputEl.value = "";
-    const diag =
-      q.trim().length === 0
-        ? currentDiagnostics[selectedDiagIdx] ?? currentDiagnostics[0] ?? null
-        : null;
-    void runCoachRequest(coachMode, q, diag);
+    void runCoachRequest(coachMode, q, currentCoachDiag());
   });
 
   btnCoachOptInClose.addEventListener("click", () => setCoachOptInOpen(false));

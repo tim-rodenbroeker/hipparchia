@@ -18,15 +18,26 @@ import {
 } from "../../scripts/generate-completions.mjs";
 import {
   assembleCoachPrompt,
+  buildCodeFixCandidates,
   COACH_WEB_MODELS,
+  computeLineDiff,
   defaultCoachModel,
+  estimateTokens,
   FakeCoachBackend,
+  formatCoachError,
+  formatCodeDiffSummary,
+  formatCodeRationale,
+  formatExplainResponse,
   isWebLlmRuntimeLoaded,
   modeSystemInstruction,
   parseAiPolicy,
+  promptTokenBudget,
+  reservedOutputTokens,
   resetWebLlmRuntimeStateForTest,
+  resolveTargetContextWindow,
   retrieveReferenceDocs,
   setWebLlmImporterForTest,
+  stripCodeBlocksForExplain,
   verifyCodeFixWith,
   WebLlmCoachBackend,
 } from "./dist/coach.js";
@@ -920,4 +931,361 @@ test("web auto-indent handles multi-line raw strings (WGSL) and suppresses rules
   assert.equal(computeClosingCharDedent(inBlock, inBlock.length, inBlock.length, "}"), null);
   const inStr = '    let s = "\n        ';
   assert.equal(computeClosingCharDedent(inStr, inStr.length, inStr.length, "}"), null);
+});
+
+function makeLargeSketch(totalLines, errorLine) {
+  const lines = [
+    "use hipparchia::prelude::*;",
+    "#[derive(Default)]",
+    "struct BigSketch {",
+    "    phase: f32,",
+    "}",
+    "impl Sketch for BigSketch {",
+    "    fn setup(&mut self) {",
+    "        size(128, 128);",
+    "    }",
+    "    fn draw(&mut self) {",
+    "        background(0);",
+    "        fill(120);",
+  ];
+  while (lines.length < totalLines - 3) {
+    const lineNum = lines.length + 1;
+    if (lineNum === errorLine) {
+      lines.push("        rect(10, 20, 30, 40); // intentional type mismatch");
+    } else {
+      lines.push(`        let step_${lineNum} = (${lineNum} as f32 * 0.25 + self.phase).sin();`);
+    }
+  }
+  lines.push("    }");
+  lines.push("}");
+  lines.push("sketch!(BigSketch);");
+  return lines.join("\n");
+}
+
+test("coach prompt budget never exceeds context window for 400-line sketches in every mode", () => {
+  const sketch400 = makeLargeSketch(400, 210);
+  const diag = {
+    severity: "error",
+    code: "E0308",
+    message: "mismatched types",
+    label: "expected `f32`, found integer",
+    file: "sketch.rs",
+    line: 210,
+    col: 14,
+    colEnd: 16,
+  };
+
+  for (const contextWindow of [4096, 8192]) {
+    for (const mode of ["hint", "explain", "code"]) {
+      const prompt = assembleCoachPrompt({
+        mode,
+        question: "Fix the type error in draw",
+        sketchSource: sketch400,
+        diagnostics: [diag],
+        focusedDiagnostic: diag,
+        contextWindow,
+      });
+
+      const budget = promptTokenBudget(contextWindow, mode);
+      const actualEst = estimateTokens(prompt.systemPrompt) + estimateTokens(prompt.userPrompt);
+      assert.ok(
+        actualEst <= budget,
+        `mode=${mode} ctx=${contextWindow}: estimated ${actualEst} > budget ${budget}`,
+      );
+      assert.ok(
+        actualEst + reservedOutputTokens(mode) <= contextWindow,
+        `mode=${mode} ctx=${contextWindow}: prompt + output reserve exceeds context window`,
+      );
+      assert.equal(prompt.estimatedTokens, actualEst);
+
+      // Diagnostics and error line + structural signatures are always preserved.
+      assert.ok(prompt.userPrompt.includes("E0308"), "diagnostic must be kept");
+      assert.ok(
+        prompt.userPrompt.includes("rect(10, 20, 30, 40);"),
+        "error region line 210 must be kept",
+      );
+      assert.ok(prompt.userPrompt.includes("struct BigSketch"), "struct signature must be kept");
+      assert.ok(prompt.userPrompt.includes("fn draw(&mut self)"), "fn draw signature must be kept");
+      assert.ok(prompt.userPrompt.includes("sketch!(BigSketch);"), "sketch! macro must be kept");
+      if (contextWindow === 4096) {
+        assert.equal(prompt.sketchTrimmed, true);
+        assert.ok(prompt.userPrompt.includes("trimmed to fit context"));
+        assert.ok(prompt.userPrompt.includes("omitted)"));
+      }
+    }
+  }
+});
+
+test("coach priority order keeps diagnostics and error region while trimming docs first and API card to relevant identifiers", () => {
+  const sketch400 = makeLargeSketch(400, 210);
+  const diag = {
+    severity: "error",
+    code: "E0308",
+    message: "mismatched types",
+    label: "expected `f32`, found integer",
+    file: "sketch.rs",
+    line: 210,
+    col: 14,
+    colEnd: 16,
+  };
+
+  // Tight budget where full API card + ref docs cannot all fit alongside trimmed sketch
+  const tight = assembleCoachPrompt({
+    mode: "code",
+    question: "",
+    sketchSource: sketch400,
+    diagnostics: [diag],
+    focusedDiagnostic: diag,
+    contextWindow: 4096,
+  });
+
+  // Reference docs are lowest priority and trimmed first
+  assert.ok(tight.retrievedDocs.length < 3, "docs should be trimmed first when tight");
+  // API card trims to relevant symbols (keeps rect/background/fill, drops unrelated WGSL helpers)
+  assert.equal(tight.apiCardTrimmed, true);
+  assert.ok(tight.systemPrompt.includes("fn rect(x: f32, y: f32, w: f32, h: f32)"));
+  assert.ok(!tight.systemPrompt.includes("sdf_smooth_union_exp"), "unused WGSL helpers should be dropped");
+  // Diagnostics and error region remain intact
+  assert.ok(tight.userPrompt.includes("E0308"));
+  assert.ok(tight.userPrompt.includes("rect(10, 20, 30, 40);"));
+});
+
+test("COACH_WEB_MODELS records context windows and WebLlmCoachBackend passes context_window_size with 4K fallback", async () => {
+  const qwen15 = COACH_WEB_MODELS.find((m) => m.id === "Qwen2.5-Coder-1.5B-Instruct-q4f16_1-MLC");
+  const smol = COACH_WEB_MODELS.find((m) => m.id === "SmolLM2-1.7B-Instruct-q4f16_1-MLC");
+  const ministral = COACH_WEB_MODELS.find(
+    (m) => m.id === "Ministral-3-3B-Instruct-2512-BF16-q4f16_1-MLC",
+  );
+  assert.ok(qwen15 && qwen15.contextWindow === 8192 && qwen15.maxContextWindow >= 32768);
+  assert.equal(defaultCoachModel().id, qwen15.id, "Qwen2.5-Coder 1.5B stays the default");
+  assert.ok(smol && smol.contextWindow === 4096 && smol.maxContextWindow === 8192);
+  assert.ok(
+    ministral &&
+      ministral.license === "Apache-2.0" &&
+      ministral.note === "large" &&
+      ministral.contextWindow === 4096 &&
+      ministral.maxContextWindow >= 131072,
+  );
+  assert.ok(
+    !COACH_WEB_MODELS.some((m) => m.id.toLowerCase().includes("codestral")),
+    "Codestral must not be in web COACH_WEB_MODELS",
+  );
+
+  // Low-RAM device falls back to 4096 for 1.5B model
+  assert.equal(resolveTargetContextWindow(qwen15, 4), 4096);
+  assert.equal(resolveTargetContextWindow(qwen15, 16), 8192);
+
+  resetWebLlmRuntimeStateForTest();
+  const seenChatOpts = [];
+  let attempt = 0;
+
+  setWebLlmImporterForTest(async () => ({
+    async CreateMLCEngine(_modelId, _opts, chatOpts) {
+      attempt += 1;
+      seenChatOpts.push(chatOpts);
+      if (attempt === 1) {
+        const err = new Error("GPU device lost: out of memory");
+        err.name = "DeviceLostError";
+        throw err;
+      }
+      return {
+        chat: {
+          completions: {
+            async create() {
+              return (async function* () {
+                yield { choices: [{ delta: { content: "ok" } }] };
+              })();
+            },
+          },
+        },
+        interruptGenerate() {},
+        async unload() {},
+      };
+    },
+    async hasModelInCache() {
+      return false;
+    },
+    async deleteModelAllInfoInCache() {},
+  }));
+
+  try {
+    const backend = new WebLlmCoachBackend();
+    await backend.loadModel(qwen15.id, () => {});
+    assert.equal(seenChatOpts.length, 2);
+    assert.equal(seenChatOpts[0]?.context_window_size, 8192);
+    assert.equal(seenChatOpts[1]?.context_window_size, 4096);
+    assert.equal(backend.activeContextWindow(qwen15.id), 4096);
+  } finally {
+    resetWebLlmRuntimeStateForTest();
+  }
+});
+
+test("formatCoachError maps raw engine errors to short plain messages while keeping details", () => {
+  const ctxErr = formatCoachError(
+    new Error(
+      "ContextWindowSizeExceededError: Prompt tokens exceed context window size: number of prompt tokens: 4647; context window size: 4096",
+    ),
+  );
+  assert.ok(ctxErr.summary.toLowerCase().includes("context window"));
+  assert.ok(!ctxErr.summary.includes("ContextWindowSizeExceededError"));
+  assert.ok(ctxErr.details.includes("4647"));
+
+  const oomErr = formatCoachError(new Error("DeviceLostError: WebGPU device lost (out of memory)"));
+  assert.ok(oomErr.summary.toLowerCase().includes("memory"));
+  assert.ok(oomErr.details.includes("DeviceLostError"));
+
+  const gpuErr = formatCoachError(new Error("FeatureSupportError: shader-f16 not supported"));
+  assert.ok(gpuErr.summary.toLowerCase().includes("webgpu"));
+  assert.ok(gpuErr.details.includes("shader-f16"));
+
+  const netErr = formatCoachError(new Error("TypeError: Failed to fetch model weights"));
+  assert.ok(netErr.summary.toLowerCase().includes("download"));
+  assert.ok(netErr.details.includes("Failed to fetch"));
+
+  const genericErr = formatCoachError("weird internal failure");
+  assert.ok(genericErr.summary.length > 0 && !genericErr.summary.includes("weird internal failure"));
+  assert.equal(genericErr.details, "weird internal failure");
+});
+
+test("EXPLAIN mode forbids code blocks and strips fenced code blocks while keeping prose and inline identifiers", () => {
+  const instr = modeSystemInstruction("explain");
+  assert.ok(instr.includes("plain prose only"));
+  assert.ok(instr.includes("Do NOT include any fenced code blocks"));
+
+  const mixed = [
+    "In Hipparchia, `rect()` expects `f32` arguments instead of integers. Here's the corrected line:",
+    "",
+    "```rust",
+    "rect(10.0, 20.0, 30.0, 40.0);",
+    "```",
+    "",
+    "Example:",
+    "```rust",
+    "circle(64.0, 64.0, 20.0);",
+    "```",
+    "",
+    "See https://timrodenbroeker.github.io/hipparchia/reference/rect/ for details.",
+  ].join("\n");
+  const stripped = stripCodeBlocksForExplain(mixed);
+  assert.ok(stripped.includes("`rect()` expects `f32` arguments instead of integers."));
+  assert.ok(!stripped.includes("Here's the corrected line:"), "dangling lead-in sentence must be dropped");
+  assert.ok(!stripped.includes("Example:"), "standalone lead-in line must be dropped");
+  assert.ok(stripped.includes("reference/rect/"));
+  assert.ok(!stripped.includes("```"));
+  assert.ok(!stripped.includes("rect(10.0, 20.0, 30.0, 40.0);"));
+
+  // Unclosed trailing fence during streaming is also suppressed
+  const streaming = "Explanation here. Try this:\n```rust\nfn draw() {";
+  assert.equal(formatExplainResponse(streaming, false), "Explanation here.");
+
+  // Code-only reply gets a clean fallback note once finished
+  const codeOnly = "```rust\nfn draw() {}\n```";
+  assert.match(formatExplainResponse(codeOnly, true), /code block instead of an explanation/i);
+});
+
+test("CODE mode splices REPLACE, function, and error-line snippets and hides full listings on failure", async () => {
+  const original = [
+    "use hipparchia::prelude::*;",
+    "fn draw() {",
+    "    background(0);",
+    "    fill(127);",
+    "    circle(64, 64, 40);",
+    "}",
+    "sketch!(fn draw);",
+  ].join("\n");
+
+  const replaceReply = [
+    "Pass `f32` literals to `circle()`.",
+    "REPLACE 5..5",
+    "```rust",
+    "circle(64.0, 64.0, 40.0);",
+    "```",
+  ].join("\n");
+
+  const verified = await verifyCodeFixWith(
+    replaceReply,
+    async (src) => ({
+      ok:
+        src.includes("use hipparchia::prelude::*;") &&
+        src.includes("    circle(64.0, 64.0, 40.0);") &&
+        src.includes("sketch!(fn draw);"),
+    }),
+    { originalSource: original, errorLine: 5 },
+  );
+  assert.equal(verified.ok, true);
+  if (verified.ok) {
+    const diff = formatCodeDiffSummary(replaceReply, original, verified.code, 2);
+    assert.equal(diff.prose, "Pass `f32` literals to `circle()`.");
+    assert.ok(!diff.prose.includes("REPLACE"));
+    assert.ok(diff.diffText.includes("-    circle(64, 64, 40);"));
+    assert.ok(diff.diffText.includes("+    circle(64.0, 64.0, 40.0);"));
+  }
+
+  // Inline REPLACE with :col and `...` before ```rust also splices cleanly
+  const inlineReplace = "REPLACE 5:9 ... 5:9 ```rust\ncircle(64.0, 64.0, 40.0);\n```";
+  const inlineCands = buildCodeFixCandidates(inlineReplace, { originalSource: original, errorLine: 5 });
+  assert.ok(inlineCands[0]?.includes("    circle(64.0, 64.0, 40.0);"));
+  assert.equal(formatCodeRationale(inlineReplace), "");
+
+  // Single-line snippet without REPLACE still splices cleanly at errorLine
+  const singleLineReply = "Use floats:\n```rust\ncircle(64.0, 64.0, 40.0);\n```";
+  const cands = buildCodeFixCandidates(singleLineReply, { originalSource: original, errorLine: 5 });
+  assert.ok(cands.some((c) => c.includes("    circle(64.0, 64.0, 40.0);") && c.includes("sketch!(fn draw);")));
+
+  // Inline backtick statement fallback when a tiny model omits triple backticks
+  const backtickReply = "The fixed line is `circle(64.0, 64.0, 40.0);`.";
+  const btCands = buildCodeFixCandidates(backtickReply, { originalSource: original, errorLine: 5 });
+  assert.ok(btCands[0]?.includes("    circle(64.0, 64.0, 40.0);"));
+
+  // Failed CODE rationale strips whole-file listings and REPLACE headers
+  const verboseFailed = [
+    "Convert the coordinates to `f32`. Here's the corrected sketch:",
+    "```rust",
+    "  1 | use hipparchia::prelude::*;",
+    "  2 | fn draw() { circle(64, 64, 40); }",
+    "```",
+  ].join("\n");
+  const rationale = formatCodeRationale(verboseFailed);
+  assert.equal(rationale, "Convert the coordinates to `f32`.");
+  assert.ok(!rationale.includes("1 | use hipparchia"));
+});
+
+test("CODE mode line diff shows only changed hunks with context lines and +/- markers", () => {
+  const original = [
+    "use hipparchia::prelude::*;",
+    "",
+    "fn draw() {",
+    "    background(0);",
+    "    fill(127);",
+    "    rect(10, 20, 30, 40);",
+    "    circle(64.0, 64.0, 20.0);",
+    "    line(0.0, 0.0, 10.0, 10.0);",
+    "    square(5.0, 5.0, 12.0);",
+    "}",
+    "",
+    "sketch!(fn draw);",
+  ].join("\n");
+
+  const updated = original.replace("rect(10, 20, 30, 40);", "rect(10.0, 20.0, 30.0, 40.0);");
+  const hunks = computeLineDiff(original, updated, 2);
+  assert.equal(hunks.length, 1);
+  assert.equal(hunks[0].header, "@@ -4,5 +4,5 @@");
+
+  const summary = formatCodeDiffSummary(
+    "Changed `rect()` arguments to `f32` floats.\n```rust\n" + updated + "\n```",
+    original,
+    updated,
+    2,
+  );
+  assert.equal(summary.prose, "Changed `rect()` arguments to `f32` floats.");
+  assert.ok(summary.diffText.includes("-    rect(10, 20, 30, 40);"));
+  assert.ok(summary.diffText.includes("+    rect(10.0, 20.0, 30.0, 40.0);"));
+  assert.ok(summary.diffText.includes("     fill(127);"), "includes 2 lines of context above");
+  assert.ok(summary.diffText.includes("     circle(64.0, 64.0, 20.0);"), "includes context below");
+  assert.ok(!summary.diffText.includes("sketch!(fn draw);"), "omits distant unchanged lines");
+  assert.ok(!summary.diffText.includes("use hipparchia"), "omits distant top lines");
+
+  const identical = formatCodeDiffSummary("No change", original, original, 2);
+  assert.equal(identical.hunks.length, 0);
+  assert.equal(identical.diffText, "(No lines changed.)");
 });

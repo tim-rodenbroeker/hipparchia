@@ -2,8 +2,9 @@ use crate::autocomplete::{
     merge_diagnostics, AutocompletePlugin, AutocompleteState, LiveWgslChecker,
 };
 use crate::coach::{
-    assemble_prompt, resolve_coach_engine, spawn_coach_request, spawn_fetch_models,
-    spawn_model_download, spawn_start_sidecar, CoachEvent, CoachMode, CoachPromptContext,
+    assemble_prompt_with_budget, format_code_diff_summary, format_explain_response,
+    resolve_coach_engine, spawn_coach_request, spawn_fetch_models, spawn_model_download,
+    spawn_start_sidecar, CoachEvent, CoachMode, CoachPromptContext, CodeVerifyResult,
     DEFAULT_COACH_ENDPOINT, DEFAULT_COACH_MODEL,
 };
 use crate::coach_models::{
@@ -985,6 +986,7 @@ impl EditorApp {
         self.coach.sidecar_start_id = self.coach.sidecar_start_id.wrapping_add(1);
         self.coach.sidecar_starting = false;
         self.coach.sidecar_endpoint = None;
+        self.coach.sidecar_context_size = None;
         self.coach.sidecar_model_id = None;
         self.coach.sidecar_used_gpu = false;
         self.coach.sidecar_notice = None;
@@ -1128,6 +1130,8 @@ impl EditorApp {
         self.coach.server_error = None;
         self.coach.response_text.clear();
         self.coach.code_verify = None;
+        self.coach.code_diff = None;
+        self.coach.request_sketch_source = Some(self.code.clone());
         self.coach.focused_diagnostic_summary = focused_diagnostic.as_ref().map(|d| {
             format!(
                 "line {}:{} {}",
@@ -1144,7 +1148,8 @@ impl EditorApp {
             diagnostics: self.diagnostics.clone(),
             focused_diagnostic,
         };
-        let assembled = assemble_prompt(&prompt_ctx);
+        let context_window = self.coach.active_context_window();
+        let assembled = assemble_prompt_with_budget(&prompt_ctx, context_window);
         self.coach.retrieved_docs = assembled.retrieved_docs.clone();
         self.coach.last_context = Some(prompt_ctx);
 
@@ -1268,6 +1273,8 @@ impl EditorApp {
                     match result {
                         Ok(outcome) => {
                             self.coach.sidecar_endpoint = Some(outcome.sidecar.endpoint());
+                            self.coach.sidecar_context_size =
+                                Some(outcome.sidecar.context_size() as usize);
                             self.coach.sidecar_model_id = Some(model_id);
                             self.coach.sidecar_used_gpu = outcome.used_gpu;
                             self.coach.sidecar_notice = outcome.gpu_fallback_note;
@@ -1277,6 +1284,7 @@ impl EditorApp {
                         }
                         Err(err) => {
                             self.coach.sidecar_endpoint = None;
+                            self.coach.sidecar_context_size = None;
                             self.coach.sidecar_model_id = None;
                             self.coach.sidecar_error = Some(err);
                         }
@@ -1308,6 +1316,24 @@ impl EditorApp {
                     self.coach.cancel_flag = None;
                     if self.coach.response_text.is_empty() {
                         self.coach.response_text = full_text;
+                    }
+                    if self.coach.mode == CoachMode::Explain {
+                        self.coach.response_text =
+                            format_explain_response(&self.coach.response_text, true);
+                    } else if self.coach.mode == CoachMode::Code {
+                        if let Some(CodeVerifyResult::Verified { code }) = &code_verify {
+                            let orig = self
+                                .coach
+                                .request_sketch_source
+                                .as_deref()
+                                .unwrap_or(&self.code);
+                            self.coach.code_diff = Some(format_code_diff_summary(
+                                &self.coach.response_text,
+                                orig,
+                                code,
+                                2,
+                            ));
+                        }
                     }
                     self.coach.code_verify = code_verify;
                 }
@@ -1475,6 +1501,7 @@ impl EditorApp {
             CoachAction::SwitchMode(mode) => {
                 self.coach.mode = mode;
                 self.coach.code_verify = None;
+                self.coach.code_diff = None;
                 if let Some(prev) = self.coach.last_context.clone() {
                     self.submit_coach_request(mode, prev.question, prev.focused_diagnostic, ctx);
                 }
