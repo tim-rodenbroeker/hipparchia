@@ -63,6 +63,11 @@ pub fn random_unit() -> f32 {
 }
 
 /// Random value in `[0, high)` — Processing's `random(high)`.
+pub fn random(high: f32) -> f32 {
+    random_max(high)
+}
+
+/// Random value in `[0, high)` — Processing's `random(high)`.
 pub fn random_max(high: f32) -> f32 {
     random_unit() * high
 }
@@ -81,6 +86,14 @@ mod tests {
         for _ in 0..1000 {
             let v = random_unit();
             assert!((0.0..1.0).contains(&v));
+        }
+    }
+
+    #[test]
+    fn random_in_0_high() {
+        for _ in 0..1000 {
+            let v = random(10.0);
+            assert!((0.0..10.0).contains(&v));
         }
     }
 

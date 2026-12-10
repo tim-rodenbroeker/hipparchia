@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use hipparchia_core::renderer::{install_error_handler, Offscreen, Renderer};
-use hipparchia_core::{dither, sketch_name, Context, GifMode, Sketch, MAX_SIZE};
+use hipparchia_core::{dither, sketch_name, with_context, Context, GifMode, Sketch, MAX_SIZE};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -27,7 +27,7 @@ pub fn run_window<S: Sketch + 'static>(mut sketch: S) {
     // setup runs before the window exists, so size()/zoom()/save_gif() apply
     let mut h = Context::new(MAX_SIZE, MAX_SIZE);
     h.set_sketch_name(sketch_name::<S>());
-    sketch.setup(&mut h);
+    with_context(&mut h, || sketch.setup());
     h.apply_pending_size();
 
     let mut app = App {
@@ -148,7 +148,8 @@ impl<S: Sketch> App<S> {
         // record geometry
         self.h.frame_count += 1;
         self.h.check_duration();
-        self.sketch.draw(&mut self.h);
+        let sketch = &mut self.sketch;
+        with_context(&mut self.h, || sketch.draw());
         let (clear, fills, strokes, image_draws) = self.h.take_commands();
         let (cw, ch) = self.h.canvas();
         // record this frame if a recording is active and its mode allows it:

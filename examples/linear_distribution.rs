@@ -15,34 +15,33 @@
 
 use hipparchia::prelude::*;
 
+#[derive(Default)]
 struct LinearDistribution;
 
 impl Sketch for LinearDistribution {
-    fn setup(&mut self, h: &mut Context) {
-        h.size(900, 900); // canvas/GIF clamped to 128x128
-        h.zoom(900.0 / MAX_SIZE as f32); // window: 900x900 preview
-        h.dur(60); // stop after 60 frames
-        h.save_gif(15, 60, GifMode::EveryFrame); // -> linear_distribution-1.gif
+    fn setup(&mut self) {
+        size(900, 900); // canvas/GIF clamped to 128x128
+        zoom(900.0 / MAX_SIZE as f32); // window: 900x900 preview
+        dur(60); // stop after 60 frames
+        save_gif(15, 60, GifMode::EveryFrame); // -> linear_distribution-1.gif
     }
 
-    fn draw(&mut self, h: &mut Context) {
-        h.background(0); // black
-        h.no_stroke();
-        h.fill(120); // #f1f1f1 as gray level
+    fn draw(&mut self) {
+        background(0); // black
+        no_stroke();
+        fill(120); // #f1f1f1 as gray level
 
         // float amount = int(1 + mouseX * 0.1) -> animated via frame_count
-        let amount = 1.0 + ((h.frame_count / 3) % 20) as f32;
-        let diameter = h.width as f32 / amount;
+        let amount = 1.0 + ((frame_count() / 3) % 20) as f32;
+        let diameter = width() as f32 / amount;
 
-        h.push();
-        h.translate(diameter / 2.0, h.height as f32 / 2.0);
+        push();
+        translate(diameter / 2.0, height() as f32 / 2.0);
         for i in 0..amount as i32 {
-            h.ellipse(i as f32 * diameter, 0.0, diameter, diameter);
+            ellipse(i as f32 * diameter, 0.0, diameter, diameter);
         }
-        h.pop();
+        pop();
     }
 }
 
-fn main() {
-    hipparchia::run(LinearDistribution);
-}
+sketch!(LinearDistribution);

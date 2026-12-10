@@ -238,6 +238,259 @@ fn is_sketch_main_file(file_name: &str) -> bool {
     normalized == "src/main.rs" || normalized.ends_with("/src/main.rs")
 }
 
+/// Returns `true` when `diagnostics` includes a missing-`main` compiler error (`E0601`).
+pub fn has_missing_main_error(diagnostics: &[CompilerDiagnostic]) -> bool {
+    diagnostics
+        .iter()
+        .any(|d| d.severity == DiagnosticSeverity::Error && d.code.as_deref() == Some("E0601"))
+}
+
+/// Inspects Rust sketch source when compilation fails with `E0601` (missing `main`)
+/// and returns the exact `sketch!(...);` line to append if unambiguous.
+///
+/// - Returns `Some("sketch!(Name);")` when the file has exactly one top-level
+///   `impl Sketch for Name`.
+/// - Returns `Some("sketch!(fn draw);")` when the file has no `impl Sketch`
+///   and defines a free top-level `fn draw()`.
+/// - Returns `None` otherwise (zero matches or ambiguous multiple `impl Sketch` blocks).
+pub fn detect_missing_sketch_macro(source: &str) -> Option<String> {
+    let tokens = tokenize_top_level(source);
+    let sketch_types = find_top_level_sketch_impls(&tokens);
+    if sketch_types.len() == 1 {
+        return Some(format!("sketch!({});", sketch_types[0]));
+    }
+    if sketch_types.is_empty() && has_top_level_free_draw_fn(&tokens) {
+        return Some("sketch!(fn draw);".to_string());
+    }
+    None
+}
+
+/// Appends `macro_line` (e.g. `sketch!(Rain);`) to the end of `source` with clean
+/// blank-line separation.
+pub fn append_sketch_macro(source: &str, macro_line: &str) -> String {
+    if source.trim().is_empty() {
+        format!("{macro_line}\n")
+    } else if source.ends_with("\n\n") {
+        format!("{source}{macro_line}\n")
+    } else if source.ends_with('\n') {
+        format!("{source}\n{macro_line}\n")
+    } else {
+        format!("{source}\n\n{macro_line}\n")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SimpleToken {
+    Ident(String),
+    ColonColon,
+    LParen,
+    RParen,
+    LBrace,
+    Other(char),
+}
+
+/// Tokenizes top-level (brace-depth 0) code, skipping comments, string/char
+/// literals, and everything inside `{ ... }` bodies (recording only the opening `{`).
+pub(crate) fn tokenize_top_level(source: &str) -> Vec<SimpleToken> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut tokens = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+        // Line comment
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment (supports nesting)
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Raw string literal r"...", r#"..."#
+        if b == b'r'
+            && i + 1 < len
+            && (bytes[i + 1] == b'"' || bytes[i + 1] == b'#')
+        {
+            let mut j = i + 1;
+            let mut hashes = 0usize;
+            while j < len && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < len && bytes[j] == b'"' {
+                i = j + 1;
+                while i < len {
+                    if bytes[i] == b'"' {
+                        let mut k = i + 1;
+                        let mut matched = 0usize;
+                        while matched < hashes && k < len && bytes[k] == b'#' {
+                            matched += 1;
+                            k += 1;
+                        }
+                        if matched == hashes {
+                            i = k;
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        // Normal string literal
+        if b == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Char literal (distinguish from lifetime like `'a`)
+        if b == b'\'' {
+            if i + 2 < len && bytes[i + 1] == b'\\' {
+                let mut j = i + 2;
+                while j < len && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'\'' {
+                    i = j + 1;
+                    continue;
+                }
+            } else if i + 2 < len && bytes[i + 2] == b'\'' {
+                i += 3;
+                continue;
+            }
+        }
+
+        if b == b'{' {
+            if brace_depth == 0 {
+                tokens.push(SimpleToken::LBrace);
+            }
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+
+        if brace_depth > 0 {
+            i += 1;
+            continue;
+        }
+
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+
+        if b == b':' && i + 1 < len && bytes[i + 1] == b':' {
+            tokens.push(SimpleToken::ColonColon);
+            i += 2;
+            continue;
+        }
+        if b == b'(' {
+            tokens.push(SimpleToken::LParen);
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            tokens.push(SimpleToken::RParen);
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(SimpleToken::Ident(source[start..i].to_string()));
+            continue;
+        }
+
+        tokens.push(SimpleToken::Other(b as char));
+        i += 1;
+    }
+
+    tokens
+}
+
+pub(crate) fn find_top_level_sketch_impls(tokens: &[SimpleToken]) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if matches!(&tokens[i], SimpleToken::Ident(w) if w == "impl") {
+            let mut j = i + 1;
+            // Parse trait path: optional leading `::`, then `Ident (:: Ident)*`
+            if matches!(tokens.get(j), Some(SimpleToken::ColonColon)) {
+                j += 1;
+            }
+            let mut last_trait_seg: Option<&str> = None;
+            while let Some(SimpleToken::Ident(seg)) = tokens.get(j) {
+                last_trait_seg = Some(seg.as_str());
+                j += 1;
+                if matches!(tokens.get(j), Some(SimpleToken::ColonColon)) {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if last_trait_seg == Some("Sketch")
+                && matches!(tokens.get(j), Some(SimpleToken::Ident(w)) if w == "for")
+            {
+                j += 1;
+                if let Some(SimpleToken::Ident(ty_name)) = tokens.get(j) {
+                    found.push(ty_name.clone());
+                }
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+pub(crate) fn has_top_level_free_draw_fn(tokens: &[SimpleToken]) -> bool {
+    for i in 0..tokens.len() {
+        if matches!(&tokens[i], SimpleToken::Ident(w) if w == "fn")
+            && matches!(tokens.get(i + 1), Some(SimpleToken::Ident(name)) if name == "draw")
+            && matches!(tokens.get(i + 2), Some(SimpleToken::LParen))
+            && matches!(tokens.get(i + 3), Some(SimpleToken::RParen))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,5 +539,84 @@ mod tests {
         );
         let parsed = parse_cargo_json_output(json_stdout.as_bytes(), b"");
         assert!(parsed.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn detects_single_sketch_impl_and_ignores_comments_and_ambiguity() {
+        let single = r#"
+use hipparchia::prelude::*;
+
+#[derive(Default)]
+struct Rain;
+
+// impl Sketch for FakeInComment {}
+impl Sketch for Rain {
+    fn draw(&mut self) {
+        background(0);
+    }
+}
+"#;
+        assert_eq!(
+            detect_missing_sketch_macro(single),
+            Some("sketch!(Rain);".to_string())
+        );
+
+        let qualified = r#"
+#[derive(Default)]
+struct Orbit;
+impl hipparchia::Sketch for Orbit {
+    fn draw(&mut self) {}
+}
+"#;
+        assert_eq!(
+            detect_missing_sketch_macro(qualified),
+            Some("sketch!(Orbit);".to_string())
+        );
+
+        let ambiguous = r#"
+struct A;
+impl Sketch for A {}
+struct B;
+impl Sketch for B {}
+"#;
+        assert_eq!(detect_missing_sketch_macro(ambiguous), None);
+
+        let none = "struct Helper { x: f32 }\n";
+        assert_eq!(detect_missing_sketch_macro(none), None);
+
+        let draw_only = r#"
+use hipparchia::prelude::*;
+
+fn draw() {
+    background(0);
+    circle(64.0, 64.0, 40.0);
+}
+"#;
+        assert_eq!(
+            detect_missing_sketch_macro(draw_only),
+            Some("sketch!(fn draw);".to_string())
+        );
+
+        let draw_with_args = "fn draw(x: f32) {}\n";
+        assert_eq!(detect_missing_sketch_macro(draw_with_args), None);
+
+        let draw_in_comment = "// fn draw() {}\n";
+        assert_eq!(detect_missing_sketch_macro(draw_in_comment), None);
+    }
+
+    #[test]
+    fn append_sketch_macro_formats_trailing_newlines_cleanly() {
+        assert_eq!(
+            append_sketch_macro("impl Sketch for A {}", "sketch!(A);"),
+            "impl Sketch for A {}\n\nsketch!(A);\n"
+        );
+        assert_eq!(
+            append_sketch_macro("impl Sketch for A {}\n", "sketch!(A);"),
+            "impl Sketch for A {}\n\nsketch!(A);\n"
+        );
+        assert_eq!(
+            append_sketch_macro("impl Sketch for A {}\n\n", "sketch!(A);"),
+            "impl Sketch for A {}\n\nsketch!(A);\n"
+        );
     }
 }

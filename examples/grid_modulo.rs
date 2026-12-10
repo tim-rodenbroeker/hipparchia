@@ -12,30 +12,31 @@
 //! - the Processing globals (switchColors, tilesX) become fields of the
 //!   sketch struct, since draw() gets &mut self
 //! - int(random(3, random(30))) -> random_range(3.0, 30.0) as i32
-//! - rectMode(CENTER) -> h.rect_mode(RectMode::Center) in setup
+//! - rectMode(CENTER) -> rect_mode(RectMode::Center) in setup
 //! - colors #f1f1f1 / #000000 -> gray levels 120 / 0
 //! - dur(90) stops the sketch after 90 frames; save_gif(15, 90, GifMode::EveryFrame) records them
 
 use hipparchia::prelude::*;
 
+#[derive(Default)]
 struct GridModulo {
     switch_colors: bool,
     tiles_x: i32,
 }
 
 impl Sketch for GridModulo {
-    fn setup(&mut self, h: &mut Context) {
-        h.size(900, 900); // canvas/GIF clamped to 128x128
-        h.zoom(900.0 / MAX_SIZE as f32); // window: 900x900 preview
-        h.rect_mode(RectMode::Center); // rectMode(CENTER)
+    fn setup(&mut self) {
+        size(900, 900); // canvas/GIF clamped to 128x128
+        zoom(900.0 / MAX_SIZE as f32); // window: 900x900 preview
+        rect_mode(RectMode::Center); // rectMode(CENTER)
         self.switch_colors = true; // switchColors = !switchColors (was false)
         self.tiles_x = random_range(3.0, 30.0) as i32; // int(random(3, random(30)))
-        h.dur(90); // stop after 90 frames
-        h.save_gif(15, 90, GifMode::EveryFrame); // -> grid_modulo-1.gif
+        dur(90); // stop after 90 frames
+        save_gif(15, 90, GifMode::EveryFrame); // -> grid_modulo-1.gif
     }
 
-    fn draw(&mut self, h: &mut Context) {
-        if h.frame_count % 30 == 0 {
+    fn draw(&mut self) {
+        if frame_count().is_multiple_of(30) {
             self.switch_colors = !self.switch_colors;
             self.tiles_x = random_range(3.0, 20.0) as i32; // int(random(3, 20))
         }
@@ -47,42 +48,37 @@ impl Sketch for GridModulo {
             (120, 0)
         };
 
-        h.background(bg);
-        h.fill(fg);
-        h.no_stroke();
+        background(bg);
+        fill(fg);
+        no_stroke();
 
         let mut counter = 0;
         let tiles_y = self.tiles_x;
-        let tile_w = h.width as f32 / self.tiles_x as f32;
-        let tile_h = h.height as f32 / tiles_y as f32;
+        let tile_w = width() as f32 / self.tiles_x as f32;
+        let tile_h = height() as f32 / tiles_y as f32;
 
-        h.push();
-        h.translate(tile_w / 2.0, tile_h / 2.0);
+        push();
+        translate(tile_w / 2.0, tile_h / 2.0);
         for x in 0..self.tiles_x {
             for y in 0..tiles_y {
                 if counter % 7 == 0 {
-                    h.push();
-                    h.translate(x as f32 * tile_w, y as f32 * tile_h);
-                    h.ellipse(0.0, 0.0, tile_w / 2.0, tile_h / 2.0);
-                    h.pop();
+                    push();
+                    translate(x as f32 * tile_w, y as f32 * tile_h);
+                    ellipse(0.0, 0.0, tile_w / 2.0, tile_h / 2.0);
+                    pop();
                 }
                 if counter % 6 == 0 {
-                    h.push();
-                    h.translate(x as f32 * tile_w, y as f32 * tile_h);
-                    h.rotate((h.frame_count as f32 * 2.0).to_radians());
-                    h.rect(0.0, 0.0, tile_w * 4.0, tile_h / 8.0); // centered via rect_mode
-                    h.pop();
+                    push();
+                    translate(x as f32 * tile_w, y as f32 * tile_h);
+                    rotate((frame_count() as f32 * 2.0).to_radians());
+                    rect(0.0, 0.0, tile_w * 4.0, tile_h / 8.0); // centered via rect_mode
+                    pop();
                 }
                 counter += 1;
             }
         }
-        h.pop();
+        pop();
     }
 }
 
-fn main() {
-    hipparchia::run(GridModulo {
-        switch_colors: false,
-        tiles_x: 0, // set in setup()
-    });
-}
+sketch!(GridModulo);

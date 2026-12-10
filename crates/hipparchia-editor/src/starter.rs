@@ -5,28 +5,27 @@ use std::path::PathBuf;
 /// Default starter sketch using the standard Hipparchia API.
 pub const DEFAULT_SKETCH_SOURCE: &str = r#"use hipparchia::prelude::*;
 
+#[derive(Default)]
 struct MySketch;
 
 impl Sketch for MySketch {
-    fn setup(&mut self, h: &mut Context) {
-        h.size(128, 128);
-        h.zoom(4.0);
+    fn setup(&mut self) {
+        size(128, 128);
+        zoom(4.0);
     }
 
-    fn draw(&mut self, h: &mut Context) {
-        h.background(120);
-        h.no_stroke();
-        h.fill(0);
-        let t = (h.frame_count as f32) * 0.08;
+    fn draw(&mut self) {
+        background(120);
+        no_stroke();
+        fill(0);
+        let t = (frame_count() as f32) * 0.08;
         let x = 64.0 + cos(t) * 34.0;
         let y = 64.0 + sin(t) * 34.0;
-        h.circle(x, y, 24.0);
+        circle(x, y, 24.0);
     }
 }
 
-fn main() {
-    hipparchia::run(MySketch);
-}
+sketch!(MySketch);
 "#;
 
 /// Creates (if needed) and returns a writable default sketch path when the

@@ -8,7 +8,7 @@
 //! - size(900, 900) is clamped to MAX_SIZE (128) for canvas + GIF; zoom(900/128)
 //!   enlarges only the preview window — the GIF stays 128x128
 //! - sizes (i*3 offset, 55px rect) are scaled by 128/900
-//! - rectMode(CENTER) -> h.rect_mode(RectMode::Center), so rect(0, 0, w, h)
+//! - rectMode(CENTER) -> rect_mode(RectMode::Center), so rect(0, 0, w, h)
 //!   keeps its Processing meaning (centered)
 //! - the original calls noFill() after fill(), which would draw nothing;
 //!   the port keeps the black fill so the squares are visible
@@ -16,40 +16,39 @@
 
 use hipparchia::prelude::*;
 
+#[derive(Default)]
 struct CircularSpiral;
 
 impl Sketch for CircularSpiral {
-    fn setup(&mut self, h: &mut Context) {
-        h.size(900, 900); // canvas/GIF clamped to 128x128
-        h.zoom(900.0 / MAX_SIZE as f32); // window: 900x900 preview
-        h.dur(60); // stop after 60 frames
-        h.save_gif(10, 60, GifMode::EveryFrame); // frameRate(10) -> circular_spiral-1.gif
+    fn setup(&mut self) {
+        size(900, 900); // canvas/GIF clamped to 128x128
+        zoom(900.0 / MAX_SIZE as f32); // window: 900x900 preview
+        dur(60); // stop after 60 frames
+        save_gif(10, 60, GifMode::EveryFrame); // frameRate(10) -> circular_spiral-1.gif
     }
 
-    fn draw(&mut self, h: &mut Context) {
+    fn draw(&mut self) {
         let s = MAX_SIZE as f32 / 900.0; // 900px original -> 128px canvas
 
-        h.background(120); // #f1f1f1 as gray level
-        h.no_stroke();
-        h.fill(0); // #000000 as gray level
+        background(120); // #f1f1f1 as gray level
+        no_stroke();
+        fill(0); // #000000 as gray level
 
         let tiles = 120;
         let step = 360.0 / tiles as f32;
 
-        h.push();
-        h.translate(h.width as f32 / 2.0, h.height as f32 / 2.0);
+        push();
+        translate(width() as f32 / 2.0, height() as f32 / 2.0);
         for i in 0..tiles {
-            h.push();
-            h.rotate((i as f32 * step * h.frame_count as f32).to_radians());
-            h.translate(i as f32 * 3.0 * s, 0.0);
+            push();
+            rotate((i as f32 * step * frame_count() as f32).to_radians());
+            translate(i as f32 * 3.0 * s, 0.0);
             let w = 55.0 * s;
-            h.rect(-w / 2.0, -w / 2.0, w, w); // rectMode(CENTER) adaptation
-            h.pop();
+            rect(-w / 2.0, -w / 2.0, w, w); // rectMode(CENTER) adaptation
+            pop();
         }
-        h.pop();
+        pop();
     }
 }
 
-fn main() {
-    hipparchia::run(CircularSpiral);
-}
+sketch!(CircularSpiral);

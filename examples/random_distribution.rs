@@ -15,26 +15,27 @@
 
 use hipparchia::prelude::*;
 
+#[derive(Default)]
 struct RandomDistribution;
 
 impl Sketch for RandomDistribution {
-    fn setup(&mut self, h: &mut Context) {
-        h.size(900, 900); // canvas/GIF clamped to 128x128
-        h.zoom(900.0 / MAX_SIZE as f32); // window: 900x900 preview
-        h.dur(60); // stop the sketch after 60 frames
-        h.save_gif(15, 60, GifMode::EveryFrame); // -> random_distribution-1.gif
+    fn setup(&mut self) {
+        size(900, 900); // canvas/GIF clamped to 128x128
+        zoom(900.0 / MAX_SIZE as f32); // window: 900x900 preview
+        dur(60); // stop the sketch after 60 frames
+        save_gif(15, 60, GifMode::EveryFrame); // -> random_distribution-1.gif
     }
 
-    fn draw(&mut self, h: &mut Context) {
+    fn draw(&mut self) {
         let s = MAX_SIZE as f32 / 900.0; // 900px original -> 128px canvas
 
-        h.background(0); // black
+        background(0); // black
 
         // for (int i = 0; i < 10; i++) { ellipse(random(width), random(height), 50, 50); }
         for _ in 0..10 {
-            h.ellipse(
-                random_max(h.width as f32),
-                random_max(h.height as f32),
+            ellipse(
+                random_max(width() as f32),
+                random_max(height() as f32),
                 50.0 * s, // ellipse width
                 50.0 * s, // ellipse height
             );
@@ -42,6 +43,4 @@ impl Sketch for RandomDistribution {
     }
 }
 
-fn main() {
-    hipparchia::run(RandomDistribution);
-}
+sketch!(RandomDistribution);

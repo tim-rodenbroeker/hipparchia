@@ -9,7 +9,7 @@ Many creative coding frameworks follow the philosophy of "low threshold, high ce
 
 Hipparchia raises the entry step a little, and applies a set of hard limits on top. The benefit: a small, well-defined space to work in, and a framework to work creatively with Rust. Hipparchia is not an alternative to a highly versatile tool like Processing. It is not made to be versatile — it is made to be a great framework for works built for the 128KB framework.
 
-A sketch implements `setup()` and `draw()`. `hipparchia::run()` opens a sketch window showing the live canvas, rendered with WebGPU. If the sketch calls `save_gif(...)` in `setup`, an animated GIF is exported in parallel.
+A sketch implements `setup()` and `draw()`, and starts with `sketch!(Name);`. It opens a sketch window showing the live canvas, rendered with WebGPU. If the sketch calls `save_gif(...)` in `setup`, an animated GIF is exported in parallel.
 
 
 

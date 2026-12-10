@@ -4,31 +4,32 @@
 //! Run: cargo run --example tiles_fill -> tiles_fill-1.gif (128x128, 120 frames @ 2 fps)
 use hipparchia::prelude::*;
 
+#[derive(Default)]
 struct TilesFill;
 
 impl Sketch for TilesFill {
-    fn setup(&mut self, h: &mut Context) {
-        h.size(128, 128); // was size(900, 900)
-        h.dur(120);
-        h.save_gif(2, 120, GifMode::EveryFrame); // frameRate(2)
+    fn setup(&mut self) {
+        size(128, 128); // was size(900, 900)
+        dur(120);
+        save_gif(2, 120, GifMode::EveryFrame); // frameRate(2)
     }
-    fn draw(&mut self, h: &mut Context) {
-        h.background(127); // #ffffff
-        h.fill(0);
-        h.stroke(127); // #FFFFFF
-        h.stroke_weight(1.0); // was 2 — too chunky at 128px
+    fn draw(&mut self) {
+        background(127); // #ffffff
+        fill(0);
+        stroke(127); // #FFFFFF
+        stroke_weight(1.0); // was 2 — too chunky at 128px
 
         let elements = 555usize;
-        let tiles_x = h.frame_count as usize + 1; // grows every frame
-        let tile_w = h.width as f32 / tiles_x as f32;
+        let tiles_x = frame_count() as usize + 1; // grows every frame
+        let tile_w = width() as f32 / tiles_x as f32;
         let tiles_y = elements / tiles_x + 1;
-        let tile_h = h.height as f32 / tiles_y as f32;
+        let tile_h = height() as f32 / tiles_y as f32;
 
         let mut y = 0usize;
         for x in 0..elements {
             let pos_x = (x % tiles_x) as f32 * tile_w;
             let pos_y = y as f32 * tile_h;
-            h.rect(pos_x, pos_y, tile_w, tile_h);
+            rect(pos_x, pos_y, tile_w, tile_h);
             if (x + 1) % tiles_x == 0 {
                 y += 1;
             }
@@ -36,4 +37,4 @@ impl Sketch for TilesFill {
     }
 }
 
-fn main() { hipparchia::run(TilesFill); }
+sketch!(TilesFill);

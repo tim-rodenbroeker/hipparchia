@@ -11,6 +11,7 @@ fn gpu_test_lock() -> MutexGuard<'static, ()> {
 
 use hipparchia_core::prelude::*;
 use hipparchia_core::renderer::{create_device, render_to_rgba, Renderer};
+use hipparchia_core::{with_context, Context};
 use hipparchia_host::{SketchError, SketchRunner};
 
 fn repo_root() -> PathBuf {
@@ -115,7 +116,7 @@ fn render_native_frames<S: Sketch + 'static>(mut sketch: S, frames: u64) -> Vec<
     let mut h = Context::new(MAX_SIZE, MAX_SIZE);
     h.set_gif_io_enabled(false);
     h.set_gpu(device.clone(), queue.clone());
-    sketch.setup(&mut h);
+    with_context(&mut h, || sketch.setup());
     h.apply_pending_size();
     let (cw, ch) = h.canvas();
     let renderer = Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
@@ -124,7 +125,7 @@ fn render_native_frames<S: Sketch + 'static>(mut sketch: S, frames: u64) -> Vec<
     for _ in 0..frames {
         h.frame_count += 1;
         h.check_duration();
-        sketch.draw(&mut h);
+        with_context(&mut h, || sketch.draw());
         let (clear, fills, strokes, image_draws) = h.take_commands();
         let mut rgba = render_to_rgba(
             &device,
@@ -149,22 +150,22 @@ fn render_native_frames<S: Sketch + 'static>(mut sketch: S, frames: u64) -> Vec<
 // Native mirror of `examples/dither.rs`
 struct NativeDitherDemo;
 impl Sketch for NativeDitherDemo {
-    fn setup(&mut self, h: &mut Context) {
-        h.size(128, 128);
-        h.zoom(4.0);
-        h.dither(DitherAlgorithm::Floyd, 3);
-        h.dur(30);
+    fn setup(&mut self) {
+        size(128, 128);
+        zoom(4.0);
+        dither(DitherAlgorithm::Floyd, 3);
+        dur(30);
     }
-    fn draw(&mut self, h: &mut Context) {
-        h.no_stroke();
-        for y in 0..h.height {
-            let level = map(y as f32, 0.0, h.height as f32, 0.0, 127.0) as u8;
-            h.fill(level);
-            h.rect(0.0, y as f32, h.width as f32, 1.0);
+    fn draw(&mut self) {
+        no_stroke();
+        for y in 0..height() {
+            let level = map(y as f32, 0.0, height() as f32, 0.0, 127.0) as u8;
+            fill(level);
+            rect(0.0, y as f32, width() as f32, 1.0);
         }
-        let x = map(h.frame_count as f32, 1.0, 30.0, 10.0, 118.0);
-        h.fill(127);
-        h.circle(x, 64.0, 30.0);
+        let x = map(frame_count() as f32, 1.0, 30.0, 10.0, 118.0);
+        fill(127);
+        circle(x, 64.0, 30.0);
     }
 }
 
@@ -173,40 +174,40 @@ struct NativeRefImage {
     img_path: String,
 }
 impl Sketch for NativeRefImage {
-    fn setup(&mut self, h: &mut Context) {
-        h.size(128, 128);
-        h.dur(30);
+    fn setup(&mut self) {
+        size(128, 128);
+        dur(30);
     }
-    fn draw(&mut self, h: &mut Context) {
-        h.background(120);
-        let x = map(h.frame_count as f32, 1.0, 30.0, 0.0, h.width as f32 - 64.0);
-        h.image(&self.img_path, x, 32.0);
+    fn draw(&mut self) {
+        background(120);
+        let x = map(frame_count() as f32, 1.0, 30.0, 0.0, width() as f32 - 64.0);
+        image(&self.img_path, x, 32.0);
     }
 }
 
 // Native mirror of `examples/transform.rs`
 struct NativeTransform;
 impl Sketch for NativeTransform {
-    fn setup(&mut self, h: &mut Context) {
-        h.size(128, 128);
-        h.dur(90);
+    fn setup(&mut self) {
+        size(128, 128);
+        dur(90);
     }
-    fn draw(&mut self, h: &mut Context) {
-        h.background(12);
-        h.fill(100);
-        h.stroke(127);
+    fn draw(&mut self) {
+        background(12);
+        fill(100);
+        stroke(127);
 
-        h.push();
-        h.translate(h.width as f32 / 2.0, h.height as f32 / 2.0);
-        h.rotate(h.frame_count as f32 * 0.05);
-        h.rect(-20.0, -20.0, 40.0, 40.0);
-        h.pop();
+        push();
+        translate(width() as f32 / 2.0, height() as f32 / 2.0);
+        rotate(frame_count() as f32 * 0.05);
+        rect(-20.0, -20.0, 40.0, 40.0);
+        pop();
 
-        h.push();
-        h.translate(20.0 + (h.frame_count as f32 * 0.8) % 88.0, 100.0);
-        h.scale_uniform(0.5);
-        h.rect(-15.0, -15.0, 30.0, 30.0);
-        h.pop();
+        push();
+        translate(20.0 + (frame_count() as f32 * 0.8) % 88.0, 100.0);
+        scale_uniform(0.5);
+        rect(-15.0, -15.0, 30.0, 30.0);
+        pop();
     }
 }
 
@@ -329,35 +330,34 @@ fn wasm_direct_hipparchia_sketch_import_mouse_logs_and_random() {
     let code = r#"
 use hipparchia_sketch::prelude::*;
 
+#[derive(Default)]
 struct Interactive;
 
 impl Sketch for Interactive {
-    fn setup(&mut self, h: &mut Context) {
-        h.size(64, 64);
-        h.zoom(2.0);
-        h.println("setup ready");
+    fn setup(&mut self) {
+        size(64, 64);
+        zoom(2.0);
+        log("setup ready");
     }
 
-    fn draw(&mut self, h: &mut Context) {
-        h.background(0);
-        h.no_stroke();
+    fn draw(&mut self) {
+        background(0);
+        no_stroke();
         let _r = random_range(0.0, 10.0);
-        if h.mouse_pressed {
-            h.highlight(HighlightColor::Red);
+        if mouse_pressed() {
+            highlight(HighlightColor::Red);
         } else {
-            h.fill(127);
+            fill(127);
         }
-        h.rect_mode(RectMode::Center);
-        h.square(h.mouse_x, h.mouse_y, 16.0);
-        if h.frame_count == 1 {
-            h.println(format!("frame={} size={}x{}", h.frame_count, h.width, h.height));
+        rect_mode(RectMode::Center);
+        square(mouse_x(), mouse_y(), 16.0);
+        if frame_count() == 1 {
+            log(format!("frame={} size={}x{}", frame_count(), width(), height()));
         }
     }
 }
 
-fn main() {
-    hipparchia_sketch::run(Interactive);
-}
+sketch!(Interactive);
 "#;
     let wasm = compile_inline_wasm(code, "hipparchia_sketch", "interactive");
     let _gpu = gpu_test_lock();
@@ -385,13 +385,14 @@ fn main() {
 fn panic_in_setup_and_draw_returns_trap_without_crashing_host() {
     let panic_setup = r#"
 use hipparchia_sketch::prelude::*;
+#[derive(Default)]
 struct BadSetup;
 impl Sketch for BadSetup {
-    fn setup(&mut self, _h: &mut Context) {
+    fn setup(&mut self) {
         panic!("kaboom in setup");
     }
 }
-fn main() { hipparchia_sketch::run(BadSetup); }
+sketch!(BadSetup);
 "#;
     let wasm = compile_inline_wasm(panic_setup, "hipparchia_sketch", "panic-setup");
     let _gpu = gpu_test_lock();
@@ -407,13 +408,14 @@ fn main() { hipparchia_sketch::run(BadSetup); }
 
     let panic_draw = r#"
 use hipparchia_sketch::prelude::*;
+#[derive(Default)]
 struct BadDraw;
 impl Sketch for BadDraw {
-    fn draw(&mut self, _h: &mut Context) {
+    fn draw(&mut self) {
         panic!("kaboom in draw");
     }
 }
-fn main() { hipparchia_sketch::run(BadDraw); }
+sketch!(BadDraw);
 "#;
     let wasm = compile_inline_wasm(panic_draw, "hipparchia_sketch", "panic-draw");
     let mut runner = SketchRunner::new(&wasm, repo_root()).expect("instantiate ok");
@@ -432,9 +434,10 @@ fn main() { hipparchia_sketch::run(BadDraw); }
 fn runaway_loop_returns_out_of_fuel() {
     let infinite_draw = r#"
 use hipparchia_sketch::prelude::*;
+#[derive(Default)]
 struct Hang;
 impl Sketch for Hang {
-    fn draw(&mut self, _h: &mut Context) {
+    fn draw(&mut self) {
         let mut x: u64 = 0;
         loop {
             x = x.wrapping_add(1);
@@ -442,7 +445,7 @@ impl Sketch for Hang {
         }
     }
 }
-fn main() { hipparchia_sketch::run(Hang); }
+sketch!(Hang);
 "#;
     let wasm = compile_inline_wasm(infinite_draw, "hipparchia_sketch", "hang-draw");
     let _gpu = gpu_test_lock();
@@ -534,19 +537,20 @@ fn reset_restarts_cleanly_from_frame_1_and_gif_export_records_exact_frames() {
     let _gpu = gpu_test_lock();
     let looping_sketch = r#"
 use hipparchia::prelude::*;
+#[derive(Default)]
 struct LoopTest { acc: u8 }
 impl Sketch for LoopTest {
-    fn setup(&mut self, h: &mut Context) {
-        h.size(16, 16);
-        h.dur(3);
-        h.save_gif(15, 3, GifMode::EveryFrame);
+    fn setup(&mut self) {
+        size(16, 16);
+        dur(3);
+        save_gif(15, 3, GifMode::EveryFrame);
     }
-    fn draw(&mut self, h: &mut Context) {
+    fn draw(&mut self) {
         self.acc = self.acc.saturating_add(20);
-        h.background(self.acc);
+        background(self.acc);
     }
 }
-fn main() { hipparchia::run(LoopTest { acc: 0 }); }
+sketch!(LoopTest);
 "#;
     let wasm = compile_inline_wasm(looping_sketch, "hipparchia", "loop-reset");
     let mut runner = SketchRunner::new(&wasm, repo_root()).expect("instantiate ok");

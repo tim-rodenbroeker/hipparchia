@@ -154,6 +154,50 @@ impl Context {
         }
     }
 
+    /// Zero-allocation empty placeholder swapped in while the real [`Context`]
+    /// is temporarily moved into thread-local storage by `with_context`.
+    pub(crate) fn placeholder() -> Self {
+        Context {
+            width: 0,
+            height: 0,
+            frame_count: 0,
+            mouse_x: 0.0,
+            mouse_y: 0.0,
+            mouse_pressed: false,
+            fill: [0.0; 4],
+            stroke: [0.0; 4],
+            stroke_weight: 0.0,
+            do_fill: false,
+            do_stroke: false,
+            highlight_color: None,
+            highlight_color_warned: false,
+            rect_mode: RectMode::Corner,
+            ellipse_mode: EllipseMode::Center,
+            pending_size: None,
+            clear: wgpu::Color::BLACK,
+            fills: Vec::new(),
+            strokes: Vec::new(),
+            gif: None,
+            gif_io_enabled: false,
+            requested_gif: None,
+            matrices: Vec::new(),
+            canvas: (0, 0),
+            zoom_factor: 1.0,
+            sketch_name: String::new(),
+            should_exit: false,
+            duration: None,
+            dither: None,
+            gif_frame_requested: false,
+            assets_dir: None,
+            captured_logs: None,
+            image_draws: Vec::new(),
+            images: Vec::new(),
+            image_paths: std::collections::HashMap::new(),
+            image_dims: std::collections::HashMap::new(),
+            gpu: None,
+        }
+    }
+
     /// Stop the sketch after the current frame: the window closes (or the
     /// headless loop ends) and a running GIF recording is finalized.
     pub fn exit(&mut self) {

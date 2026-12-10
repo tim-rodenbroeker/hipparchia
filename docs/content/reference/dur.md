@@ -10,10 +10,10 @@ arguments:
 ---
 
 ```rust
-fn setup(&mut self, h: &mut Context) {
-    h.size(128, 128);
-    h.dur(120);          // sketch stops after frame 120
-    h.save_gif(30, 300, GifMode::EveryFrame); // dur wins: the GIF ends after 120 frames
+fn setup(&mut self) {
+    size(128, 128);
+    dur(120);          // sketch stops after frame 120
+    save_gif(30, 300, GifMode::EveryFrame); // dur wins: the GIF ends after 120 frames
 }
 ```
 

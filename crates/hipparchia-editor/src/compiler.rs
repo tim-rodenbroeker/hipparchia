@@ -689,7 +689,7 @@ mod tests {
         let pixels1 = frame1.rgba.to_vec();
 
         // 2. Edit sketch (change background gray value), recompile, and verify pixels change.
-        let edited = DEFAULT_SKETCH_SOURCE.replace("h.background(120);", "h.background(20);");
+        let edited = DEFAULT_SKETCH_SOURCE.replace("background(120);", "background(20);");
         fs::write(&sketch_file, edited).expect("write edited sketch");
         let build2 =
             compile_sketch(&toolchain, &config, &sketch_file).expect("edited sketch should build");
@@ -722,6 +722,175 @@ mod tests {
             }),
             "expected structured error diagnostic on line 2, got: {:?}",
             failure.diagnostics
+        );
+    }
+
+    #[test]
+    fn compiles_rain_example_converted_examples_and_missing_main_quick_fix() {
+        let toolchain = match ToolchainResolver::default().resolve() {
+            ToolchainStatus::Ready(toolchain) => toolchain,
+            other => panic!("expected wasm32-unknown-unknown toolchain, got: {other:?}"),
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = CompilerConfig {
+            cache_root: temp.path().join("cache"),
+            ..CompilerConfig::default()
+        };
+
+        // 1. Rain sketch from the proposal (using List, add, random, plain functions, sketch!)
+        let rain_source = r#"
+use hipparchia::prelude::*;
+
+struct Drop { x: f32, y: f32 }
+
+#[derive(Default)]
+struct Rain { drops: List<Drop> }
+
+impl Sketch for Rain {
+    fn setup(&mut self) {
+        size(64, 128);
+        for _ in 0..100 { self.drops.add(Drop { x: random(64.0), y: random(128.0) }); }
+    }
+    fn draw(&mut self) {
+        background(0);
+        for d in &mut self.drops { d.y += 2.0; rect(d.x, d.y, 1.0, 15.0); }
+    }
+}
+
+sketch!(Rain);
+"#;
+        let rain_file = temp.path().join("rain.rs");
+        fs::write(&rain_file, rain_source).expect("write rain.rs");
+        let rain_build =
+            compile_sketch(&toolchain, &config, &rain_file).expect("rain.rs should compile");
+        let mut runner = SketchRunner::new(&rain_build.wasm_bytes, temp.path()).expect("load rain");
+        runner.setup().expect("rain setup");
+        runner.step().expect("rain step");
+        let frame = runner.frame();
+        assert_eq!((frame.width, frame.height), (64, 128));
+
+        // 2. Converted workspace examples compile through the editor compile path
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        for name in ["dither.rs", "variables.rs", "scenes.rs"] {
+            let example_path = workspace_root.join("examples").join(name);
+            let build = compile_sketch(&toolchain, &config, &example_path)
+                .unwrap_or_else(|e| panic!("example {name} failed editor compile:\n{}", e.output));
+            let mut ex_runner =
+                SketchRunner::new(&build.wasm_bytes, workspace_root).expect("load example");
+            ex_runner.setup().expect("example setup");
+            ex_runner.step().expect("example step");
+        }
+
+        // 3. Missing sketch!(Name); fails with E0601 (never silently inserted),
+        //    and applying the one-click quick fix makes it compile cleanly.
+        let missing_main_src = r#"use hipparchia::prelude::*;
+
+#[derive(Default)]
+struct NoMain;
+
+impl Sketch for NoMain {
+    fn draw(&mut self) {
+        background(50);
+    }
+}
+"#;
+        let no_main_file = temp.path().join("no_main.rs");
+        fs::write(&no_main_file, missing_main_src).expect("write no_main.rs");
+        let failure = compile_sketch(&toolchain, &config, &no_main_file)
+            .expect_err("sketch missing main must fail with E0601");
+        assert!(
+            crate::diagnostics::has_missing_main_error(&failure.diagnostics),
+            "expected E0601 diagnostic, got: {:?}",
+            failure.diagnostics
+        );
+        let fix = crate::diagnostics::detect_missing_sketch_macro(missing_main_src)
+            .expect("should suggest sketch!(NoMain);");
+        assert_eq!(fix, "sketch!(NoMain);");
+
+        let fixed_src = crate::diagnostics::append_sketch_macro(missing_main_src, &fix);
+        fs::write(&no_main_file, fixed_src).expect("write fixed sketch");
+        let fixed_build = compile_sketch(&toolchain, &config, &no_main_file)
+            .expect("fixed sketch should compile");
+        assert!(fixed_build.wasm_bytes.starts_with(b"\0asm"));
+
+        // 4. Draw-only sketch missing `sketch!(fn draw);` fails with E0601,
+        //    and applying the quick fix compiles and renders cleanly.
+        let draw_only_no_main = r#"use hipparchia::prelude::*;
+
+fn draw() {
+    background(20);
+    fill(120);
+    circle(64.0, 64.0, 30.0);
+}
+"#;
+        let draw_only_file = temp.path().join("draw_only.rs");
+        fs::write(&draw_only_file, draw_only_no_main).expect("write draw_only.rs");
+        let draw_err = compile_sketch(&toolchain, &config, &draw_only_file)
+            .expect_err("draw-only sketch missing macro must fail with E0601");
+        assert!(crate::diagnostics::has_missing_main_error(&draw_err.diagnostics));
+        let draw_fix = crate::diagnostics::detect_missing_sketch_macro(draw_only_no_main)
+            .expect("should suggest sketch!(fn draw);");
+        assert_eq!(draw_fix, "sketch!(fn draw);");
+        fs::write(
+            &draw_only_file,
+            crate::diagnostics::append_sketch_macro(draw_only_no_main, &draw_fix),
+        )
+        .expect("write fixed draw_only.rs");
+        let draw_build = compile_sketch(&toolchain, &config, &draw_only_file)
+            .expect("fixed draw-only sketch should compile");
+        let mut draw_runner =
+            SketchRunner::new(&draw_build.wasm_bytes, temp.path()).expect("load draw_only");
+        draw_runner.setup().expect("draw_only setup");
+        draw_runner.step().expect("draw_only step");
+
+        // 5. Mixed Thing list sketch using add_thing and update_and_draw
+        let things_src = r#"use hipparchia::prelude::*;
+
+struct Drop { x: f32, y: f32 }
+impl Thing for Drop {
+    fn update(&mut self) { self.y += 2.0; }
+    fn draw(&self) { rect(self.x, self.y, 2.0, 8.0); }
+}
+
+struct Dot { x: f32, y: f32 }
+impl Thing for Dot {
+    fn draw(&self) { circle(self.x, self.y, 10.0); }
+}
+
+#[derive(Default)]
+struct Mixed { things: List<Box<dyn Thing>> }
+
+impl Sketch for Mixed {
+    fn setup(&mut self) {
+        size(64, 64);
+        self.things.add_thing(Drop { x: 10.0, y: 0.0 });
+        self.things.add_thing(Dot { x: 32.0, y: 32.0 });
+    }
+    fn draw(&mut self) {
+        background(0);
+        no_stroke();
+        fill(127);
+        update_and_draw(&mut self.things);
+    }
+}
+
+sketch!(Mixed);
+"#;
+        let things_file = temp.path().join("mixed_things.rs");
+        fs::write(&things_file, things_src).expect("write mixed_things.rs");
+        let things_build = compile_sketch(&toolchain, &config, &things_file)
+            .expect("mixed Thing sketch should compile");
+        let mut things_runner =
+            SketchRunner::new(&things_build.wasm_bytes, temp.path()).expect("load mixed");
+        things_runner.setup().expect("mixed setup");
+        things_runner.step().expect("mixed step");
+        assert_eq!(
+            (things_runner.frame().width, things_runner.frame().height),
+            (64, 64)
         );
     }
 }
