@@ -2,6 +2,8 @@ pub mod app;
 pub mod autocomplete;
 pub mod coach;
 pub mod coach_catalogue;
+pub mod coach_models;
+pub mod coach_sidecar;
 pub mod coach_ui;
 pub mod code_editor;
 pub mod compiler;

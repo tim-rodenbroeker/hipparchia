@@ -2,9 +2,15 @@ use crate::autocomplete::{
     merge_diagnostics, AutocompletePlugin, AutocompleteState, LiveWgslChecker,
 };
 use crate::coach::{
-    assemble_prompt, spawn_coach_request, spawn_fetch_models, CoachEvent, CoachMode,
-    CoachPromptContext, DEFAULT_COACH_ENDPOINT, DEFAULT_COACH_MODEL,
+    assemble_prompt, resolve_coach_engine, spawn_coach_request, spawn_fetch_models,
+    spawn_model_download, spawn_start_sidecar, CoachEvent, CoachMode, CoachPromptContext,
+    DEFAULT_COACH_ENDPOINT, DEFAULT_COACH_MODEL,
 };
+use crate::coach_models::{
+    default_builtin_model, default_models_dir, is_model_downloaded, model_file_path,
+    remove_downloaded_model, resolve_builtin_model, ModelDownloadError,
+};
+use crate::coach_sidecar::{discover_llama_server, LlamaSidecar, SidecarStartConfig};
 use crate::coach_ui::{
     show_coach_opt_in_dialog, show_coach_panel, CoachAction, CoachPaneState, CoachPlugin,
 };
@@ -26,7 +32,7 @@ use crate::library::{
 use crate::output_pane::{show_output_pane, OutputAction, OutputPaneState, OutputPlugin, OutputTab};
 use crate::plugin::PluginRegistry;
 use crate::runner::{SketchError, SketchRunner};
-use crate::settings::EditorSettings;
+use crate::settings::{CoachEngine, EditorSettings};
 use crate::sidebar::{
     show_explorer, ActiveSidebarItem, ExplorerPlugin, ExplorerState, SidebarAction,
 };
@@ -277,6 +283,7 @@ pub struct EditorApp {
     // Local AI Coach (opt-in, off by default; hidden when `--no-ai` or `ai=off`)
     coach_allowed: bool,
     coach: CoachPaneState,
+    coach_sidecar: Option<LlamaSidecar>,
     coach_tx: Sender<CoachEvent>,
     coach_rx: Receiver<CoachEvent>,
 }
@@ -303,8 +310,20 @@ impl EditorApp {
         let palette = apply_theme(&cc.egui_ctx, dark_mode);
 
         let coach_allowed = options.coach_allowed(&settings);
+        let bundled_llama_path = discover_llama_server();
+        let initial_engine = resolve_coach_engine(settings.ai_engine, bundled_llama_path.is_some());
+        let initial_builtin_model = resolve_builtin_model(settings.ai_builtin_model.as_deref())
+            .id
+            .to_string();
         let mut coach = CoachPaneState {
             opted_in: settings.ai_opted_in,
+            bundled_llama_path,
+            models_dir: default_models_dir(),
+            engine: initial_engine,
+            draft_engine: initial_engine,
+            builtin_model_id: initial_builtin_model.clone(),
+            draft_builtin_model_id: initial_builtin_model,
+            experimental_models: settings.ai_experimental_models,
             endpoint: settings
                 .ai_endpoint
                 .clone()
@@ -317,6 +336,7 @@ impl EditorApp {
         };
         coach.draft_endpoint = coach.endpoint.clone();
         coach.draft_model = coach.model.clone();
+        coach.refresh_downloaded_models();
 
         let mut plugins = PluginRegistry::default();
         plugins.register_plugin(&SyntaxPlugin);
@@ -409,6 +429,7 @@ impl EditorApp {
             pending_auto_export_gif: options.auto_export_gif,
             coach_allowed,
             coach,
+            coach_sidecar: None,
             coach_tx,
             coach_rx,
         };
@@ -889,18 +910,53 @@ impl EditorApp {
             return;
         }
         if self.coach.open {
-            self.cancel_active_coach_request();
-            self.coach.open = false;
+            self.close_coach();
             return;
         }
         if !self.coach.opted_in {
+            self.coach.draft_engine = self.coach.engine;
+            self.coach.draft_builtin_model_id = self.coach.builtin_model_id.clone();
             self.coach.draft_endpoint = self.coach.endpoint.clone();
             self.coach.draft_model = self.coach.model.clone();
+            self.coach.refresh_downloaded_models();
+            self.coach
+                .refresh_disk_space_check(&self.coach.draft_builtin_model_id.clone());
             self.coach.opt_in_dialog_open = true;
             return;
         }
         self.coach.open = true;
-        self.refresh_coach_models(ctx);
+        self.activate_coach_engine(ctx);
+    }
+
+    fn close_coach(&mut self) {
+        self.cancel_active_coach_request();
+        self.cancel_active_coach_download();
+        self.stop_coach_sidecar();
+        self.coach.open = false;
+    }
+
+    fn activate_coach_engine(&mut self, ctx: &egui::Context) {
+        if !self.coach_allowed || !self.coach.open {
+            return;
+        }
+        match self.coach.engine {
+            CoachEngine::BuiltIn => {
+                self.coach.server_error = None;
+                self.coach.refresh_downloaded_models();
+                self.coach
+                    .refresh_disk_space_check(&self.coach.builtin_model_id.clone());
+                let model = resolve_builtin_model(Some(&self.coach.builtin_model_id));
+                if is_model_downloaded(&self.coach.models_dir, model) {
+                    self.start_coach_sidecar(ctx);
+                } else {
+                    self.stop_coach_sidecar();
+                }
+            }
+            CoachEngine::External => {
+                self.stop_coach_sidecar();
+                self.refresh_coach_models(ctx);
+            }
+        }
     }
 
     fn cancel_active_coach_request(&mut self) {
@@ -912,8 +968,125 @@ impl EditorApp {
         self.coach.verifying_code = false;
     }
 
+    fn cancel_active_coach_download(&mut self) {
+        if let Some(flag) = self.coach.download_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.coach.download_id = self.coach.download_id.wrapping_add(1);
+        self.coach.downloading_model_id = None;
+        self.coach.download_bytes = 0;
+        self.coach.download_total = 0;
+    }
+
+    fn stop_coach_sidecar(&mut self) {
+        if let Some(flag) = self.coach.sidecar_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.coach.sidecar_start_id = self.coach.sidecar_start_id.wrapping_add(1);
+        self.coach.sidecar_starting = false;
+        self.coach.sidecar_endpoint = None;
+        self.coach.sidecar_model_id = None;
+        self.coach.sidecar_used_gpu = false;
+        self.coach.sidecar_notice = None;
+        if let Some(mut sidecar) = self.coach_sidecar.take() {
+            sidecar.stop();
+        }
+    }
+
+    fn start_coach_model_download(&mut self, model_id: &str, ctx: &egui::Context) {
+        let model = resolve_builtin_model(Some(model_id));
+        self.cancel_active_coach_request();
+        self.cancel_active_coach_download();
+        self.stop_coach_sidecar();
+
+        self.coach.builtin_model_id = model.id.to_string();
+        self.coach.draft_builtin_model_id = model.id.to_string();
+        self.coach.download_error = None;
+        self.coach.sidecar_error = None;
+        self.coach.server_error = None;
+        self.coach.downloading_model_id = Some(model.id.to_string());
+        self.coach.download_bytes = 0;
+        self.coach.download_total = model.size_bytes;
+
+        let download_id = self.coach.download_id;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.coach.download_cancel = Some(Arc::clone(&cancel_flag));
+
+        let tx = self.coach_tx.clone();
+        let ctx_clone = ctx.clone();
+        spawn_model_download(
+            download_id,
+            self.coach.models_dir.clone(),
+            model,
+            cancel_flag,
+            tx,
+            move || {
+                ctx_clone.request_repaint();
+            },
+        );
+    }
+
+    fn start_coach_sidecar(&mut self, ctx: &egui::Context) {
+        if !self.coach_allowed
+            || !self.coach.open
+            || self.coach.engine != CoachEngine::BuiltIn
+        {
+            return;
+        }
+        let Some(binary_path) = self.coach.bundled_llama_path.clone() else {
+            self.coach.sidecar_error = Some(
+                "Bundled llama-server is not present in this build. Switch to 'My own server'."
+                    .to_string(),
+            );
+            return;
+        };
+
+        let model = resolve_builtin_model(Some(&self.coach.builtin_model_id));
+        let model_path = model_file_path(&self.coach.models_dir, model);
+        if !is_model_downloaded(&self.coach.models_dir, model) {
+            self.stop_coach_sidecar();
+            return;
+        }
+
+        // Reuse existing sidecar if already running with this exact model.
+        if self.coach.sidecar_model_id.as_deref() == Some(model.id)
+            && self
+                .coach_sidecar
+                .as_mut()
+                .is_some_and(LlamaSidecar::is_running)
+        {
+            return;
+        }
+
+        self.stop_coach_sidecar();
+        self.coach.sidecar_starting = true;
+        self.coach.sidecar_error = None;
+        self.coach.server_error = None;
+
+        let start_id = self.coach.sidecar_start_id;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.coach.sidecar_cancel = Some(Arc::clone(&cancel_flag));
+
+        let config = SidecarStartConfig::new(binary_path, model_path, model.id.to_string());
+        let tx = self.coach_tx.clone();
+        let ctx_clone = ctx.clone();
+        spawn_start_sidecar(
+            start_id,
+            model.id.to_string(),
+            config,
+            cancel_flag,
+            tx,
+            move || {
+                ctx_clone.request_repaint();
+            },
+        );
+    }
+
     fn refresh_coach_models(&mut self, ctx: &egui::Context) {
-        if !self.coach_allowed || !self.coach.open {
+        if !self.coach_allowed
+            || !self.coach.open
+            || self.coach.engine != CoachEngine::External
+        {
             return;
         }
         self.coach.models_loading = true;
@@ -935,6 +1108,15 @@ impl EditorApp {
         if !self.coach_allowed || !self.coach.open {
             return;
         }
+        let Some(endpoint) = self.coach.active_chat_endpoint().map(str::to_string) else {
+            self.coach.server_error = Some(
+                "Built-in engine is not running yet. Wait for it to finish starting or download a model."
+                    .to_string(),
+            );
+            return;
+        };
+        let model = self.coach.active_chat_model().to_string();
+
         self.cancel_active_coach_request();
         self.coach.mode = mode;
 
@@ -966,8 +1148,6 @@ impl EditorApp {
         self.coach.retrieved_docs = assembled.retrieved_docs.clone();
         self.coach.last_context = Some(prompt_ctx);
 
-        let endpoint = self.coach.endpoint.clone();
-        let model = self.coach.model.clone();
         let toolchain = self.toolchain_status.toolchain().cloned();
         let compiler_config = self.compiler_config.clone();
         let tx = self.coach_tx.clone();
@@ -989,7 +1169,7 @@ impl EditorApp {
         );
     }
 
-    fn poll_coach_events(&mut self) {
+    fn poll_coach_events(&mut self, ctx: &egui::Context) {
         if !self.coach_allowed {
             while self.coach_rx.try_recv().is_ok() {}
             return;
@@ -997,7 +1177,9 @@ impl EditorApp {
         while let Ok(ev) = self.coach_rx.try_recv() {
             match ev {
                 CoachEvent::ModelsLoaded { endpoint, result } => {
-                    if endpoint != self.coach.endpoint {
+                    if self.coach.engine != CoachEngine::External
+                        || endpoint != self.coach.endpoint
+                    {
                         continue;
                     }
                     self.coach.models_loading = false;
@@ -1018,6 +1200,85 @@ impl EditorApp {
                         Err(err) => {
                             self.coach.available_models.clear();
                             self.coach.server_error = Some(err);
+                        }
+                    }
+                }
+                CoachEvent::DownloadProgress {
+                    download_id,
+                    model_id,
+                    downloaded_bytes,
+                    total_bytes,
+                } => {
+                    if download_id != self.coach.download_id
+                        || self.coach.downloading_model_id.as_deref() != Some(model_id.as_str())
+                    {
+                        continue;
+                    }
+                    self.coach.download_bytes = downloaded_bytes;
+                    self.coach.download_total = total_bytes;
+                }
+                CoachEvent::DownloadFinished {
+                    download_id,
+                    model_id,
+                    result,
+                } => {
+                    if download_id != self.coach.download_id {
+                        continue;
+                    }
+                    self.coach.downloading_model_id = None;
+                    self.coach.download_cancel = None;
+                    self.coach.refresh_downloaded_models();
+                    self.coach
+                        .refresh_disk_space_check(&self.coach.builtin_model_id.clone());
+                    match result {
+                        Ok(_) => {
+                            self.coach.download_error = None;
+                            if self.coach.open
+                                && self.coach.engine == CoachEngine::BuiltIn
+                                && self.coach.builtin_model_id == model_id
+                            {
+                                self.start_coach_sidecar(ctx);
+                            }
+                        }
+                        Err(ModelDownloadError::Cancelled) => {
+                            self.coach.download_error = None;
+                        }
+                        Err(err) => {
+                            self.coach.download_error = Some(err.to_string());
+                        }
+                    }
+                }
+                CoachEvent::SidecarStarted {
+                    start_id,
+                    model_id,
+                    result,
+                } => {
+                    let stale = start_id != self.coach.sidecar_start_id
+                        || !self.coach.open
+                        || self.coach.engine != CoachEngine::BuiltIn
+                        || self.coach.builtin_model_id != model_id;
+                    if stale {
+                        if let Ok(mut outcome) = result {
+                            outcome.sidecar.stop();
+                        }
+                        continue;
+                    }
+                    self.coach.sidecar_starting = false;
+                    self.coach.sidecar_cancel = None;
+                    match result {
+                        Ok(outcome) => {
+                            self.coach.sidecar_endpoint = Some(outcome.sidecar.endpoint());
+                            self.coach.sidecar_model_id = Some(model_id);
+                            self.coach.sidecar_used_gpu = outcome.used_gpu;
+                            self.coach.sidecar_notice = outcome.gpu_fallback_note;
+                            self.coach.sidecar_error = None;
+                            self.coach.server_error = None;
+                            self.coach_sidecar = Some(outcome.sidecar);
+                        }
+                        Err(err) => {
+                            self.coach.sidecar_endpoint = None;
+                            self.coach.sidecar_model_id = None;
+                            self.coach.sidecar_error = Some(err);
                         }
                     }
                 }
@@ -1073,21 +1334,124 @@ impl EditorApp {
 
     fn handle_coach_action(&mut self, action: CoachAction, ctx: &egui::Context) {
         match action {
-            CoachAction::ConfirmOptIn { endpoint, model } => {
+            CoachAction::ConfirmOptInBuiltIn { model_id } => {
+                if !self.coach.has_bundled_llama() {
+                    return;
+                }
                 self.coach.opted_in = true;
                 self.coach.opt_in_dialog_open = false;
+                self.coach.engine = CoachEngine::BuiltIn;
+                self.coach.draft_engine = CoachEngine::BuiltIn;
+                self.coach.builtin_model_id = model_id.clone();
+                self.coach.draft_builtin_model_id = model_id.clone();
+                self.coach.open = true;
+                self.settings.ai_opted_in = true;
+                self.settings.ai_engine = Some(CoachEngine::BuiltIn);
+                self.settings.ai_builtin_model = Some(model_id.clone());
+                self.settings.ai_experimental_models = self.coach.experimental_models;
+                let _ = self.settings.save();
+
+                self.coach.refresh_downloaded_models();
+                let model = resolve_builtin_model(Some(&model_id));
+                if is_model_downloaded(&self.coach.models_dir, model) {
+                    self.start_coach_sidecar(ctx);
+                } else {
+                    self.start_coach_model_download(&model_id, ctx);
+                }
+            }
+            CoachAction::ConfirmOptInExternal { endpoint, model } => {
+                self.stop_coach_sidecar();
+                self.coach.opted_in = true;
+                self.coach.opt_in_dialog_open = false;
+                self.coach.engine = CoachEngine::External;
+                self.coach.draft_engine = CoachEngine::External;
                 self.coach.endpoint = endpoint.clone();
                 self.coach.model = model.clone();
                 self.coach.draft_endpoint = endpoint.clone();
                 self.coach.draft_model = model.clone();
                 self.coach.open = true;
                 self.settings.ai_opted_in = true;
+                self.settings.ai_engine = Some(CoachEngine::External);
                 self.settings.ai_endpoint = Some(endpoint);
                 self.settings.ai_model = Some(model);
                 let _ = self.settings.save();
                 self.refresh_coach_models(ctx);
             }
-            CoachAction::SaveConfig { endpoint, model } => {
+            CoachAction::SwitchEngine(engine) => {
+                if engine == CoachEngine::BuiltIn && !self.coach.has_bundled_llama() {
+                    return;
+                }
+                self.cancel_active_coach_request();
+                self.cancel_active_coach_download();
+                self.stop_coach_sidecar();
+                self.coach.engine = engine;
+                self.coach.draft_engine = engine;
+                self.coach.pending_download_confirm_model_id = None;
+                self.coach.server_error = None;
+                self.coach.sidecar_error = None;
+                self.coach.download_error = None;
+                self.settings.ai_engine = Some(engine);
+                let _ = self.settings.save();
+                self.activate_coach_engine(ctx);
+            }
+            CoachAction::SetExperimentalModels(enabled) => {
+                self.coach.experimental_models = enabled;
+                self.coach.pending_download_confirm_model_id = None;
+                self.settings.ai_experimental_models = enabled;
+                if !enabled {
+                    let current = resolve_builtin_model(Some(&self.coach.builtin_model_id));
+                    if current.experimental && !self.coach.is_builtin_downloaded(current.id) {
+                        let fallback = default_builtin_model().id.to_string();
+                        self.coach.builtin_model_id = fallback.clone();
+                        self.coach.draft_builtin_model_id = fallback.clone();
+                        self.settings.ai_builtin_model = Some(fallback);
+                    }
+                }
+                let _ = self.settings.save();
+                self.coach
+                    .refresh_disk_space_check(&self.coach.builtin_model_id.clone());
+            }
+            CoachAction::SelectBuiltinModel(model_id) => {
+                self.cancel_active_coach_request();
+                self.stop_coach_sidecar();
+                self.coach.builtin_model_id = model_id.clone();
+                self.coach.draft_builtin_model_id = model_id.clone();
+                self.coach.download_error = None;
+                self.coach.sidecar_error = None;
+                self.settings.ai_builtin_model = Some(model_id.clone());
+                let _ = self.settings.save();
+                self.coach.refresh_downloaded_models();
+                self.coach.refresh_disk_space_check(&model_id);
+                let model = resolve_builtin_model(Some(&model_id));
+                if is_model_downloaded(&self.coach.models_dir, model) {
+                    self.start_coach_sidecar(ctx);
+                }
+            }
+            CoachAction::DownloadBuiltinModel(model_id) => {
+                self.settings.ai_builtin_model = Some(model_id.clone());
+                let _ = self.settings.save();
+                self.start_coach_model_download(&model_id, ctx);
+            }
+            CoachAction::CancelDownload => {
+                self.cancel_active_coach_download();
+            }
+            CoachAction::RemoveBuiltinModel(model_id) => {
+                let model = resolve_builtin_model(Some(&model_id));
+                if self.coach.sidecar_model_id.as_deref() == Some(model.id)
+                    || self.coach.builtin_model_id == model.id
+                {
+                    self.cancel_active_coach_request();
+                    self.stop_coach_sidecar();
+                }
+                let _ = remove_downloaded_model(&self.coach.models_dir, model);
+                self.coach.refresh_downloaded_models();
+                self.coach
+                    .refresh_disk_space_check(&self.coach.builtin_model_id.clone());
+            }
+            CoachAction::RetryBuiltInSidecar => {
+                self.start_coach_sidecar(ctx);
+            }
+            CoachAction::SaveExternalConfig { endpoint, model } => {
                 if !endpoint.is_empty() {
                     self.coach.endpoint = endpoint.clone();
                     self.settings.ai_endpoint = Some(endpoint);
@@ -1099,13 +1463,13 @@ impl EditorApp {
                 let _ = self.settings.save();
                 self.refresh_coach_models(ctx);
             }
-            CoachAction::SelectModel(model) => {
+            CoachAction::SelectExternalModel(model) => {
                 self.coach.model = model.clone();
                 self.coach.draft_model = model.clone();
                 self.settings.ai_model = Some(model);
                 let _ = self.settings.save();
             }
-            CoachAction::RefreshModels => {
+            CoachAction::RefreshExternalModels => {
                 self.refresh_coach_models(ctx);
             }
             CoachAction::SwitchMode(mode) => {
@@ -1142,8 +1506,7 @@ impl EditorApp {
                 }
             }
             CoachAction::CloseCoach => {
-                self.cancel_active_coach_request();
-                self.coach.open = false;
+                self.close_coach();
             }
         }
     }
@@ -2138,7 +2501,7 @@ impl eframe::App for EditorApp {
         self.poll_watch_events();
         self.poll_build_events(&ctx);
         self.poll_gif_events();
-        self.poll_coach_events();
+        self.poll_coach_events(&ctx);
         self.poll_wgsl_validation(&ctx);
         self.tick_playback(&ctx, window_active);
 
@@ -2174,6 +2537,16 @@ impl eframe::App for EditorApp {
         }
 
         show_help_overlay(&ctx, &mut self.help_open, &self.plugins, self.palette);
+    }
+
+    fn on_exit(&mut self) {
+        self.close_coach();
+    }
+}
+
+impl Drop for EditorApp {
+    fn drop(&mut self) {
+        self.close_coach();
     }
 }
 

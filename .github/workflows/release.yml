@@ -239,9 +239,10 @@ jobs:
           TAG: ${{ needs.resolve-version.outputs.tag }}
         run: |
           RUST_VER="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("crates/hipparchia-editor/packaging/toolchain-manifest.toml").read_text())["rust_version"])')"
+          LLAMA_TAG="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("crates/hipparchia-editor/packaging/llama-manifest.toml").read_text())["llama_tag"])')"
           NOTES="Draft release of Hipparchia Editor ${TAG}.
 
-          Each platform archive bundles a self-contained minimal Rust ${RUST_VER} toolchain (\`rustc\`, \`cargo\`, and \`rust-std\` for \`wasm32-unknown-unknown\`) plus \`hipparchia-sketch\`, so no local Rust, Xcode, Visual Studio, or system linker setup is required."
+          Each platform archive bundles a self-contained minimal Rust ${RUST_VER} toolchain (\`rustc\`, \`cargo\`, and \`rust-std\` for \`wasm32-unknown-unknown\`) plus \`hipparchia-sketch\`, and a bundled \`llama.cpp\` \`${LLAMA_TAG}\` \`llama-server\` (MIT license) for the optional local AI Coach — no local Rust, Xcode, Visual Studio, system linker, or Ollama setup is required."
 
           EXISTING="$(gh release list --limit 100 --json tagName --jq ".[] | select(.tagName == \"${TAG}\") | .tagName" | head -n 1)"
           if [[ -n "$EXISTING" ]]; then

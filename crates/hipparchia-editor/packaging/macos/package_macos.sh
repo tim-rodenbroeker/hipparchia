@@ -118,6 +118,9 @@ fi
 FETCH_ARGS=(--host "$TARGET" --dest "$APP_DIR/Contents/Resources" --cache-dir "$CACHE_DIR")
 python3 "$PACKAGING_DIR/fetch_toolchain.py" "${FETCH_ARGS[@]}"
 
+# Fetch, verify, and assemble bundled llama-server + runtime dylibs + MIT LICENSE.
+python3 "$PACKAGING_DIR/fetch_llama.py" --host "$TARGET" --dest "$APP_DIR/Contents/Resources" --cache-dir "$CACHE_DIR"
+
 # Strip extended attributes before signing
 xattr -cr "$APP_DIR"
 
@@ -138,7 +141,7 @@ sign_macho_inside_out() {
         base_flags+=(--options runtime --timestamp)
     fi
 
-    # Collect all Mach-O files under Contents/Resources/toolchain
+    # Collect all Mach-O files under Contents/Resources/toolchain and Contents/Resources/llama
     local dylibs=()
     local bins=()
     while IFS= read -r -d '' f; do
@@ -149,9 +152,9 @@ sign_macho_inside_out() {
                 bins+=("$f")
             fi
         fi
-    done < <(find "$APP_DIR/Contents/Resources/toolchain" -type f ! -type l -print0)
+    done < <(find "$APP_DIR/Contents/Resources/toolchain" "$APP_DIR/Contents/Resources/llama" -type f ! -type l -print0)
 
-    echo "[codesign] signing ${#dylibs[@]} dylib(s) and ${#bins[@]} executable(s) inside toolchain..."
+    echo "[codesign] signing ${#dylibs[@]} dylib(s) and ${#bins[@]} executable(s) inside toolchain & llama..."
     for f in "${dylibs[@]}"; do
         codesign "${base_flags[@]}" "$f"
     done
@@ -293,7 +296,8 @@ if [[ "$SKIP_DMG" == "0" ]]; then
 
     DMG_BYTES="$(stat -f%z "$DMG_PATH")"
     DMG_MIB="$(python3 -c "print(f'{$DMG_BYTES / 1024 / 1024:.2f}')")"
-    echo "[done] $DMG_PATH (${DMG_MIB} MiB)"
+    LLAMA_RAW_MIB="$(python3 -c 'import pathlib, sys; d=dict(l.split("=",1) for l in pathlib.Path(sys.argv[1]).read_text().splitlines() if "=" in l); b=int(d["raw_bytes"]); print(f"{b/1024/1024:.2f}")' "$APP_DIR/Contents/Resources/llama/llama-info.txt")"
+    echo "[done] $DMG_PATH (${DMG_MIB} MiB, bundled llama-server ${LLAMA_RAW_MIB} MiB raw)"
     echo "  signing:      $SIGNING_STATUS"
     echo "  notarization: $NOTARIZATION_STATUS"
 
@@ -301,6 +305,7 @@ if [[ "$SKIP_DMG" == "0" ]]; then
         {
             echo "### macOS ($ARCH_LABEL) Package Summary"
             echo "- Artifact: \`$DMG_NAME\` (${DMG_MIB} MiB)"
+            echo "- Bundled \`llama-server\`: ${LLAMA_RAW_MIB} MiB uncompressed"
             echo "- Code signing: $SIGNING_STATUS"
             echo "- Notarization: $NOTARIZATION_STATUS"
         } >> "$GITHUB_STEP_SUMMARY"
