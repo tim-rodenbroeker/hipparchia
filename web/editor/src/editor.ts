@@ -1649,7 +1649,7 @@ async function runCoachRequest(
     clearCoachStreamSchedule();
     coachStreaming = false;
     turn.streaming = false;
-    if (!turn.rawResponse && full) {
+    if (full) {
       turn.rawResponse = full;
     }
 

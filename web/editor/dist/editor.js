@@ -1338,7 +1338,7 @@ async function runCoachRequest(mode, question, focusedDiagnostic) {
         clearCoachStreamSchedule();
         coachStreaming = false;
         turn.streaming = false;
-        if (!turn.rawResponse && full) {
+        if (full) {
             turn.rawResponse = full;
         }
         if (mode === "code") {

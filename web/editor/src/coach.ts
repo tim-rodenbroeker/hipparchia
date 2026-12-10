@@ -61,6 +61,10 @@ export const SELF_HOSTED_WEBLLM_BASE_URL = "";
 
 export const DEFAULT_COACH_CONTEXT_WINDOW = 4096;
 export const CHAT_FRAMING_OVERHEAD_TOKENS = 64;
+export const COACH_FREQUENCY_PENALTY = 0.05;
+
+export const COACH_SHARED_INTRO =
+  "You are Coach, a friendly helper inside the Hipparchia editor. Hipparchia is a small Rust creative-coding library, similar to Processing. The person you help is a complete beginner to programming. Keep answers short (about 120 words at most unless they ask for more), plain and kind, and explain any programming word you use. Use only functions from the API card; Hipparchia names use snake_case (stroke_weight, not strokeWeight). Shaders are WGSL, not GLSL. If you are not sure, say so instead of guessing.";
 
 export interface CoachWebModelCustomConfig {
   /** Weight folder path relative to `SELF_HOSTED_WEBLLM_BASE_URL` (or full `http(s)://` URL). */
@@ -800,17 +804,74 @@ export function retrieveReferenceDocs(
   return scored.slice(0, topK).map((s) => COACH_REFERENCE_DOCS[s.idx]);
 }
 
-export function modeSystemInstruction(mode: CoachMode): string {
-  switch (mode) {
-    case "hint":
-      return "Mode: HINT. Give a concise, beginner-friendly nudge in 2-4 sentences pointing the learner toward the cause and the relevant Hipparchia function or concept. Include the exact reference page URL from the provided Hipparchia Reference snippets. Do NOT provide the full fixed sketch, multi-line code blocks, or complete solution code (keep at most a single one-line snippet).";
-    case "explain":
-      return "Mode: EXPLAIN. Answer in plain prose only: explain in beginner-friendly terms what the compiler error or Hipparchia concept means and why it happens, grounded in the Hipparchia API card and reference snippets below. Mention the relevant Hipparchia reference link. Do NOT include any fenced code blocks or rewritten sketch code (short inline identifier names in backticks are fine).";
-    case "code":
-      return "Mode: CODE. Fix ONLY the broken line(s) using real Hipparchia APIs from the API card below. Reply with one short sentence stating what changed, then put ONLY the corrected line(s) (or corrected function) inside a single fenced ```rust ... ``` code block on its own lines. Do NOT repeat unchanged parts of the sketch or invent extra structs.";
-    case "ask":
-      return "Mode: ASK. Answer the user's message directly and concisely, grounded in the Hipparchia API card, reference snippets, and current sketch below. Take the user's description of the visual output at face value. If the sketch compiles and runs with no errors and the user is not reporting a problem, confirm plainly that nothing needs fixing and do NOT invent bugs or suggest unsolicited rewrites. Mention relevant Hipparchia reference links when helpful.";
+export function modeSystemInstruction(
+  mode: CoachMode,
+  hasErrors = true,
+  hasQuestion = false,
+): string {
+  if (mode === "hint") {
+    if (hasErrors) {
+      return "Mode: HINT. Give one short hint so they can fix it themselves: say what is wrong, where to look, and name the right Hipparchia function, enum variant, or Rust term inline (for example `sketch!`, `add_thing`, or `RectMode::Center`), in 1-3 sentences. Cover every error in the diagnostics. Do not write the fixed line or a code block. End with the reference link for the function involved from the Hipparchia Reference pages below.";
+    }
+    if (!hasQuestion) {
+      return "Mode: HINT. The sketch works, so do not invent bugs. Say that it works in one sentence, then suggest one small, optional thing they could try next with this sketch (an experiment, not a fix), ending with its reference link from the Hipparchia Reference pages below.";
+    }
+    return "Mode: HINT. The sketch compiles with no errors, so do not invent compiler bugs. Give one short hint (1-3 sentences) answering their question and naming the right Hipparchia function or Rust idea inline so they can make the change themselves. Do not write a code block. End with the relevant reference link from the Hipparchia Reference pages below.";
   }
+  if (mode === "explain") {
+    if (hasErrors) {
+      return "Mode: EXPLAIN. Explain what the error(s) mean and why they happen, in 2-4 short sentences of plain prose. Name the exact Hipparchia function, enum variant, or Rust term inline (like `circle`, `f32`, or `&mut self`) and explain it in plain words. No code blocks. End with the reference link for the function involved from the Hipparchia Reference pages below.";
+    }
+    if (!hasQuestion) {
+      return "Mode: EXPLAIN. The sketch works, so do not invent bugs. Explain how it works in up to 5 short sentences of plain prose: what `setup()` prepares, what `draw()` does each frame, and what makes it move or change. No code blocks.";
+    }
+    return "Mode: EXPLAIN. The sketch compiles with no errors, so do not invent compiler bugs. Answer their question in 2-4 short sentences of plain prose, naming the relevant Hipparchia function or concept inline and explaining it in plain words. No code blocks. End with the relevant reference link from the Hipparchia Reference pages below.";
+  }
+  if (mode === "code") {
+    if (hasErrors) {
+      return "Mode: CODE. Fix every error with the smallest possible change. Reply with one sentence saying what you changed and why, then one ```rust code block containing only the changed line(s), exactly as they should appear in the sketch (if multiple lines change, show the smallest block or function that contains all the changes). Say nothing after the closing ```.";
+    }
+    if (!hasQuestion) {
+      return "Mode: CODE. The sketch works, so there is nothing to fix. Reply with only: Nothing to fix - the sketch compiles and runs.";
+    }
+    return "Mode: CODE. The sketch compiles with no errors. Make the change or fix their question asks for: reply with one sentence saying what you changed and why, then one ```rust code block containing only the changed line(s) or updated function (combine all changes into that one code block), and say nothing after the closing ```.";
+  }
+  return "Mode: ASK. Answer their question about the sketch directly. Trust their description of what they see on the canvas. If they are not reporting a problem, do not look for one and say plainly that nothing needs fixing. Show code only when they ask for it or it is clearly the best answer, and keep it to the lines that matter. Add a reference link from the Hipparchia Reference pages below when it helps.";
+}
+
+export function modeExampleReply(
+  mode: CoachMode,
+  hasErrors = true,
+  hasQuestion = false,
+): string {
+  if (mode === "hint") {
+    if (hasErrors) {
+      return "Example reply (for a different error):\nOn line 32, `circle()` expects decimal numbers (`f32`) like `40.0`, while `40` is a whole number. Change the whole-number arguments to decimals.\nReference: https://timrodenbroeker.github.io/hipparchia/reference/circle/";
+    }
+    if (!hasQuestion) {
+      return "Example reply:\nYour sketch compiles and runs with no errors. As an optional experiment, you could try adding an outline with `stroke()` to see how it changes the look.\nReference: https://timrodenbroeker.github.io/hipparchia/reference/stroke/";
+    }
+    return "Example reply (for a different question):\nLook at `fill()` on line 12: Hipparchia uses a single gray level (`0` to `127`) instead of RGB. Try passing one whole number like `100`.\nReference: https://timrodenbroeker.github.io/hipparchia/reference/fill/";
+  }
+  if (mode === "explain") {
+    if (hasErrors) {
+      return "Example reply (for a different error):\nRust treats whole numbers like `40` and decimal numbers (`f32`) like `40.0` as different kinds of values. Processing accepts whole numbers here, but Rust asks you to write a decimal point when `circle()` expects a decimal number. Adding `.0` tells Rust you mean a decimal value.\nReference: https://timrodenbroeker.github.io/hipparchia/reference/circle/";
+    }
+    if (!hasQuestion) {
+      return "Example reply:\nYour sketch compiles and runs cleanly. `setup()` runs once at the start to set the canvas size and starting position. Each frame, `draw()` clears the background and draws the circle at its current spot. Updating that position every frame is what makes the circle move.";
+    }
+    return "Example reply (for a different question):\nIn Hipparchia, `fill()` sets the gray shade for shapes drawn after it, from `0` (black) to `127` (white). Calling `fill()` again later replaces the previous shade for the next shapes.\nReference: https://timrodenbroeker.github.io/hipparchia/reference/fill/";
+  }
+  if (mode === "code") {
+    if (hasErrors) {
+      return "Example reply (for a different error):\nChanged `40` to `40.0`, because `circle()` takes decimal numbers (`f32`).\n```rust\ncircle(x, 64.0, 40.0);\n```";
+    }
+    if (!hasQuestion) {
+      return "Example reply:\nNothing to fix - the sketch compiles and runs.";
+    }
+    return "Example reply (for a different request):\nChanged `40` to `40.0`, because `circle()` takes decimal numbers (`f32`).\n```rust\ncircle(x, 64.0, 40.0);\n```";
+  }
+  return "Example reply:\nYour sketch is working as intended, so nothing needs fixing. `background(127)` draws the white canvas and `fill(0)` draws the black circle as it moves.";
 }
 
 /**
@@ -900,6 +961,7 @@ export interface CoachPromptContext {
 }
 
 export interface AssembledPrompt {
+  mode: CoachMode;
   systemPrompt: string;
   userPrompt: string;
   historyMessages: ReadonlyArray<CoachChatMessage>;
@@ -909,6 +971,7 @@ export interface AssembledPrompt {
   estimatedTokens: number;
   sketchTrimmed: boolean;
   apiCardTrimmed: boolean;
+  exampleIncluded: boolean;
 }
 
 function formatDiagnosticLine(diag: CompilerDiagnostic, sketchLines?: ReadonlyArray<string>): string {
@@ -1432,39 +1495,42 @@ export function assembleCoachPrompt(ctx: CoachPromptContext): AssembledPrompt {
     candidateDocs = retrieveReferenceDocs(ctx.sketchSource, 3);
   }
 
-  // Priority 1: System + mode instructions + user question/task footer
-  const sysBaseParts: string[] = [
-    "You are the local Hipparchia Coach inside the Hipparchia creative-coding editor.",
-    modeSystemInstruction(ctx.mode),
-    "Only use real Hipparchia APIs from the API card below. Never invent Processing/p5.js functions (like createCanvas or background(r,g,b)) or GLSL syntax. Take the user's description of the visual output at face value, never invent compiler errors or bugs that are not present, and say plainly when nothing needs fixing.",
-  ];
-  const sysBase = sysBaseParts.join("\n");
-
   const hasErrors =
     ctx.focusedDiagnostic !== null ||
     ctx.diagnostics.some((d) => d.severity === "error");
   const trimmedQ = ctx.question.trim();
-  const rawFooter = !trimmedQ
-    ? ctx.mode === "hint"
-      ? hasErrors
-        ? "Give me a short hint for the current error or sketch, plus the relevant reference link."
-        : "Give a short, helpful tip or observation about the current sketch (it currently compiles and runs with no errors), plus the relevant reference link."
-      : ctx.mode === "explain"
-        ? hasErrors
-          ? "Explain the current error clearly and why it happens in Hipparchia."
-          : "Explain clearly how the current sketch works in Hipparchia (it currently compiles and runs with no errors)."
-        : ctx.mode === "code"
-          ? hasErrors
-            ? "Fix the error on the failing line and reply with one short sentence plus ONLY the fixed line(s) inside a ```rust code block."
-            : "The current sketch compiles and runs with no errors; only suggest a change if there is a clear issue, otherwise say plainly that nothing needs fixing."
-          : "Answer the user's question about the current sketch."
-    : `Question: ${trimmedQ}`;
+  const hasQuestion = trimmedQ.length > 0;
+
+  const errorLines: number[] = [];
+  if (ctx.focusedDiagnostic && ctx.focusedDiagnostic.line > 0) {
+    errorLines.push(ctx.focusedDiagnostic.line);
+  }
+  for (const d of ctx.diagnostics) {
+    if (d.severity === "error" && d.line > 0 && !errorLines.includes(d.line)) {
+      errorLines.push(d.line);
+      if (errorLines.length >= 6) break;
+    }
+  }
+
+  // Priority 1: System + mode instructions + situational task line
+  const sysCore = `${COACH_SHARED_INTRO}\n${modeSystemInstruction(ctx.mode, hasErrors, hasQuestion)}`;
+  const modeExample = modeExampleReply(ctx.mode, hasErrors, hasQuestion);
+
+  const rawFooter = hasQuestion
+    ? `Question: ${trimmedQ}`
+    : hasErrors
+      ? errorLines.length === 1
+        ? `There is an error on line ${errorLines[0]}.`
+        : errorLines.length > 1
+          ? `There are errors on lines ${errorLines.join(", ")}.`
+          : "There is an error in the sketch."
+      : "The sketch compiles and runs with no errors.";
   const maxFooterTokens = Math.max(48, Math.min(384, Math.floor(budget / 4)));
   const userFooter = truncateToTokenBudget(rawFooter, maxFooterTokens);
 
   let remaining = Math.max(
     0,
-    budget - estimateTokens(sysBase) - estimateTokens(userFooter) - 4,
+    budget - estimateTokens(sysCore) - estimateTokens(userFooter) - 4,
   );
 
   // Priority 2: Diagnostics or explicit clean-build status
@@ -1534,10 +1600,23 @@ export function assembleCoachPrompt(ctx: CoachPromptContext): AssembledPrompt {
   }
   const diagnosticsText = diagParts.join("");
 
-  // Priority 3: The sketch (full if it fits, else error region + signatures)
+  // Priority 3: Optional mode example — dropped BEFORE trimming/dropping the sketch if tight.
+  const fullSketchCandidateTokens = estimateTokens(ctx.sketchSource) + sketchLines.length * 3 + 24;
+  let sysBase = sysCore;
+  let exampleIncluded = false;
+  if (modeExample) {
+    const exampleBlock = `\n\n${modeExample}`;
+    const exampleCost = estimateTokens(exampleBlock);
+    if (fullSketchCandidateTokens + exampleCost + 120 <= remaining) {
+      sysBase = `${sysCore}${exampleBlock}`;
+      remaining = Math.max(0, remaining - exampleCost);
+      exampleIncluded = true;
+    }
+  }
+
+  // Priority 4: The sketch (full if it fits, else error region + signatures)
   // When the sketch itself does not fit and must be trimmed anyway, leave a small
   // slice for the trimmed API card and at least one reference doc.
-  const fullSketchCandidateTokens = estimateTokens(ctx.sketchSource) + sketchLines.length * 3 + 24;
   let sketchBudget = remaining;
   if (fullSketchCandidateTokens > remaining && remaining > 260) {
     const apiReserve =
@@ -1716,7 +1795,8 @@ export function assembleCoachPrompt(ctx: CoachPromptContext): AssembledPrompt {
     if (sysTok - excess >= sysBaseTok) {
       systemPrompt = truncateToTokenBudget(systemPrompt, sysTok - excess);
     } else {
-      systemPrompt = sysBase;
+      systemPrompt = sysCore;
+      exampleIncluded = false;
       const userAllowed = Math.max(32, budget - estimateTokens(systemPrompt) - histTokens);
       userPrompt = truncateToTokenBudget(userPrompt, userAllowed);
     }
@@ -1725,6 +1805,7 @@ export function assembleCoachPrompt(ctx: CoachPromptContext): AssembledPrompt {
   const finalTokens =
     estimateTokens(systemPrompt) + countHistoryTokens(historyMessages) + estimateTokens(userPrompt);
   return {
+    mode: ctx.mode,
     systemPrompt,
     userPrompt,
     historyMessages,
@@ -1734,6 +1815,7 @@ export function assembleCoachPrompt(ctx: CoachPromptContext): AssembledPrompt {
     estimatedTokens: finalTokens,
     sketchTrimmed: sketchResult.trimmed,
     apiCardTrimmed,
+    exampleIncluded,
   };
 }
 
@@ -2671,6 +2753,39 @@ function applyReplacePatches(originalSource: string, patches: ReadonlyArray<Repl
   return `${nextLines.join("\n")}\n`;
 }
 
+function spliceNumberedLinesIntoSketch(originalSource: string, rawBlock: string): string | null {
+  const rawLines = rawBlock.split("\n").filter((l) => l.trim().length > 0);
+  if (rawLines.length === 0 || rawLines.length > 12) return null;
+  const parsed: Array<{ lineNo: number; content: string }> = [];
+  for (const line of rawLines) {
+    const m = line.match(/^\s*(\d+)\s*\|\s?(.*)$/);
+    if (!m) return null;
+    parsed.push({ lineNo: Number.parseInt(m[1], 10), content: m[2] });
+  }
+  const origLines = splitLinesForDiff(originalSource);
+  if (parsed.some((p) => !Number.isFinite(p.lineNo) || p.lineNo < 1 || p.lineNo > origLines.length)) {
+    return null;
+  }
+  const nextLines = [...origLines];
+  for (const { lineNo, content } of parsed) {
+    const indent = leadingSpaces(origLines[lineNo - 1] ?? "");
+    nextLines[lineNo - 1] = content.trim().length > 0 ? `${indent}${content.trimStart()}` : "";
+  }
+  return `${nextLines.join("\n")}\n`;
+}
+
+function spliceAppendSketchMacro(originalSource: string, snippet: string): string | null {
+  const trimmed = snippet.trim();
+  if (
+    originalSource.includes("sketch!(") ||
+    !trimmed.startsWith("sketch!(") ||
+    trimmed.includes("\n")
+  ) {
+    return null;
+  }
+  return `${originalSource.trimEnd()}\n\n${trimmed}\n`;
+}
+
 function spliceFunctionIntoSketch(originalSource: string, snippet: string): string | null {
   if (snippet.includes("sketch!(")) return null;
   const fnMatch = snippet.trimStart().match(/^(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
@@ -2680,6 +2795,15 @@ function spliceFunctionIntoSketch(originalSource: string, snippet: string): stri
   const fnLineRe = new RegExp(`^\\s*(?:pub\\s+)?fn\\s+${fnName}\\s*\\(`);
   const startIdx = origLines.findIndex((l) => fnLineRe.test(l));
   if (startIdx < 0) return null;
+
+  // Single-line function signature update (e.g. `fn draw(&mut self) {`) without closing `}`.
+  const nonEmpty = snippet.split("\n").filter((l) => l.trim().length > 0);
+  if (nonEmpty.length === 1 && nonEmpty[0].includes("{") && !nonEmpty[0].includes("}")) {
+    const targetIndent = leadingSpaces(origLines[startIdx]);
+    const nextLines = [...origLines];
+    nextLines[startIdx] = `${targetIndent}${nonEmpty[0].trim()}`;
+    return `${nextLines.join("\n")}\n`;
+  }
 
   // Locate matching closing brace of the function in originalSource.
   let depth = 0;
@@ -2716,6 +2840,7 @@ function spliceStatementAtErrorLine(
   originalSource: string,
   snippet: string,
   errorLine: number,
+  replaceCount = 1,
 ): string | null {
   if (
     snippet.includes("sketch!(") ||
@@ -2724,30 +2849,91 @@ function spliceStatementAtErrorLine(
     return null;
   }
   const snipLines = snippet.trimEnd().split("\n");
-  if (snipLines.length === 0 || snipLines.length > 6) return null;
+  if (snipLines.length === 0 || snipLines.length > 6 || replaceCount <= 0) return null;
   const origLines = splitLinesForDiff(originalSource);
-  if (errorLine < 1 || errorLine > origLines.length) return null;
+  const endLine = errorLine + replaceCount - 1;
+  if (errorLine < 1 || endLine > origLines.length) return null;
 
   const targetIndent = leadingSpaces(origLines[errorLine - 1]);
   const deduped = dedupeAdjacentSpliceSnippet(
     snippet.trimEnd(),
     origLines,
     errorLine - 1,
-    errorLine - 1,
+    endLine - 1,
   );
   const indented = reindentBlockToMatch(deduped, targetIndent);
   const nextLines = [
     ...origLines.slice(0, errorLine - 1),
     ...indented.split("\n"),
-    ...origLines.slice(errorLine),
+    ...origLines.slice(endLine),
   ];
   return `${nextLines.join("\n")}\n`;
 }
 
+function lineMatchKey(line: string): string | null {
+  const t = line.trim();
+  if (!t) return null;
+  let m = t.match(/^let\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\b/);
+  if (m) return `let:${m[1]}`;
+  m = t.match(/^for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\b/);
+  if (m) return `for:${m[1]}`;
+  m = t.match(/^(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+  if (m) return `fn:${m[1]}`;
+  m = t.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+  if (m) return `call:${m[1].toLowerCase()}`;
+  return null;
+}
+
+function spliceMatchingLinesIntoSketch(
+  originalSource: string,
+  snippet: string,
+  errorLine?: number | null,
+): string | null {
+  if (snippet.includes("sketch!(")) return null;
+  const snipLines = snippet.split("\n").filter((l) => l.trim().length > 0);
+  if (snipLines.length === 0 || snipLines.length > 6) return null;
+  const origLines = splitLinesForDiff(originalSource);
+  const nextLines = [...origLines];
+  const used = new Set<number>();
+  let matchedAny = false;
+
+  for (const sl of snipLines) {
+    const key = lineMatchKey(sl);
+    if (!key) continue;
+    const keyNorm = key.replace(/_/g, "");
+    const cands: number[] = [];
+    for (let idx = 0; idx < origLines.length; idx++) {
+      if (used.has(idx)) continue;
+      const ok = lineMatchKey(origLines[idx]);
+      if (ok && (ok === key || ok.replace(/_/g, "") === keyNorm)) {
+        cands.push(idx);
+      }
+    }
+    if (cands.length === 0) continue;
+    let target: number;
+    if (cands.length === 1) {
+      target = cands[0];
+    } else if (errorLine && errorLine >= 1) {
+      target = cands.reduce((best, idx) =>
+        Math.abs(idx + 1 - errorLine) < Math.abs(best + 1 - errorLine) ? idx : best,
+      );
+    } else {
+      continue;
+    }
+    const indent = leadingSpaces(origLines[target] ?? "");
+    nextLines[target] = `${indent}${sl.trim()}`;
+    used.add(target);
+    matchedAny = true;
+  }
+
+  return matchedAny ? `${nextLines.join("\n")}\n` : null;
+}
+
 /**
  * Builds candidate full Rust sketch sources from a CODE-mode model response,
- * supporting explicit `REPLACE start..end` blocks, complete sketch blocks,
- * single-function splices, and single-line error-site splices.
+ * supporting explicit `REPLACE start..end` blocks, numbered lines, standalone
+ * `sketch!(...)` appends, function/signature splices, error-line splices,
+ * matching-line splices, and complete sketch blocks.
  */
 export function buildCodeFixCandidates(
   responseText: string,
@@ -2771,11 +2957,24 @@ export function buildCodeFixCandidates(
 
   const blocks = extractRustCodeBlocks(answerText);
   for (const raw of blocks) {
+    if (splice?.originalSource) {
+      pushUnique(spliceNumberedLinesIntoSketch(splice.originalSource, raw));
+    }
     const cleaned = stripLineNumberPrefixes(raw);
-    if (splice?.originalSource && !cleaned.includes("sketch!(")) {
-      pushUnique(spliceFunctionIntoSketch(splice.originalSource, cleaned));
-      if (splice.errorLine && splice.errorLine >= 1) {
-        pushUnique(spliceStatementAtErrorLine(splice.originalSource, cleaned, splice.errorLine));
+    if (splice?.originalSource) {
+      pushUnique(spliceAppendSketchMacro(splice.originalSource, cleaned));
+      if (!cleaned.includes("sketch!(")) {
+        pushUnique(spliceFunctionIntoSketch(splice.originalSource, cleaned));
+        if (splice.errorLine && splice.errorLine >= 1) {
+          pushUnique(spliceStatementAtErrorLine(splice.originalSource, cleaned, splice.errorLine, 1));
+          const snipCount = cleaned.trimEnd().split("\n").length;
+          if (snipCount >= 2 && snipCount <= 6) {
+            pushUnique(
+              spliceStatementAtErrorLine(splice.originalSource, cleaned, splice.errorLine, snipCount),
+            );
+          }
+        }
+        pushUnique(spliceMatchingLinesIntoSketch(splice.originalSource, cleaned, splice.errorLine));
       }
     }
     pushUnique(cleaned);
@@ -2788,11 +2987,258 @@ export function buildCodeFixCandidates(
     for (const m of inlineMatches) {
       const stmt = m[1].trim();
       if (stmt.endsWith(";") && stmt.includes("(")) {
-        pushUnique(spliceStatementAtErrorLine(splice.originalSource, stmt, splice.errorLine));
+        pushUnique(spliceStatementAtErrorLine(splice.originalSource, stmt, splice.errorLine, 1));
       }
     }
   }
   return candidates;
+}
+
+// ---------------------------------------------------------------------------
+// Streaming repeat guard & CODE first-code-block stop (mirrors desktop coach.rs)
+// ---------------------------------------------------------------------------
+
+const LIST_ITEM_PREFIX_RE = /^\s*(?:\d+[.)]|[-*+])\s+/;
+
+function normalizeGuardBlockText(text: string, stripListMarker: boolean): string {
+  let s = text.trim();
+  if (stripListMarker) {
+    s = s.replace(LIST_ITEM_PREFIX_RE, "");
+  }
+  return s.replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function visibleAnswerStartOffset(text: string): number | null {
+  if (text.includes("<think>")) {
+    const endThink = text.indexOf("</think>");
+    if (endThink === -1) return null;
+    return endThink + "</think>".length;
+  }
+  return 0;
+}
+
+/**
+ * Detects when a streaming Coach reply repeats an earlier paragraph, fenced
+ * code block, or 40+ character sentence (ignoring leading list numbering like
+ * `6. ` vs `7. `). Returns the character offset to keep before the repeat.
+ */
+export function detectStreamingRepeat(text: string): number | null {
+  const visibleStart = visibleAnswerStartOffset(text);
+  if (visibleStart === null) return null;
+  const visible = text.slice(visibleStart);
+
+  type GuardBlock = {
+    kind: "para" | "code";
+    startOff: number;
+    endOff: number;
+    norm: string;
+    closed: boolean;
+  };
+  const blocks: GuardBlock[] = [];
+  let pos = 0;
+  const n = visible.length;
+  let inFence = false;
+  let fenceStart = 0;
+  let fenceBody: string[] = [];
+  let paraStart: number | null = null;
+  let paraEnd = 0;
+  let paraLines: string[] = [];
+
+  const flushPara = (closed: boolean): void => {
+    if (paraStart !== null && paraLines.length > 0) {
+      blocks.push({
+        kind: "para",
+        startOff: visibleStart + paraStart,
+        endOff: visibleStart + paraEnd,
+        norm: normalizeGuardBlockText(paraLines.join("\n"), true),
+        closed,
+      });
+    }
+    paraStart = null;
+    paraLines = [];
+  };
+
+  while (pos < n) {
+    const nl = visible.indexOf("\n", pos);
+    const hasNl = nl !== -1;
+    const lineEnd = hasNl ? nl : n;
+    const line = visible.slice(pos, lineEnd);
+    const nextPos = hasNl ? lineEnd + 1 : n;
+    const trimmed = line.trim();
+
+    if (!inFence) {
+      if (trimmed.startsWith("```")) {
+        flushPara(true);
+        inFence = true;
+        fenceStart = pos;
+        fenceBody = [];
+      } else if (!trimmed) {
+        flushPara(true);
+      } else {
+        if (paraLines.length > 0 && LIST_ITEM_PREFIX_RE.test(line)) {
+          flushPara(true);
+        }
+        if (paraStart === null) {
+          paraStart = pos;
+        }
+        paraLines.push(line);
+        paraEnd = lineEnd;
+      }
+    } else if (trimmed === "```") {
+      blocks.push({
+        kind: "code",
+        startOff: visibleStart + fenceStart,
+        endOff: visibleStart + lineEnd,
+        norm: normalizeGuardBlockText(fenceBody.join("\n"), false),
+        closed: true,
+      });
+      inFence = false;
+      fenceBody = [];
+    } else {
+      fenceBody.push(line);
+    }
+    pos = nextPos;
+  }
+
+  if (inFence && fenceBody.length > 0) {
+    blocks.push({
+      kind: "code",
+      startOff: visibleStart + fenceStart,
+      endOff: visibleStart + n,
+      norm: normalizeGuardBlockText(fenceBody.join("\n"), false),
+      closed: false,
+    });
+  } else {
+    flushPara(false);
+  }
+
+  const seenParas: string[] = [];
+  const seenCodes: string[] = [];
+  const seenSentences = new Set<string>();
+
+  for (const block of blocks) {
+    if (block.kind === "para") {
+      const slice = text.slice(block.startOff, block.endOff);
+      let sentStart = 0;
+      for (let i = 0; i < slice.length; i++) {
+        const ch = slice[i];
+        const isTerm =
+          (ch === "." || ch === "!" || ch === "?") &&
+          (i + 1 === slice.length || /\s/.test(slice[i + 1]));
+        const isNl = ch === "\n";
+        if (isTerm || isNl || i + 1 === slice.length) {
+          const sentEnd = isNl ? i : i + 1;
+          const rawSent = slice.slice(sentStart, sentEnd);
+          const sentNorm = normalizeGuardBlockText(rawSent, true);
+          if (sentNorm.length >= 40) {
+            if (seenSentences.has(sentNorm)) {
+              const cut = block.startOff + sentStart;
+              return text.slice(0, cut).trimEnd().length;
+            }
+            if (isTerm) {
+              seenSentences.add(sentNorm);
+            }
+          }
+          sentStart = i + 1;
+        }
+      }
+
+      if (block.closed && block.norm.length >= 32) {
+        if (seenParas.includes(block.norm)) {
+          return text.slice(0, block.startOff).trimEnd().length;
+        }
+        seenParas.push(block.norm);
+      } else if (!block.closed && block.norm.length >= 48) {
+        for (const prev of seenParas) {
+          if (
+            block.norm === prev ||
+            (prev.length >= 32 && block.norm.startsWith(prev)) ||
+            (block.norm.length >= 64 && prev.startsWith(block.norm))
+          ) {
+            return text.slice(0, block.startOff).trimEnd().length;
+          }
+        }
+      }
+    } else if (block.closed && block.norm.length >= 24) {
+      if (seenCodes.includes(block.norm)) {
+        return text.slice(0, block.startOff).trimEnd().length;
+      }
+      seenCodes.push(block.norm);
+    } else if (!block.closed && block.norm.length >= 48) {
+      for (const prev of seenCodes) {
+        if (
+          block.norm === prev ||
+          (prev.length >= 24 && block.norm.startsWith(prev)) ||
+          (block.norm.length >= 64 && prev.startsWith(block.norm))
+        ) {
+          return text.slice(0, block.startOff).trimEnd().length;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * In CODE mode, returns the character offset immediately after the closing ```` ``` ````
+ * of the first fenced code block once that closing fence line is complete.
+ */
+export function findFirstClosedCodeBlockEnd(text: string, atEof = false): number | null {
+  const visibleStart = visibleAnswerStartOffset(text);
+  if (visibleStart === null) return null;
+  const visible = text.slice(visibleStart);
+  let pos = 0;
+  const n = visible.length;
+  let inFence = false;
+
+  while (pos < n) {
+    const nl = visible.indexOf("\n", pos);
+    const hasNl = nl !== -1;
+    const lineEnd = hasNl ? nl : n;
+    const line = visible.slice(pos, lineEnd);
+    const trimmed = line.trim();
+    if (!inFence) {
+      if (hasNl && line.includes("```")) {
+        inFence = true;
+      }
+    } else if (trimmed === "```" && (hasNl || atEof)) {
+      return visibleStart + lineEnd;
+    }
+    pos = hasNl ? lineEnd + 1 : n;
+  }
+  return null;
+}
+
+function applyStreamGuardChunk(
+  accumulated: string,
+  chunk: string,
+  mode: CoachMode,
+  atEof: boolean,
+  onDelta: (delta: string) => void,
+): { nextAccumulated: string; stopped: boolean } {
+  const prevLen = accumulated.length;
+  const combined = accumulated + chunk;
+
+  if (mode === "code") {
+    const fenceEnd = findFirstClosedCodeBlockEnd(combined, atEof);
+    if (fenceEnd !== null) {
+      if (fenceEnd > prevLen) {
+        onDelta(combined.slice(prevLen, fenceEnd));
+      }
+      return { nextAccumulated: combined.slice(0, fenceEnd), stopped: true };
+    }
+  }
+
+  const repeatCut = detectStreamingRepeat(combined);
+  if (repeatCut !== null) {
+    if (repeatCut > prevLen) {
+      onDelta(combined.slice(prevLen, repeatCut));
+    }
+    return { nextAccumulated: combined.slice(0, repeatCut), stopped: true };
+  }
+
+  onDelta(chunk);
+  return { nextAccumulated: combined, stopped: false };
 }
 
 export async function verifyCodeFixWith(
@@ -2962,6 +3408,7 @@ interface WebLlmEngineShape {
         messages: Array<{ role: "system" | "user" | "assistant"; content: string }>;
         stream: true;
         temperature: number;
+        frequency_penalty?: number;
         extra_body?: { enable_thinking?: boolean };
       }): Promise<
         AsyncIterable<{
@@ -3228,11 +3675,13 @@ export class WebLlmCoachBackend implements CoachBackend {
       messages: Array<{ role: "system" | "user" | "assistant"; content: string }>;
       stream: true;
       temperature: number;
+      frequency_penalty?: number;
       extra_body?: { enable_thinking?: boolean };
     } = {
       messages,
       stream: true,
       temperature: 0.2,
+      frequency_penalty: COACH_FREQUENCY_PENALTY,
     };
     if (disableThinking) {
       req.extra_body = { enable_thinking: false };
@@ -3253,8 +3702,18 @@ export class WebLlmCoachBackend implements CoachBackend {
       }
       const delta = deltaObj?.content ?? "";
       if (delta) {
-        accumulated += delta;
-        opts.onDelta(delta);
+        const guarded = applyStreamGuardChunk(
+          accumulated,
+          delta,
+          opts.prompt.mode,
+          false,
+          opts.onDelta,
+        );
+        accumulated = guarded.nextAccumulated;
+        if (guarded.stopped) {
+          this.interrupt();
+          break;
+        }
       }
       if (opts.paceDecode && !opts.signal.aborted) {
         await opts.paceDecode();
@@ -3790,6 +4249,7 @@ export class RemoteCoachBackend implements CoachBackend {
       model: modelId,
       stream: true,
       temperature: 0.2,
+      frequency_penalty: COACH_FREQUENCY_PENALTY,
       messages,
     };
     if (opts.prompt.contextWindow > 0) {
@@ -3855,11 +4315,12 @@ export class RemoteCoachBackend implements CoachBackend {
 
       let accumulated = "";
       let sawReasoningContent = false;
+      let stoppedByGuard = false;
 
-      const handleParsedChunk = (parsed: unknown): void => {
-        if (!parsed || typeof parsed !== "object") return;
+      const handleParsedChunk = (parsed: unknown, atEof = false): boolean => {
+        if (!parsed || typeof parsed !== "object") return false;
         const choices = (parsed as { choices?: unknown }).choices;
-        if (!Array.isArray(choices) || choices.length === 0) return;
+        if (!Array.isArray(choices) || choices.length === 0) return false;
         const first = choices[0] as {
           delta?: { content?: string | null; reasoning_content?: string | null };
           message?: { content?: string | null; reasoning_content?: string | null };
@@ -3869,15 +4330,27 @@ export class RemoteCoachBackend implements CoachBackend {
         }
         const piece = first.delta?.content ?? first.message?.content ?? "";
         if (piece) {
-          accumulated += piece;
-          opts.onDelta(piece);
+          const guarded = applyStreamGuardChunk(
+            accumulated,
+            piece,
+            opts.prompt.mode,
+            atEof,
+            opts.onDelta,
+          );
+          accumulated = guarded.nextAccumulated;
+          if (guarded.stopped) {
+            stoppedByGuard = true;
+            localAbort.abort();
+            return true;
+          }
         }
+        return false;
       };
 
       if (contentType.includes("application/json") && !contentType.includes("event-stream")) {
         const rawText = await resp.text();
         try {
-          handleParsedChunk(JSON.parse(rawText));
+          handleParsedChunk(JSON.parse(rawText), true);
         } catch {
           // Ignore malformed JSON body.
         }
@@ -3904,7 +4377,9 @@ export class RemoteCoachBackend implements CoachBackend {
           return true;
         }
         try {
-          handleParsedChunk(JSON.parse(data));
+          if (handleParsedChunk(JSON.parse(data), false)) {
+            return true;
+          }
         } catch {
           // Ignore non-JSON keepalive lines.
         }
@@ -3937,6 +4412,14 @@ export class RemoteCoachBackend implements CoachBackend {
               break;
             }
             nl = buffer.indexOf("\n");
+          }
+          if (stoppedByGuard) {
+            try {
+              await reader.cancel();
+            } catch {
+              // Ignore cancel errors.
+            }
+            break;
           }
         }
         buffer += decoder.decode();
