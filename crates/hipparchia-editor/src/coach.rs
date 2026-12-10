@@ -3,13 +3,19 @@
 //! (`GET /v1/models`), and CODE compile-gate verification.
 
 use crate::coach_catalogue::{CoachRefDoc, COACH_API_CARD, COACH_REFERENCE_DOCS};
+use crate::coach_models::{
+    download_model_with_progress, CoachBuiltinModel, ModelDownloadError,
+};
+use crate::coach_sidecar::{start_sidecar, SidecarStartConfig, SidecarStartOutcome};
 use crate::compiler::{compile_sketch, CompilerConfig};
 use crate::diagnostics::CompilerDiagnostic;
+use crate::settings::CoachEngine;
 use crate::toolchain::Toolchain;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -86,12 +92,40 @@ pub enum CodeVerifyResult {
     NoBuildingFix { reason: String },
 }
 
+/// Resolves the active Coach engine from saved settings and whether a bundled
+/// `llama-server` binary is available in this build.
+///
+/// Defaults to [`CoachEngine::BuiltIn`] when the bundled binary is present, and
+/// always falls back to [`CoachEngine::External`] when it is absent (e.g. dev builds).
+pub fn resolve_coach_engine(saved: Option<CoachEngine>, has_bundled_llama: bool) -> CoachEngine {
+    if !has_bundled_llama {
+        return CoachEngine::External;
+    }
+    saved.unwrap_or(CoachEngine::BuiltIn)
+}
+
 /// Events emitted from background Coach threads back to the UI thread.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum CoachEvent {
     ModelsLoaded {
         endpoint: String,
         result: Result<Vec<String>, String>,
+    },
+    DownloadProgress {
+        download_id: u64,
+        model_id: String,
+        downloaded_bytes: u64,
+        total_bytes: u64,
+    },
+    DownloadFinished {
+        download_id: u64,
+        model_id: String,
+        result: Result<PathBuf, ModelDownloadError>,
+    },
+    SidecarStarted {
+        start_id: u64,
+        model_id: String,
+        result: Result<SidecarStartOutcome, String>,
     },
     Delta {
         request_id: u64,
@@ -895,6 +929,63 @@ pub fn spawn_fetch_models<F>(
         });
 }
 
+/// Spawns a background thread to download and SHA-256 verify a curated GGUF model.
+pub fn spawn_model_download<F>(
+    download_id: u64,
+    models_dir: PathBuf,
+    model: &'static CoachBuiltinModel,
+    cancel_flag: Arc<AtomicBool>,
+    tx: mpsc::Sender<CoachEvent>,
+    on_event: F,
+) where
+    F: Fn() + Send + 'static,
+{
+    let model_id = model.id.to_string();
+    let _ = thread::Builder::new()
+        .name("hipparchia-coach-download".into())
+        .spawn(move || {
+            let result = download_model_with_progress(&models_dir, model, &cancel_flag, |p| {
+                let _ = tx.send(CoachEvent::DownloadProgress {
+                    download_id,
+                    model_id: model_id.clone(),
+                    downloaded_bytes: p.downloaded_bytes,
+                    total_bytes: p.total_bytes,
+                });
+                on_event();
+            });
+            let _ = tx.send(CoachEvent::DownloadFinished {
+                download_id,
+                model_id,
+                result,
+            });
+            on_event();
+        });
+}
+
+/// Spawns a background thread to start the bundled `llama-server` and wait for `/health`.
+pub fn spawn_start_sidecar<F>(
+    start_id: u64,
+    model_id: String,
+    config: SidecarStartConfig,
+    cancel_flag: Arc<AtomicBool>,
+    tx: mpsc::Sender<CoachEvent>,
+    on_event: F,
+) where
+    F: Fn() + Send + 'static,
+{
+    let _ = thread::Builder::new()
+        .name("hipparchia-coach-sidecar".into())
+        .spawn(move || {
+            let result = start_sidecar(&config, &cancel_flag);
+            let _ = tx.send(CoachEvent::SidecarStarted {
+                start_id,
+                model_id,
+                result,
+            });
+            on_event();
+        });
+}
+
 /// Spawns a background streaming Coach request (plus optional CODE compile gate).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_coach_request<F>(
@@ -1238,5 +1329,28 @@ mod tests {
         let parsed: ModelsResponse =
             serde_json::from_str(r#"{"object":"list","data":null}"#).expect("parse null data");
         assert!(parsed.data.unwrap_or_default().is_empty());
+    }
+
+    #[test]
+    fn resolve_coach_engine_defaults_to_builtin_only_when_bundled_binary_exists() {
+        assert_eq!(resolve_coach_engine(None, true), CoachEngine::BuiltIn);
+        assert_eq!(
+            resolve_coach_engine(Some(CoachEngine::BuiltIn), true),
+            CoachEngine::BuiltIn
+        );
+        assert_eq!(
+            resolve_coach_engine(Some(CoachEngine::External), true),
+            CoachEngine::External
+        );
+        // Without a bundled llama-server, always fall back to External.
+        assert_eq!(resolve_coach_engine(None, false), CoachEngine::External);
+        assert_eq!(
+            resolve_coach_engine(Some(CoachEngine::BuiltIn), false),
+            CoachEngine::External
+        );
+        assert_eq!(
+            resolve_coach_engine(Some(CoachEngine::External), false),
+            CoachEngine::External
+        );
     }
 }

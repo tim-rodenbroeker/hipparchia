@@ -2,6 +2,32 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Local AI Coach inference engine choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoachEngine {
+    /// Bundled `llama-server` sidecar managed automatically by the editor.
+    BuiltIn,
+    /// User-managed localhost OpenAI-compatible server (Ollama, LM Studio, llama-server).
+    External,
+}
+
+impl CoachEngine {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BuiltIn => "builtin",
+            Self::External => "external",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "builtin" | "built-in" | "bundled" | "local" => Some(Self::BuiltIn),
+            "external" | "own" | "server" | "custom" => Some(Self::External),
+            _ => None,
+        }
+    }
+}
+
 /// Plain-text persistent settings for the Hipparchia Editor.
 ///
 /// Stored as a tiny `key=value` text file (`settings.txt`) so it can be read
@@ -18,9 +44,17 @@ pub struct EditorSettings {
     pub ai_disabled: bool,
     /// Whether the user has completed the one-time local AI Coach opt-in prompt.
     pub ai_opted_in: bool,
+    /// Optional configured Coach engine (`builtin` or `external`).
+    /// When `None`, defaults to `BuiltIn` if a bundled `llama-server` is present, else `External`.
+    pub ai_engine: Option<CoachEngine>,
+    /// Optional configured built-in GGUF model ID (e.g. `qwen2.5-coder-1.5b`).
+    pub ai_builtin_model: Option<String>,
+    /// Whether experimental built-in Coach models (e.g. large / non-production license)
+    /// are shown in the desktop model picker. Off by default.
+    pub ai_experimental_models: bool,
     /// Optional configured local OpenAI-compatible base URL (default `http://localhost:11434/v1`).
     pub ai_endpoint: Option<String>,
-    /// Optional configured local model name (default `qwen2.5-coder:1.5b`).
+    /// Optional configured local model name for "My own server" (default `qwen2.5-coder:1.5b`).
     pub ai_model: Option<String>,
 }
 
@@ -93,6 +127,18 @@ impl EditorSettings {
                         "true" | "1" | "yes" | "on"
                     );
                 }
+                "ai_engine" => {
+                    settings.ai_engine = CoachEngine::parse(value);
+                }
+                "ai_builtin_model" if !value.is_empty() => {
+                    settings.ai_builtin_model = Some(value.to_string());
+                }
+                "ai_experimental_models" => {
+                    settings.ai_experimental_models = matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "true" | "1" | "yes" | "on"
+                    );
+                }
                 "ai_endpoint" if !value.is_empty() => {
                     settings.ai_endpoint = Some(value.to_string());
                 }
@@ -118,6 +164,17 @@ impl EditorSettings {
         }
         if self.ai_opted_in {
             out.push_str("ai_opted_in=true\n");
+        }
+        if let Some(engine) = self.ai_engine {
+            out.push_str(&format!("ai_engine={}\n", engine.as_str()));
+        }
+        if let Some(model) = &self.ai_builtin_model {
+            if !model.trim().is_empty() {
+                out.push_str(&format!("ai_builtin_model={}\n", model.trim()));
+            }
+        }
+        if self.ai_experimental_models {
+            out.push_str("ai_experimental_models=true\n");
         }
         if let Some(endpoint) = &self.ai_endpoint {
             if !endpoint.trim().is_empty() {
@@ -149,6 +206,9 @@ mod tests {
             dark_mode: Some(false),
             ai_disabled: true,
             ai_opted_in: true,
+            ai_engine: Some(CoachEngine::BuiltIn),
+            ai_builtin_model: Some("qwen2.5-coder-0.5b".to_string()),
+            ai_experimental_models: true,
             ai_endpoint: Some("http://localhost:8080/v1".to_string()),
             ai_model: Some("llama3.2:1b".to_string()),
         };
@@ -158,6 +218,9 @@ mod tests {
         assert!(raw.contains("my_sketches_dir="));
         assert!(raw.contains("theme=light"));
         assert!(raw.contains("ai=off"));
+        assert!(raw.contains("ai_engine=builtin"));
+        assert!(raw.contains("ai_builtin_model=qwen2.5-coder-0.5b"));
+        assert!(raw.contains("ai_experimental_models=true"));
         assert!(raw.contains("ai_endpoint=http://localhost:8080/v1"));
         assert!(raw.contains("ai_model=llama3.2:1b"));
 

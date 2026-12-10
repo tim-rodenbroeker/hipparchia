@@ -1,0 +1,30 @@
+# Pinned llama.cpp release binaries bundled with Hipparchia Editor installers
+# for the built-in desktop Coach engine.
+#
+# Only `llama-server` and its required runtime shared libraries (plus the MIT
+# LICENSE text) are extracted into each platform package by `fetch_llama.py`.
+#
+# Source release: https://github.com/ggml-org/llama.cpp/releases/tag/b13146
+
+llama_tag = "b13146"
+license = "MIT"
+
+[hosts.aarch64-apple-darwin]
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b13146/llama-b13146-bin-macos-arm64.tar.gz"
+sha256 = "e00958feecabd205a904fe6a3bab7083ec39bd47ee2915cb926d810cda1f8c32"
+backend = "Metal + CPU"
+
+[hosts.x86_64-apple-darwin]
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b13146/llama-b13146-bin-macos-x64.tar.gz"
+sha256 = "d55d0dcdec3bc1ae737c3f37cfd5c715173a4d2b69cc09ae111c39359f376fe1"
+backend = "CPU/Accelerate"
+
+[hosts.x86_64-pc-windows-msvc]
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b13146/llama-b13146-bin-win-vulkan-x64.zip"
+sha256 = "58b409381586c749e74fca92e13223056a1723180e15600c27fc421a69b32257"
+backend = "Vulkan + CPU"
+
+[hosts.x86_64-unknown-linux-gnu]
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b13146/llama-b13146-bin-ubuntu-vulkan-x64.tar.gz"
+sha256 = "fddf8052d740f6c072e2deff3a9e8d8194a7f6a51ef57330d97eb7f51c3db331"
+backend = "Vulkan + CPU"

@@ -23,7 +23,7 @@ xattr -cr "/Applications/Hipparchia Editor.app"
 
 ### Windows
 
-Download `Hipparchia-Editor-<version>-windows-x86_64.zip`, extract it, and run `hipparchia-editor.exe`. Keep the `toolchain` and `crates` directories alongside `hipparchia-editor.exe`.
+Download `Hipparchia-Editor-<version>-windows-x86_64.zip`, extract it, and run `hipparchia-editor.exe`. Keep the `toolchain`, `crates`, and `llama` directories alongside `hipparchia-editor.exe`.
 
 ### Linux
 
@@ -105,14 +105,15 @@ Both the desktop and web editors include an optional **Coach** panel grounded in
   - `[HINT]` *(default)* — gives a short nudge and a link to the relevant Hipparchia reference page without writing out the full answer.
   - `[EXPLAIN]` — explains what a compiler or shader error means and why it happens. While Coach is open, every row in `[PROBLEMS]` also offers an `[EXPLAIN]` button.
   - `[CODE]` — suggests a minimal fix and compiles it through the editor's own Rust compiler before `[APPLY]` appears. If the suggestion does not build, `[APPLY]` is not shown.
-- **Desktop setup (local OpenAI-compatible server)**: Desktop Coach connects only to a localhost server you run (`http://localhost:11434/v1` by default) and lists available models via `GET /v1/models` so you can pick any local model. For example, with [Ollama](https://ollama.com):
+- **Desktop setup (built-in engine by default)**: Prebuilt desktop releases bundle `llama-server` (from [llama.cpp](https://github.com/ggml-org/llama.cpp), MIT license) right inside the app — nothing extra to install or start. On first opt-in, choose a curated Q4_K_M GGUF model (`Qwen2.5-Coder 1.5B` default, `Qwen2.5-Coder 0.5B`, `Qwen3.5 2B`, `Ministral 3 3B`, `SmolLM2 1.7B`, or `Llama 3.2 1B`; an optional **Experimental models** toggle also reveals `Codestral 22B` under the Mistral AI Non-Production License with an explicit download confirmation), review its download size, license, and free disk space, and download it with SHA-256 verification into your local app data directory. The editor starts `llama-server` silently in the background on `127.0.0.1` (using Metal on Apple Silicon or Vulkan on Windows/Linux with automatic CPU fallback) only while Coach is open, and stops it when Coach is turned off, models are switched, or the editor exits. Delete downloaded weights anytime with `[REMOVE]`.
+- **Using your own local server (optional)**: In the opt-in dialog or the Coach `[CFG]` drawer (and automatically in source/dev builds without a bundled `llama-server`), you can switch the engine to **My own server** to connect strictly to a localhost OpenAI-compatible endpoint (`http://localhost:11434/v1` by default, listing available models via `GET /v1/models`). For example, with [Ollama](https://ollama.com):
 
 ```bash
 ollama serve
 ollama pull qwen2.5-coder:1.5b
 ```
 
-  You can also point the Coach `[CFG]` drawer (or `ai_endpoint=` / `ai_model=` in `settings.txt`) at LM Studio (`http://localhost:1234/v1`) or `llama-server` (`http://localhost:8080/v1`).
+  You can also point `[CFG]` (or `ai_engine=external`, `ai_endpoint=`, `ai_model=` in `settings.txt`) at LM Studio (`http://localhost:1234/v1`) or your own `llama-server` (`http://localhost:8080/v1`).
 - **Web editor setup (in-browser WebGPU)**: On browsers with WebGPU support, enabling `[AI:OFF]` opens an opt-in dialog listing local models (including `Qwen2.5-Coder 1.5B` default, `Qwen2.5-Coder 0.5B`, `Qwen3.5 2B`, `SmolLM2 1.7B`, and `Llama 3.2 1B`), their download sizes, and a browser storage check. WebLLM is loaded lazily only after opt-in, weights are cached by the browser (never precached by the PWA), and `[REMOVE]` deletes the downloaded model. Without WebGPU, the Coach UI stays hidden.
 - **Teacher / workshop switch**: Pass `--no-ai` to the desktop editor, add `?ai=off` to the web editor URL, or add `ai=off` to `settings.txt` to hide the Coach completely while keeping static API/WGSL autocomplete and live shader checking active.
 

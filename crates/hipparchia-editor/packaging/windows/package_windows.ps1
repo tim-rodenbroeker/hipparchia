@@ -66,15 +66,29 @@ if ($CacheDir) {
 python @FetchArgs
 if ($LASTEXITCODE -ne 0) { throw "fetch_toolchain.py failed" }
 
+# Fetch, verify, and assemble bundled llama-server + runtime DLLs + MIT LICENSE
+$LlamaArgs = @(
+    (Join-Path $PackagingDir "fetch_llama.py"),
+    "--host", $HostTriple,
+    "--dest", $StageDir
+)
+if ($CacheDir) {
+    $LlamaArgs += @("--cache-dir", $CacheDir)
+}
+python @LlamaArgs
+if ($LASTEXITCODE -ne 0) { throw "fetch_llama.py failed" }
+
 @"
 Hipparchia Editor $Version (Windows x86_64)
 
 Run hipparchia-editor.exe to launch the editor.
 This folder includes a self-contained Rust toolchain (rustc, cargo, and the
-wasm32-unknown-unknown standard library) plus hipparchia-sketch, so no separate
-Rust or Visual Studio installation is required.
+wasm32-unknown-unknown standard library) plus hipparchia-sketch, and a bundled
+llama.cpp server (llama\llama-server.exe, MIT license in llama\LICENSE) for the
+optional local AI Coach, so no separate Rust, Visual Studio, or Ollama
+installation is required.
 
-Keep the 'toolchain' and 'crates' directories alongside hipparchia-editor.exe.
+Keep the 'toolchain', 'crates', and 'llama' directories alongside hipparchia-editor.exe.
 "@ | Set-Content -Encoding UTF8 (Join-Path $StageDir "README.txt")
 
 # Verify the packaged executable compiles and runs a sketch with PATH stripped of cargo/rustc
@@ -125,11 +139,14 @@ with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compressle
 if ($LASTEXITCODE -ne 0) { throw "Zip creation failed" }
 
 $ZipSizeMiB = [math]::Round((Get-Item $ZipPath).Length / 1MB, 2)
-Write-Host "[done] $ZipPath ($ZipSizeMiB MiB)"
+$LlamaRawBytes = (Get-Content (Join-Path $StageDir "llama\llama-info.txt") | Where-Object { $_ -like "raw_bytes=*" } | Select-Object -First 1) -replace "^raw_bytes=", ""
+$LlamaRawMiB = [math]::Round(([double]$LlamaRawBytes) / 1MB, 2)
+Write-Host "[done] $ZipPath ($ZipSizeMiB MiB, bundled llama-server $LlamaRawMiB MiB raw)"
 
 if ($env:GITHUB_STEP_SUMMARY) {
     @"
 ### Windows (x86_64) Package Summary
 - Artifact: ``$ZipName`` ($ZipSizeMiB MiB)
+- Bundled ``llama-server.exe``: $LlamaRawMiB MiB uncompressed
 "@ | Add-Content -Encoding UTF8 $env:GITHUB_STEP_SUMMARY
 }
