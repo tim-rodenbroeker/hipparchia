@@ -20,6 +20,8 @@ import {
   assembleCoachPrompt,
   buildCfAccessHeadersForHost,
   buildCodeFixCandidates,
+  buildCustomWebLlmModelRecords,
+  buildWebLlmAppConfig,
   COACH_MODES_LEGEND,
   COACH_WEB_MODELS,
   coachIntroCopy,
@@ -27,6 +29,7 @@ import {
   defaultCoachModel,
   estimateTokens,
   FakeCoachBackend,
+  findCoachModel,
   RETIRED_COACH_WEB_MODELS,
   resolveInitialCoachModel,
   formatCoachError,
@@ -36,6 +39,8 @@ import {
   formatHintResponse,
   formatHistoryUserText,
   formatUserTurnLabel,
+  getAvailableCoachModels,
+  isLocalhostHostname,
   isLoopbackHostname,
   isThinkingCapableModel,
   isWebLlmRuntimeLoaded,
@@ -49,8 +54,10 @@ import {
   renderCoachMarkdownToHtml,
   reservedOutputTokens,
   resetWebLlmRuntimeStateForTest,
+  resolveSelfHostedWebLlmBaseUrl,
   resolveTargetContextWindow,
   retrieveReferenceDocs,
+  SELF_HOSTED_WEBLLM_BASE_URL,
   serializeTrustedRemoteHosts,
   setCoachWorkerFactoryForTest,
   setWebLlmImporterForTest,
@@ -1071,21 +1078,22 @@ test("coach priority order keeps diagnostics and error region while trimming doc
 });
 
 test("COACH_WEB_MODELS records context windows and WebLlmCoachBackend passes context_window_size with 4K fallback", async () => {
+  const availableUnset = getAvailableCoachModels("");
   assert.deepEqual(
-    COACH_WEB_MODELS.map((m) => m.id),
+    availableUnset.map((m) => m.id),
     [
       "Qwen3.5-4B-q4f16_1-MLC",
       "Qwen3-4B-q4f16_1-MLC",
       "Ministral-3-3B-Instruct-2512-BF16-q4f16_1-MLC",
     ],
-    "web models should be ordered best-first with sub-60% models removed",
+    "when self-hosted URL is unset, prebuilt web models stay ordered best-first and Gemma 4 entries stay hidden",
   );
-  const qwen35 = COACH_WEB_MODELS[0];
-  const qwen3 = COACH_WEB_MODELS[1];
-  const ministral = COACH_WEB_MODELS[2];
+  const qwen35 = availableUnset[0];
+  const qwen3 = availableUnset[1];
+  const ministral = availableUnset[2];
   assert.ok(qwen35 && qwen35.contextWindow === 8192 && qwen35.maxContextWindow >= 262144);
   assert.equal(qwen35.supportsThinking, true);
-  assert.equal(defaultCoachModel().id, qwen35.id, "Qwen3.5 4B is the default");
+  assert.equal(defaultCoachModel("").id, qwen35.id, "Qwen3.5 4B stays default while hosting URL is unset");
   assert.ok(qwen3 && qwen3.contextWindow === 8192 && qwen3.supportsThinking === true);
   assert.ok(
     ministral &&
@@ -1099,8 +1107,8 @@ test("COACH_WEB_MODELS records context windows and WebLlmCoachBackend passes con
     "Codestral must not be in web COACH_WEB_MODELS",
   );
   assert.ok(
-    !COACH_WEB_MODELS.some((m) => m.id.toLowerCase().includes("gemma")),
-    "Gemma 4 must not be in web COACH_WEB_MODELS",
+    !availableUnset.some((m) => m.id.toLowerCase().includes("gemma")),
+    "self-hosted Gemma 4 entries must stay hidden while hosting URL is unset",
   );
 
   // Existing users with a retired model keep it working when opted in; fresh setups get the new default.
@@ -2362,4 +2370,233 @@ test("Coach opt-in intro copy follows selected engine and HTML uses compact mode
   assert.ok(!html.includes("Model weights are downloaded"));
   assert.ok(!html.includes("verified with rustc"));
   assert.ok(!html.includes("WebLLM is not loaded"));
+});
+
+test("self-hosted Gemma 4 models stay hidden when base URL is unset and respect localhost-only overrides", () => {
+  assert.equal(SELF_HOSTED_WEBLLM_BASE_URL, "");
+
+  // State 1 (unset URL): Gemma 4 entries hidden, Qwen3.5 4B stays default.
+  const hiddenList = getAvailableCoachModels("");
+  assert.ok(!hiddenList.some((m) => m.id === "gemma-4-E4B-it-q4f16_1-MLC"));
+  assert.ok(!hiddenList.some((m) => m.id === "gemma-4-E2B-it-q4f16_1-8k-MLC"));
+  assert.equal(defaultCoachModel("").id, "Qwen3.5-4B-q4f16_1-MLC");
+  assert.equal(
+    findCoachModel("gemma-4-E4B-it-q4f16_1-MLC", "").id,
+    "Qwen3.5-4B-q4f16_1-MLC",
+    "unset self-hosted model falls back to active default",
+  );
+  assert.equal(resolveInitialCoachModel(null, false, "").id, "Qwen3.5-4B-q4f16_1-MLC");
+  assert.equal(
+    resolveInitialCoachModel("Ministral-3-3B-Instruct-2512-BF16-q4f16_1-MLC", true, "").id,
+    "Ministral-3-3B-Instruct-2512-BF16-q4f16_1-MLC",
+    "saved user model choice is kept while hosting URL is unset",
+  );
+  assert.equal(buildCustomWebLlmModelRecords("").length, 0);
+  assert.equal(buildWebLlmAppConfig({ model_list: [] }, ""), undefined);
+
+  // Localhost detection and dev-only override gating.
+  assert.equal(isLocalhostHostname("localhost"), true);
+  assert.equal(isLocalhostHostname("127.0.0.1"), true);
+  assert.equal(isLocalhostHostname("[::1]"), true);
+  assert.equal(isLocalhostHostname("timrodenbroeker.github.io"), false);
+  assert.equal(isLocalhostHostname("localhost.evil.example"), false);
+
+  // Non-localhost must ALWAYS ignore query param and saved localStorage overrides.
+  assert.equal(
+    resolveSelfHostedWebLlmBaseUrl({
+      hostname: "timrodenbroeker.github.io",
+      search: "?coach_models_url=http://127.0.0.1:4199",
+      savedOverride: "http://127.0.0.1:4199",
+      defaultBaseUrl: "",
+    }),
+    "",
+  );
+  assert.equal(
+    resolveSelfHostedWebLlmBaseUrl({
+      hostname: "timrodenbroeker.github.io",
+      search: "?coach_models_url=http://127.0.0.1:4199",
+      savedOverride: "http://127.0.0.1:4199",
+      defaultBaseUrl: "https://models.example.org/webllm/",
+    }),
+    "https://models.example.org/webllm",
+  );
+
+  // Localhost honours query param > savedOverride > defaultBaseUrl, and rejects unsafe schemes.
+  assert.equal(
+    resolveSelfHostedWebLlmBaseUrl({
+      hostname: "127.0.0.1",
+      search: "?coach_models_url=http://127.0.0.1:4199/",
+      savedOverride: "http://127.0.0.1:4188",
+      defaultBaseUrl: "",
+    }),
+    "http://127.0.0.1:4199",
+  );
+  assert.equal(
+    resolveSelfHostedWebLlmBaseUrl({
+      hostname: "localhost",
+      search: "",
+      savedOverride: "http://localhost:4199/",
+      defaultBaseUrl: "",
+    }),
+    "http://localhost:4199",
+  );
+  assert.equal(
+    resolveSelfHostedWebLlmBaseUrl({
+      hostname: "localhost",
+      search: "?coach_models_url=off",
+      savedOverride: "http://localhost:4199/",
+      defaultBaseUrl: "https://models.example.org/webllm",
+    }),
+    "",
+  );
+  assert.equal(
+    resolveSelfHostedWebLlmBaseUrl({
+      hostname: "localhost",
+      search: "?coach_models_url=javascript:alert(1)",
+      savedOverride: "file:///etc/passwd",
+      defaultBaseUrl: "",
+    }),
+    "",
+  );
+});
+
+test("WebLlmCoachBackend registers self-hosted Gemma 4 models via appConfig, sets E4B default when hosted, and preserves user choice & cache/remove", async () => {
+  const baseUrl = "http://127.0.0.1:4199";
+  const available = getAvailableCoachModels(baseUrl);
+  const e4b = available.find((m) => m.id === "gemma-4-E4B-it-q4f16_1-MLC");
+  const e2b = available.find((m) => m.id === "gemma-4-E2B-it-q4f16_1-8k-MLC");
+  assert.ok(e4b && e4b.contextWindow === 8192 && e4b.license === "Apache-2.0");
+  assert.ok(e2b && e2b.contextWindow === 8192 && e2b.license === "Apache-2.0");
+
+  // State 2 (URL set): Gemma 4 E4B is default (index 0), E2B right after it (index 1).
+  assert.equal(available[0]?.id, e4b.id, "Gemma 4 E4B is listed first when hosted");
+  assert.equal(available[1]?.id, e2b.id, "Gemma 4 E2B is listed right after E4B when hosted");
+  assert.equal(defaultCoachModel(baseUrl).id, e4b.id, "Gemma 4 E4B becomes default once hosting URL is set");
+  assert.equal(resolveInitialCoachModel(null, false, baseUrl).id, e4b.id);
+
+  // Users who already picked a model keep their choice when Gemma 4 hosting is enabled.
+  assert.equal(
+    resolveInitialCoachModel("Qwen3.5-4B-q4f16_1-MLC", true, baseUrl).id,
+    "Qwen3.5-4B-q4f16_1-MLC",
+    "existing Qwen3.5 4B choice is preserved",
+  );
+  assert.equal(
+    resolveInitialCoachModel("Qwen2.5-Coder-1.5B-Instruct-q4f16_1-MLC", true, baseUrl).id,
+    "Qwen2.5-Coder-1.5B-Instruct-q4f16_1-MLC",
+    "existing opted-in retired model choice is preserved",
+  );
+
+  const prebuiltStub = {
+    cacheBackend: "cache",
+    model_list: [
+      {
+        model: "https://huggingface.co/mlc-ai/Qwen3.5-4B-q4f16_1-MLC",
+        model_id: "Qwen3.5-4B-q4f16_1-MLC",
+        model_lib: "https://example.com/qwen35.wasm",
+      },
+      {
+        model: "https://huggingface.co/old/gemma-4-E4B-it-q4f16_1-MLC",
+        model_id: "gemma-4-E4B-it-q4f16_1-MLC",
+        model_lib: "https://example.com/old.wasm",
+      },
+    ],
+  };
+
+  const merged = buildWebLlmAppConfig(prebuiltStub, baseUrl);
+  assert.ok(merged);
+  assert.equal(merged.cacheBackend, "cache");
+  assert.equal(
+    merged.model_list.filter((r) => r.model_id === "gemma-4-E4B-it-q4f16_1-MLC").length,
+    1,
+    "custom record overrides duplicate prebuilt id",
+  );
+  const e4bRec = merged.model_list.find((r) => r.model_id === "gemma-4-E4B-it-q4f16_1-MLC");
+  assert.equal(e4bRec?.model, "http://127.0.0.1:4199/gemma-4-E4B-it-q4f16_1-MLC");
+  assert.equal(
+    e4bRec?.model_lib,
+    "http://127.0.0.1:4199/gemma-4-E4B-it-q4f16_1-MLC/resolve/main/gemma-4-E4B-it-q4f16_1_cs512-webgpu.wasm",
+  );
+  assert.equal(e4bRec?.model_manifest, "mlc-model-manifest.json");
+  assert.deepEqual(e4bRec?.required_features, ["shader-f16"]);
+  assert.equal(e4bRec?.overrides?.context_window_size, 8192);
+
+  resetWebLlmRuntimeStateForTest();
+  let capturedInitOpts = null;
+  let capturedChatOpts = null;
+  let capturedReq = null;
+  let cachedCheckAppConfig = null;
+  let deletedAppConfig = null;
+
+  setWebLlmImporterForTest(async () => ({
+    prebuiltAppConfig: prebuiltStub,
+    async CreateMLCEngine(_modelId, opts, chatOpts) {
+      capturedInitOpts = opts;
+      capturedChatOpts = chatOpts;
+      opts?.initProgressCallback?.({ progress: 1, text: "ready" });
+      return {
+        chat: {
+          completions: {
+            async create(req) {
+              capturedReq = req;
+              return (async function* () {
+                yield { choices: [{ delta: { content: "Use f32 literals." } }] };
+              })();
+            },
+          },
+        },
+        interruptGenerate() {},
+        async unload() {},
+      };
+    },
+    async hasModelInCache(_modelId, appConfig) {
+      cachedCheckAppConfig = appConfig;
+      return true;
+    },
+    async deleteModelAllInfoInCache(_modelId, appConfig) {
+      deletedAppConfig = appConfig;
+    },
+  }));
+
+  try {
+    const backend = new WebLlmCoachBackend({ selfHostedBaseUrl: baseUrl });
+    assert.equal(await backend.hasModelCached(e4b.id), false, "no lazy load before opt-in");
+    assert.equal(isWebLlmRuntimeLoaded(), false);
+
+    await backend.loadModel(e4b.id, () => {});
+    assert.equal(capturedChatOpts?.context_window_size, 8192);
+    assert.ok(
+      capturedInitOpts?.appConfig?.model_list.some((r) => r.model_id === e4b.id),
+      "appConfig includes custom Gemma 4 E4B record",
+    );
+
+    assert.equal(await backend.hasModelCached(e4b.id), true);
+    assert.ok(cachedCheckAppConfig?.model_list.some((r) => r.model_id === e4b.id));
+
+    const prompt = assembleCoachPrompt({
+      mode: "hint",
+      question: "",
+      sketchSource: "fn draw() { circle(64, 64, 40); }",
+      diagnostics: [],
+      focusedDiagnostic: null,
+      contextWindow: 8192,
+    });
+    const reply = await backend.streamChat({
+      modelId: e4b.id,
+      prompt,
+      signal: new AbortController().signal,
+      onDelta: () => {},
+    });
+    assert.equal(reply, "Use f32 literals.");
+    assert.equal(
+      capturedReq?.extra_body,
+      undefined,
+      "Gemma 4 uses non-thinking gemma4_instruction without Qwen <think> prefix",
+    );
+
+    await backend.removeModel(e4b.id);
+    assert.ok(deletedAppConfig?.model_list.some((r) => r.model_id === e4b.id));
+    assert.equal(isWebLlmRuntimeLoaded(), false);
+  } finally {
+    resetWebLlmRuntimeStateForTest();
+  }
 });
