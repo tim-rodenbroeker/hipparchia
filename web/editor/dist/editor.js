@@ -1,6 +1,6 @@
 import { initHipparchia, loadSketch, validate_wgsl_shader, } from "../../pkg/dist/index.js";
 import { applyCompletionInsert, buildWgslDiagnostics, extractWgslBlocks, kindBadge, lookupDocAtCursor, mergeDiagnostics, queryCompletions, } from "./autocomplete.js";
-import { assembleCoachPrompt, checkStorageForModel, COACH_WEB_MODELS, coachIntroCopy, defaultCoachModel, detectWebGpuSupport, FakeCoachBackend, findCoachModel, resolveInitialCoachModel, formatCoachError, formatCodeDiffSummary, formatCodeRationale, formatExplainResponse, formatHintResponse, formatHistoryUserText, formatSizeMB, formatUserTurnLabel, isWebLlmRuntimeLoaded, mdBlockKey, parseAiPolicy, parseCoachMarkdown, parseTrustedRemoteHosts, RemoteCoachBackend, remoteHostNoticeMessage, renderMdBlockToHtml, serializeTrustedRemoteHosts, splitThinkingOutput, verifyCodeFixWith, WebLlmCoachBackend, } from "./coach.js";
+import { assembleCoachPrompt, checkStorageForModel, coachIntroCopy, defaultCoachModel, detectWebGpuSupport, FakeCoachBackend, findCoachModel, resolveInitialCoachModel, formatCoachError, formatCodeDiffSummary, formatCodeRationale, formatExplainResponse, formatHintResponse, formatHistoryUserText, formatSizeMB, formatUserTurnLabel, getAvailableCoachModels, isWebLlmRuntimeLoaded, mdBlockKey, parseAiPolicy, parseCoachMarkdown, parseTrustedRemoteHosts, RemoteCoachBackend, remoteHostNoticeMessage, renderMdBlockToHtml, resolveSelfHostedWebLlmBaseUrl, serializeTrustedRemoteHosts, splitThinkingOutput, verifyCodeFixWith, WebLlmCoachBackend, } from "./coach.js";
 import { appendSketchMacro, detectMissingSketchMacro, hasMissingMainError, lineColToOffset, offsetToLineCol, parseRustcDiagnostics, } from "./diagnostics.js";
 import { renderHighlightedCodeHtml } from "./syntax.js";
 import { computeClosingCharDedent, computeEnterIndent, } from "./indent.js";
@@ -227,7 +227,8 @@ let preloadedImages = [];
 const COACH_STREAM_RENDER_INTERVAL_MS = 45;
 let aiPolicy = "allowed";
 let webGpuAvailable = false;
-const webLlmCoachBackend = new WebLlmCoachBackend();
+let coachSelfHostedBaseUrl = "";
+let webLlmCoachBackend = new WebLlmCoachBackend();
 const remoteCoachBackend = new RemoteCoachBackend();
 let coachFakeBackend = null;
 let coachEngine = "webllm";
@@ -746,8 +747,9 @@ function renderCoachOptInDialog() {
         const lowRam = typeof navigator !== "undefined" &&
             typeof navigator.deviceMemory === "number" &&
             (navigator.deviceMemory ?? 16) <= 8;
-        const dialogModels = [...COACH_WEB_MODELS];
-        const currentSelected = findCoachModel(coachSelectedModelId);
+        const activeDefaultId = defaultCoachModel(coachSelfHostedBaseUrl).id;
+        const dialogModels = [...getAvailableCoachModels(coachSelfHostedBaseUrl)];
+        const currentSelected = findCoachModel(coachSelectedModelId, coachSelfHostedBaseUrl);
         if (coachOptedIn &&
             currentSelected.retired &&
             !dialogModels.some((m) => m.id === currentSelected.id)) {
@@ -770,8 +772,9 @@ function renderCoachOptInDialog() {
             const main = document.createElement("div");
             main.className = "coach-model-option-main";
             const title = document.createElement("div");
-            const tag = m.note ? ` [${m.note}]` : "";
-            const lowRamTip = lowRam && m.note === "lighter" ? " (recommended for <=8 GB RAM)" : "";
+            const effectiveNote = m.id === activeDefaultId ? "default" : m.note === "default" ? undefined : m.note;
+            const tag = effectiveNote ? ` [${effectiveNote}]` : "";
+            const lowRamTip = lowRam && effectiveNote === "lighter" ? " (recommended for <=8 GB RAM)" : "";
             title.textContent = `${m.label}${tag}${lowRamTip}`;
             const meta = document.createElement("div");
             meta.className = "small muted";
@@ -828,7 +831,7 @@ function renderCoachOptInDialog() {
         : "[CONNECT & ENABLE]";
 }
 async function updateCoachStorageEstimate() {
-    const model = findCoachModel(coachDraftModelId);
+    const model = findCoachModel(coachDraftModelId, coachSelfHostedBaseUrl);
     coachStorageInfoEl.textContent = "Checking browser storage...";
     coachStorageWarnEl.hidden = true;
     const est = await checkStorageForModel(model);
@@ -993,7 +996,7 @@ async function confirmCoachOptIn() {
         return;
     cancelActiveCoachRequest();
     coachEngine = "webllm";
-    const model = findCoachModel(coachDraftModelId);
+    const model = findCoachModel(coachDraftModelId, coachSelfHostedBaseUrl);
     coachSelectedModelId = model.id;
     coachOptedIn = true;
     coachPendingBannerConfirm = null;
@@ -1033,7 +1036,7 @@ async function ensureCoachModelLoaded() {
         }
         return true;
     }
-    const model = findCoachModel(modelId);
+    const model = findCoachModel(modelId, coachSelfHostedBaseUrl);
     if (backend.isModelLoaded(model.id)) {
         return true;
     }
@@ -1083,9 +1086,9 @@ async function removeCoachModel() {
     coachLoadingModel = false;
     coachProgressWrap.hidden = true;
     await activeCoachBackend().removeModel(modelId);
-    const removed = findCoachModel(modelId);
+    const removed = findCoachModel(modelId, coachSelfHostedBaseUrl);
     if (removed.retired) {
-        coachSelectedModelId = defaultCoachModel().id;
+        coachSelectedModelId = defaultCoachModel(coachSelfHostedBaseUrl).id;
         coachDraftModelId = coachSelectedModelId;
         storageRemove("coachModel");
     }
@@ -1705,7 +1708,7 @@ function renderCoachPane() {
         btnCoachRemove.hidden = true;
     }
     else {
-        const model = findCoachModel(coachSelectedModelId);
+        const model = findCoachModel(coachSelectedModelId, coachSelfHostedBaseUrl);
         coachModelLabelEl.hidden = false;
         coachRemoteModelBarSelect.hidden = true;
         coachModelLabelEl.textContent = model.retired
@@ -1734,7 +1737,7 @@ function renderCoachPane() {
                             : "REMOTE";
     }
     else {
-        const model = findCoachModel(coachSelectedModelId);
+        const model = findCoachModel(coachSelectedModelId, coachSelfHostedBaseUrl);
         coachStatusLabelEl.textContent = coachLoadingModel
             ? "LOADING..."
             : coachStreaming
@@ -4280,6 +4283,12 @@ async function boot() {
         autoCompile = false;
     }
     aiPolicy = parseAiPolicy(window.location.search, storageGet("ai"));
+    coachSelfHostedBaseUrl = resolveSelfHostedWebLlmBaseUrl({
+        search: window.location.search,
+        savedOverride: storageGet("coachModelsUrl"),
+        hostname: window.location.hostname,
+    });
+    webLlmCoachBackend = new WebLlmCoachBackend({ selfHostedBaseUrl: coachSelfHostedBaseUrl });
     coachOptedIn = storageGet("coachOptedIn") === "true";
     const savedEngine = storageGet("coachEngine");
     if (savedEngine === "remote" || savedEngine === "webllm") {
@@ -4287,7 +4296,7 @@ async function boot() {
         coachDraftEngine = savedEngine;
     }
     const savedCoachModel = storageGet("coachModel");
-    coachSelectedModelId = resolveInitialCoachModel(savedCoachModel, coachOptedIn).id;
+    coachSelectedModelId = resolveInitialCoachModel(savedCoachModel, coachOptedIn, coachSelfHostedBaseUrl).id;
     coachDraftModelId = coachSelectedModelId;
     coachRemoteEndpoint = storageGet("coachRemoteEndpoint") ?? "";
     coachRemoteModel = storageGet("coachRemoteModel") ?? "";

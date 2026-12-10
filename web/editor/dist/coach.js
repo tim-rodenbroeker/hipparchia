@@ -14,6 +14,17 @@ export { formatHistoryUserText, formatUserTurnLabel, isSafeLinkUrl, isThinkingCa
 export const WEBLLM_VERSION = "0.2.89";
 export const WEBLLM_MODULE_URL = `https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@${WEBLLM_VERSION}/+esm`;
 export const WEBLLM_RUNTIME_CACHE = "hipparchia-coach-runtime-v1";
+/**
+ * Base URL for Hipparchia's self-hosted WebLLM model bundles (weight folders
+ * and compiled `.wasm` libraries), e.g. `"https://models.example.org/webllm"`
+ * or `"https://huggingface.co/<org>"`.
+ *
+ * Leave empty (`""`) until hosting is configured: self-hosted model entries
+ * stay hidden from the picker while unset (unless overridden on localhost via
+ * `?coach_models_url=<url>` or `localStorage` key
+ * `hipparchia.webEditor.v1.coachModelsUrl` during local testing).
+ */
+export const SELF_HOSTED_WEBLLM_BASE_URL = "";
 export const DEFAULT_COACH_CONTEXT_WINDOW = 4096;
 export const CHAT_FRAMING_OVERHEAD_TOKENS = 64;
 /**
@@ -28,6 +39,54 @@ export const CHAT_FRAMING_OVERHEAD_TOKENS = 64;
  * - Ministral 3 3B (GQA 8 KV heads, max 256K, 2864 MB @ 4K): keep 4K to stay within ~2.9 GB VRAM
  */
 export const COACH_WEB_MODELS = [
+    // Self-hosted Gemma 4 builds compiled for @mlc-ai/web-llm@0.2.89 with 8K context.
+    // Hidden automatically while SELF_HOSTED_WEBLLM_BASE_URL is unset; once hosted,
+    // Gemma 4 E4B becomes the default for new users and Gemma 4 E2B is listed next.
+    {
+        id: "gemma-4-E4B-it-q4f16_1-MLC",
+        label: "Gemma 4 E4B",
+        downloadMB: 4252,
+        vramMB: 5120,
+        contextWindow: 8192,
+        maxContextWindow: 131072,
+        fallbackContextWindow: 4096,
+        license: "Apache-2.0",
+        recommendedRamGB: 16,
+        note: "default",
+        isDefault: true,
+        // WebLLM 0.2.89's gemma4_instruction template is already non-thinking, and
+        // passing enable_thinking:false in WebLLM 0.2.89 injects Qwen <think> tokens.
+        supportsThinking: false,
+        custom: {
+            modelPath: "gemma-4-E4B-it-q4f16_1-MLC",
+            modelLibPath: "gemma-4-E4B-it-q4f16_1-MLC/resolve/main/gemma-4-E4B-it-q4f16_1_cs512-webgpu.wasm",
+            modelManifest: "mlc-model-manifest.json",
+            bufferSizeRequiredBytes: 335544320,
+            requiredFeatures: ["shader-f16"],
+            lowResourceRequired: false,
+        },
+    },
+    {
+        id: "gemma-4-E2B-it-q4f16_1-8k-MLC",
+        label: "Gemma 4 E2B",
+        downloadMB: 2712,
+        vramMB: 3508,
+        contextWindow: 8192,
+        maxContextWindow: 131072,
+        fallbackContextWindow: 4096,
+        license: "Apache-2.0",
+        recommendedRamGB: 12,
+        note: "lighter",
+        supportsThinking: false,
+        custom: {
+            modelPath: "gemma-4-E2B-it-q4f16_1-8k-MLC",
+            modelLibPath: "gemma-4-E2B-it-q4f16_1-8k-MLC/resolve/main/gemma-4-E2B-it-q4f16_1_cs512-webgpu.wasm",
+            modelManifest: "mlc-model-manifest.json",
+            bufferSizeRequiredBytes: 201326592,
+            requiredFeatures: ["shader-f16"],
+            lowResourceRequired: false,
+        },
+    },
     {
         id: "Qwen3.5-4B-q4f16_1-MLC",
         label: "Qwen3.5 4B",
@@ -139,26 +198,138 @@ export const RETIRED_COACH_WEB_MODELS = [
         retired: true,
     },
 ];
-export function defaultCoachModel() {
-    return COACH_WEB_MODELS.find((m) => m.isDefault) ?? COACH_WEB_MODELS[0];
+const COACH_MODELS_URL_STORAGE_KEY = "hipparchia.webEditor.v1.coachModelsUrl";
+export function isLocalhostHostname(hostname) {
+    if (!hostname)
+        return false;
+    const h = hostname.trim().toLowerCase();
+    return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
 }
-export function findCoachModel(id) {
+export function normalizeHttpBaseUrl(raw) {
+    const trimmed = raw?.trim() ?? "";
+    if (!trimmed)
+        return "";
+    try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            return "";
+        }
+        return parsed.href.replace(/\/+$/, "");
+    }
+    catch {
+        return "";
+    }
+}
+/**
+ * Resolves the active base URL for self-hosted WebLLM models.
+ *
+ * Outside localhost, this always returns `SELF_HOSTED_WEBLLM_BASE_URL` (or
+ * `defaultBaseUrl` in tests). On localhost only, `?coach_models_url=<url>` or
+ * `localStorage["hipparchia.webEditor.v1.coachModelsUrl"]` can override it for
+ * local testing.
+ */
+export function resolveSelfHostedWebLlmBaseUrl(opts) {
+    const fallback = normalizeHttpBaseUrl(opts?.defaultBaseUrl ?? SELF_HOSTED_WEBLLM_BASE_URL);
+    const hostname = opts?.hostname !== undefined
+        ? opts.hostname
+        : typeof window !== "undefined" && window.location
+            ? window.location.hostname
+            : "";
+    if (!isLocalhostHostname(hostname)) {
+        return fallback;
+    }
+    const search = opts?.search !== undefined
+        ? opts.search
+        : typeof window !== "undefined" && window.location
+            ? window.location.search
+            : "";
+    if (search) {
+        try {
+            const params = new URLSearchParams(search);
+            if (params.has("coach_models_url")) {
+                const raw = params.get("coach_models_url")?.trim() ?? "";
+                const lower = raw.toLowerCase();
+                if (!raw || lower === "off" || lower === "none" || lower === "clear") {
+                    return "";
+                }
+                const normalized = normalizeHttpBaseUrl(raw);
+                if (normalized)
+                    return normalized;
+            }
+        }
+        catch {
+            // Ignore malformed query string.
+        }
+    }
+    let saved = opts?.savedOverride;
+    if (saved === undefined && typeof window !== "undefined") {
+        try {
+            saved = window.localStorage.getItem(COACH_MODELS_URL_STORAGE_KEY);
+        }
+        catch {
+            saved = null;
+        }
+    }
+    const normalizedSaved = normalizeHttpBaseUrl(saved);
+    if (normalizedSaved) {
+        return normalizedSaved;
+    }
+    return fallback;
+}
+function joinBaseAndPath(baseUrl, pathOrUrl) {
+    const trimmed = pathOrUrl.trim();
+    if (!trimmed)
+        return "";
+    if (/^https?:\/\//i.test(trimmed)) {
+        return normalizeHttpBaseUrl(trimmed);
+    }
+    const base = normalizeHttpBaseUrl(baseUrl);
+    if (!base)
+        return "";
+    const rel = trimmed.replace(/^\/+/, "");
+    return `${base}/${rel}`;
+}
+export function resolveCustomModelUrls(model, baseUrl) {
+    if (!model.custom)
+        return null;
+    const effectiveBase = baseUrl !== undefined ? baseUrl : resolveSelfHostedWebLlmBaseUrl();
+    const modelUrl = joinBaseAndPath(effectiveBase, model.custom.modelPath);
+    const modelLibUrl = joinBaseAndPath(effectiveBase, model.custom.modelLibPath);
+    if (!modelUrl || !modelLibUrl)
+        return null;
+    return { modelUrl, modelLibUrl };
+}
+export function isCoachModelAvailable(model, baseUrl) {
+    if (!model.custom)
+        return true;
+    return resolveCustomModelUrls(model, baseUrl) !== null;
+}
+export function getAvailableCoachModels(baseUrl) {
+    const effectiveBase = baseUrl !== undefined ? baseUrl : resolveSelfHostedWebLlmBaseUrl();
+    return COACH_WEB_MODELS.filter((m) => isCoachModelAvailable(m, effectiveBase));
+}
+export function defaultCoachModel(baseUrl) {
+    const available = getAvailableCoachModels(baseUrl);
+    return available.find((m) => m.isDefault) ?? available[0] ?? COACH_WEB_MODELS[0];
+}
+export function findCoachModel(id, baseUrl) {
+    const available = getAvailableCoachModels(baseUrl);
     if (!id)
-        return defaultCoachModel();
-    return (COACH_WEB_MODELS.find((m) => m.id === id) ??
+        return defaultCoachModel(baseUrl);
+    return (available.find((m) => m.id === id) ??
         RETIRED_COACH_WEB_MODELS.find((m) => m.id === id) ??
-        defaultCoachModel());
+        defaultCoachModel(baseUrl));
 }
 /**
  * Resolves the initial web model from saved state:
  * - Offered models are preserved.
  * - Previously downloaded retired models are preserved when the user already
  *   opted in so existing setups keep working until they switch or click [REMOVE].
- * - Fresh setups (not opted in, or no saved model) use the new default.
+ * - Fresh setups (not opted in, or no saved model) use the active default.
  */
-export function resolveInitialCoachModel(savedId, optedIn) {
+export function resolveInitialCoachModel(savedId, optedIn, baseUrl) {
     if (savedId) {
-        const offered = COACH_WEB_MODELS.find((m) => m.id === savedId);
+        const offered = getAvailableCoachModels(baseUrl).find((m) => m.id === savedId);
         if (offered)
             return offered;
         if (optedIn) {
@@ -167,7 +338,7 @@ export function resolveInitialCoachModel(savedId, optedIn) {
                 return retired;
         }
     }
-    return defaultCoachModel();
+    return defaultCoachModel(baseUrl);
 }
 /**
  * Picks the context window to request from WebLLM for `model` on the current
@@ -2293,6 +2464,47 @@ export async function verifyCodeFixWith(responseText, compileCheck, splice, vali
     }
     return { ok: false, reason: lastError };
 }
+export function buildCustomWebLlmModelRecords(baseUrl) {
+    const effectiveBase = baseUrl !== undefined ? baseUrl : resolveSelfHostedWebLlmBaseUrl();
+    const records = [];
+    for (const m of COACH_WEB_MODELS) {
+        if (!m.custom)
+            continue;
+        const urls = resolveCustomModelUrls(m, effectiveBase);
+        if (!urls)
+            continue;
+        records.push({
+            model: urls.modelUrl,
+            model_id: m.id,
+            model_lib: urls.modelLibUrl,
+            vram_required_MB: m.vramMB,
+            low_resource_required: m.custom.lowResourceRequired ?? false,
+            ...(m.custom.modelManifest ? { model_manifest: m.custom.modelManifest } : {}),
+            ...(m.custom.bufferSizeRequiredBytes !== undefined
+                ? { buffer_size_required_bytes: m.custom.bufferSizeRequiredBytes }
+                : {}),
+            ...(m.custom.requiredFeatures && m.custom.requiredFeatures.length > 0
+                ? { required_features: [...m.custom.requiredFeatures] }
+                : {}),
+            overrides: {
+                context_window_size: m.contextWindow,
+            },
+        });
+    }
+    return records;
+}
+export function buildWebLlmAppConfig(prebuiltAppConfig, baseUrl) {
+    const customRecords = buildCustomWebLlmModelRecords(baseUrl);
+    if (customRecords.length === 0) {
+        return undefined;
+    }
+    const customIds = new Set(customRecords.map((r) => r.model_id));
+    const prebuiltList = (prebuiltAppConfig?.model_list ?? []).filter((entry) => !customIds.has(entry.model_id));
+    return {
+        ...(prebuiltAppConfig ?? {}),
+        model_list: [...customRecords, ...prebuiltList],
+    };
+}
 let cachedWebLlmModule = null;
 let customWebLlmImporter = null;
 let customWorkerFactory = null;
@@ -2374,6 +2586,18 @@ export class WebLlmCoachBackend {
     worker = null;
     loadedModelId = null;
     loadedContextWindow = null;
+    selfHostedBaseUrl;
+    constructor(opts) {
+        this.selfHostedBaseUrl = opts?.selfHostedBaseUrl;
+    }
+    resolveBaseUrl() {
+        return this.selfHostedBaseUrl !== undefined
+            ? this.selfHostedBaseUrl
+            : resolveSelfHostedWebLlmBaseUrl();
+    }
+    getAppConfig(webllm) {
+        return buildWebLlmAppConfig(webllm.prebuiltAppConfig, this.resolveBaseUrl());
+    }
     isModelLoaded(modelId) {
         return this.engine !== null && this.loadedModelId === modelId;
     }
@@ -2381,14 +2605,17 @@ export class WebLlmCoachBackend {
         if (this.engine !== null && this.loadedModelId === modelId && this.loadedContextWindow !== null) {
             return this.loadedContextWindow;
         }
-        return resolveTargetContextWindow(findCoachModel(modelId));
+        return resolveTargetContextWindow(findCoachModel(modelId, this.resolveBaseUrl()));
     }
     async hasModelCached(modelId) {
         // Do NOT load WebLLM just to check cache before opt-in; only check if already loaded.
         if (!cachedWebLlmModule)
             return false;
         try {
-            return await cachedWebLlmModule.hasModelInCache(modelId);
+            const appConfig = this.getAppConfig(cachedWebLlmModule);
+            return appConfig
+                ? await cachedWebLlmModule.hasModelInCache(modelId, appConfig)
+                : await cachedWebLlmModule.hasModelInCache(modelId);
         }
         catch {
             return false;
@@ -2450,8 +2677,10 @@ export class WebLlmCoachBackend {
         }
         onProgress({ progress: 0.02, text: `Loading WebLLM ${WEBLLM_VERSION}...` });
         const webllm = await loadWebLlmRuntime();
-        const model = findCoachModel(modelId);
+        const baseUrl = this.resolveBaseUrl();
+        const model = findCoachModel(modelId, baseUrl);
         const targetContextWindow = resolveTargetContextWindow(model);
+        const appConfig = this.getAppConfig(webllm);
         const engineOpts = {
             initProgressCallback: (report) => {
                 onProgress({
@@ -2459,6 +2688,7 @@ export class WebLlmCoachBackend {
                     text: report.text || "Downloading model weights...",
                 });
             },
+            ...(appConfig ? { appConfig } : {}),
         };
         try {
             this.engine = await this.createEngine(webllm, modelId, engineOpts, targetContextWindow);
@@ -2489,8 +2719,10 @@ export class WebLlmCoachBackend {
             ...opts.prompt.historyMessages.map((m) => ({ role: m.role, content: m.content })),
             { role: "user", content: opts.prompt.userPrompt },
         ];
-        const model = findCoachModel(opts.modelId);
-        const disableThinking = Boolean(model.supportsThinking) || isThinkingCapableModel(opts.modelId);
+        const model = findCoachModel(opts.modelId, this.resolveBaseUrl());
+        const disableThinking = model.id === opts.modelId && model.supportsThinking !== undefined
+            ? model.supportsThinking
+            : isThinkingCapableModel(opts.modelId);
         const req = {
             messages,
             stream: true,
@@ -2551,7 +2783,13 @@ export class WebLlmCoachBackend {
         await this.unload();
         if (cachedWebLlmModule) {
             try {
-                await cachedWebLlmModule.deleteModelAllInfoInCache(modelId);
+                const appConfig = this.getAppConfig(cachedWebLlmModule);
+                if (appConfig) {
+                    await cachedWebLlmModule.deleteModelAllInfoInCache(modelId, appConfig);
+                }
+                else {
+                    await cachedWebLlmModule.deleteModelAllInfoInCache(modelId);
+                }
             }
             catch {
                 // Ignore cache deletion error if not present.

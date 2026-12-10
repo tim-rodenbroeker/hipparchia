@@ -19,7 +19,6 @@ import {
 import {
   assembleCoachPrompt,
   checkStorageForModel,
-  COACH_WEB_MODELS,
   coachIntroCopy,
   defaultCoachModel,
   detectWebGpuSupport,
@@ -34,6 +33,7 @@ import {
   formatHistoryUserText,
   formatSizeMB,
   formatUserTurnLabel,
+  getAvailableCoachModels,
   isWebLlmRuntimeLoaded,
   mdBlockKey,
   parseAiPolicy,
@@ -42,6 +42,7 @@ import {
   RemoteCoachBackend,
   remoteHostNoticeMessage,
   renderMdBlockToHtml,
+  resolveSelfHostedWebLlmBaseUrl,
   serializeTrustedRemoteHosts,
   splitThinkingOutput,
   verifyCodeFixWith,
@@ -443,7 +444,8 @@ const COACH_STREAM_RENDER_INTERVAL_MS = 45;
 
 let aiPolicy: AiPolicy = "allowed";
 let webGpuAvailable = false;
-const webLlmCoachBackend = new WebLlmCoachBackend();
+let coachSelfHostedBaseUrl = "";
+let webLlmCoachBackend = new WebLlmCoachBackend();
 const remoteCoachBackend = new RemoteCoachBackend();
 let coachFakeBackend: FakeCoachBackend | null = null;
 let coachEngine: CoachEngineKind = "webllm";
@@ -1010,8 +1012,9 @@ function renderCoachOptInDialog(): void {
       typeof (navigator as Navigator & { deviceMemory?: number }).deviceMemory === "number" &&
       ((navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 16) <= 8;
 
-    const dialogModels = [...COACH_WEB_MODELS];
-    const currentSelected = findCoachModel(coachSelectedModelId);
+    const activeDefaultId = defaultCoachModel(coachSelfHostedBaseUrl).id;
+    const dialogModels = [...getAvailableCoachModels(coachSelfHostedBaseUrl)];
+    const currentSelected = findCoachModel(coachSelectedModelId, coachSelfHostedBaseUrl);
     if (
       coachOptedIn &&
       currentSelected.retired &&
@@ -1040,8 +1043,10 @@ function renderCoachOptInDialog(): void {
       main.className = "coach-model-option-main";
 
       const title = document.createElement("div");
-      const tag = m.note ? ` [${m.note}]` : "";
-      const lowRamTip = lowRam && m.note === "lighter" ? " (recommended for <=8 GB RAM)" : "";
+      const effectiveNote =
+        m.id === activeDefaultId ? "default" : m.note === "default" ? undefined : m.note;
+      const tag = effectiveNote ? ` [${effectiveNote}]` : "";
+      const lowRamTip = lowRam && effectiveNote === "lighter" ? " (recommended for <=8 GB RAM)" : "";
       title.textContent = `${m.label}${tag}${lowRamTip}`;
 
       const meta = document.createElement("div");
@@ -1106,7 +1111,7 @@ function renderCoachOptInDialog(): void {
 }
 
 async function updateCoachStorageEstimate(): Promise<void> {
-  const model = findCoachModel(coachDraftModelId);
+  const model = findCoachModel(coachDraftModelId, coachSelfHostedBaseUrl);
   coachStorageInfoEl.textContent = "Checking browser storage...";
   coachStorageWarnEl.hidden = true;
   const est = await checkStorageForModel(model);
@@ -1218,7 +1223,6 @@ async function refreshRemoteCoachModels(): Promise<void> {
 
 async function confirmCoachOptIn(): Promise<void> {
   if (!isCoachAvailable()) return;
-
   if (coachDraftEngine === "remote") {
     const rawUrl = coachRemoteUrlInput.value.trim();
     const validated = remoteCoachBackend.validateEndpoint(rawUrl);
@@ -1282,7 +1286,7 @@ async function confirmCoachOptIn(): Promise<void> {
   if (!webGpuAvailable && !coachFakeBackend) return;
   cancelActiveCoachRequest();
   coachEngine = "webllm";
-  const model = findCoachModel(coachDraftModelId);
+  const model = findCoachModel(coachDraftModelId, coachSelfHostedBaseUrl);
   coachSelectedModelId = model.id;
   coachOptedIn = true;
   coachPendingBannerConfirm = null;
@@ -1326,7 +1330,7 @@ async function ensureCoachModelLoaded(): Promise<boolean> {
     return true;
   }
 
-  const model = findCoachModel(modelId);
+  const model = findCoachModel(modelId, coachSelfHostedBaseUrl);
   if (backend.isModelLoaded(model.id)) {
     return true;
   }
@@ -1378,9 +1382,9 @@ async function removeCoachModel(): Promise<void> {
   coachLoadingModel = false;
   coachProgressWrap.hidden = true;
   await activeCoachBackend().removeModel(modelId);
-  const removed = findCoachModel(modelId);
+  const removed = findCoachModel(modelId, coachSelfHostedBaseUrl);
   if (removed.retired) {
-    coachSelectedModelId = defaultCoachModel().id;
+    coachSelectedModelId = defaultCoachModel(coachSelfHostedBaseUrl).id;
     coachDraftModelId = coachSelectedModelId;
     storageRemove("coachModel");
   }
@@ -2050,7 +2054,7 @@ function renderCoachPane(): void {
     btnCoachRefresh.hidden = false;
     btnCoachRemove.hidden = true;
   } else {
-    const model = findCoachModel(coachSelectedModelId);
+    const model = findCoachModel(coachSelectedModelId, coachSelfHostedBaseUrl);
     coachModelLabelEl.hidden = false;
     coachRemoteModelBarSelect.hidden = true;
     coachModelLabelEl.textContent = model.retired
@@ -2080,7 +2084,7 @@ function renderCoachPane(): void {
               ? "OFFLINE"
               : "REMOTE";
   } else {
-    const model = findCoachModel(coachSelectedModelId);
+    const model = findCoachModel(coachSelectedModelId, coachSelfHostedBaseUrl);
     coachStatusLabelEl.textContent = coachLoadingModel
       ? "LOADING..."
       : coachStreaming
@@ -4935,6 +4939,12 @@ async function boot(): Promise<void> {
   }
 
   aiPolicy = parseAiPolicy(window.location.search, storageGet("ai"));
+  coachSelfHostedBaseUrl = resolveSelfHostedWebLlmBaseUrl({
+    search: window.location.search,
+    savedOverride: storageGet("coachModelsUrl"),
+    hostname: window.location.hostname,
+  });
+  webLlmCoachBackend = new WebLlmCoachBackend({ selfHostedBaseUrl: coachSelfHostedBaseUrl });
   coachOptedIn = storageGet("coachOptedIn") === "true";
   const savedEngine = storageGet("coachEngine");
   if (savedEngine === "remote" || savedEngine === "webllm") {
@@ -4942,7 +4952,11 @@ async function boot(): Promise<void> {
     coachDraftEngine = savedEngine;
   }
   const savedCoachModel = storageGet("coachModel");
-  coachSelectedModelId = resolveInitialCoachModel(savedCoachModel, coachOptedIn).id;
+  coachSelectedModelId = resolveInitialCoachModel(
+    savedCoachModel,
+    coachOptedIn,
+    coachSelfHostedBaseUrl,
+  ).id;
   coachDraftModelId = coachSelectedModelId;
   coachRemoteEndpoint = storageGet("coachRemoteEndpoint") ?? "";
   coachRemoteModel = storageGet("coachRemoteModel") ?? "";
