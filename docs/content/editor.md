@@ -5,15 +5,17 @@ description: "Desktop editor for Hipparchia sketches with a bundled Rust toolcha
 
 The Hipparchia Editor is a standalone desktop editor for Hipparchia sketches. It puts a terminal-style code editor next to a live preview canvas, compiles your `.rs` sketch to WebAssembly (`wasm32-unknown-unknown`) against `hipparchia-sketch` whenever you save, and exports animated GIFs with a 128 KB budget check.
 
+You can also run the [Hipparchia Web Editor](../web-editor/) directly in your browser with no installation required (see [Web editor](#web-editor) below for details).
+
 ## Install
 
-Prebuilt installers are published on [GitHub release v0.1.0](https://github.com/timrodenbroeker/hipparchia/releases/tag/v0.1.0). Every platform archive bundles a self-contained minimal Rust 1.100.1 toolchain (`rustc`, `cargo`, and `rust-std` for `wasm32-unknown-unknown`) plus `hipparchia-sketch`, so no separate Rust, Xcode, Visual Studio, or system linker setup is needed.
+Prebuilt installers are published on [GitHub releases](https://github.com/timrodenbroeker/hipparchia/releases/latest). Every platform archive bundles a self-contained minimal Rust 1.100.1 toolchain (`rustc`, `cargo`, and `rust-std` for `wasm32-unknown-unknown`) plus `hipparchia-sketch`, so no separate Rust, Xcode, Visual Studio, or system linker setup is needed.
 
 ### macOS
 
-Download `Hipparchia-Editor-0.1.0-macos-arm64.dmg` (Apple Silicon) or `Hipparchia-Editor-0.1.0-macos-x86_64.dmg` (Intel), open the disk image, and drag `Hipparchia Editor.app` into `Applications`.
+Download `Hipparchia-Editor-<version>-macos-arm64.dmg` (Apple Silicon) or `Hipparchia-Editor-<version>-macos-x86_64.dmg` (Intel), open the disk image, and drag `Hipparchia Editor.app` into `Applications`.
 
-The v0.1.0 macOS builds are ad-hoc signed (not notarized with an Apple Developer ID). On first launch, if macOS blocks the app, open System Settings → Privacy & Security and click Open Anyway, or clear the quarantine attribute in Terminal:
+The macOS builds are ad-hoc signed (not notarized with an Apple Developer ID). On first launch, if macOS blocks the app, open System Settings → Privacy & Security and click Open Anyway, or clear the quarantine attribute in Terminal:
 
 ```bash
 xattr -cr "/Applications/Hipparchia Editor.app"
@@ -21,11 +23,11 @@ xattr -cr "/Applications/Hipparchia Editor.app"
 
 ### Windows
 
-Download `Hipparchia-Editor-0.1.0-windows-x86_64.zip`, extract it, and run `hipparchia-editor.exe`. Keep the `toolchain` and `crates` directories alongside `hipparchia-editor.exe`.
+Download `Hipparchia-Editor-<version>-windows-x86_64.zip`, extract it, and run `hipparchia-editor.exe`. Keep the `toolchain` and `crates` directories alongside `hipparchia-editor.exe`.
 
 ### Linux
 
-Download `Hipparchia-Editor-0.1.0-linux-x86_64.tar.xz` (x86_64, glibc 2.31+) and extract it. Run `./hipparchia-editor` directly from the extracted directory, or run `./install.sh` to install user-locally into `~/.local/opt/hipparchia-editor` with a `~/.local/bin/hipparchia-editor` symlink and desktop launcher.
+Download `Hipparchia-Editor-<version>-linux-x86_64.tar.xz` (x86_64, glibc 2.31+) and extract it. Run `./hipparchia-editor` directly from the extracted directory, or run `./install.sh` to install user-locally into `~/.local/opt/hipparchia-editor` with a `~/.local/bin/hipparchia-editor` symlink and desktop launcher.
 
 ### From source
 
@@ -125,7 +127,7 @@ Press `F1` or `Ctrl/Cmd+/` at any time to open the built-in Help overlay.
 
 ## Web editor
 
-You can also run the [Hipparchia Web Editor](../web-editor/) directly in your browser with no installation required. It pairs an in-browser Rust compiler Web Worker (`web/rustc-in-browser/`, using `rustc.wasm` and the `riwl_wasm.wasm` static linker) with the browser WebAssembly sketch runtime (`web/pkg/`, WebGPU with a CPU fallback) in the same monochrome terminal UI as the desktop editor.
+The hosted [Hipparchia Web Editor](../web-editor/) pairs an in-browser Rust compiler Web Worker (`web/rustc-in-browser/`, using `rustc.wasm` and the `riwl_wasm.wasm` static linker) with the browser WebAssembly sketch runtime (`web/pkg/`, WebGPU with a CPU fallback) in the same monochrome terminal UI as the desktop editor.
 
 The hosted web editor is installable as an app (PWA) from your browser's address bar or menu and works offline after the first load once the compiler toolchain has been cached.
 
