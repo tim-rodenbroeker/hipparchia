@@ -1289,3 +1289,52 @@ test("CODE mode line diff shows only changed hunks with context lines and +/- ma
   assert.equal(identical.hunks.length, 0);
   assert.equal(identical.diffText, "(No lines changed.)");
 });
+
+test("CODE splice drops leading and trailing statements duplicating adjacent unchanged lines", async () => {
+  const original = [
+    "use hipparchia::prelude::*;",
+    "fn draw() {",
+    "    push();",
+    "    fill(127);",
+    "    circle(x, 64.0, 40);",
+    "    pop();",
+    "}",
+    "sketch!(fn draw);",
+  ].join("\n");
+
+  // Same-line leading duplicate (`fill(127);` is already on line 4)
+  const sameLineLead = "Fix line 5: `fill(127); circle(x, 64.0, 40.0);`.";
+  const cands1 = buildCodeFixCandidates(sameLineLead, { originalSource: original, errorLine: 5 });
+  assert.equal(cands1.length, 1);
+  assert.equal((cands1[0].match(/fill\(127\);/g) || []).length, 1, "fill(127) must not duplicate");
+  const diff1 = formatCodeDiffSummary(sameLineLead, original, cands1[0], 1);
+  assert.ok(diff1.diffText.includes("-    circle(x, 64.0, 40);"));
+  assert.ok(diff1.diffText.includes("+    circle(x, 64.0, 40.0);"));
+  assert.ok(!diff1.diffText.includes("+    fill(127);"));
+
+  // Multi-line leading & trailing duplicates with extra whitespace
+  const multiLineOverlap = [
+    "```rust",
+    "  fill(127);  ",
+    "  circle(x, 64.0, 40.0);",
+    "  pop();",
+    "```",
+  ].join("\n");
+  const cands2 = buildCodeFixCandidates(multiLineOverlap, { originalSource: original, errorLine: 5 });
+  assert.equal((cands2[0].match(/fill\(127\);/g) || []).length, 1);
+  assert.equal((cands2[0].match(/pop\(\);/g) || []).length, 1);
+  assert.ok(cands2[0].includes("    circle(x, 64.0, 40.0);"));
+
+  // Same-line trailing duplicate (`pop();` is already on line 6) via REPLACE 5..5
+  const replaceTrail = [
+    "REPLACE 5..5",
+    "```rust",
+    "circle(x, 64.0, 40.0);   pop();",
+    "```",
+  ].join("\n");
+  const cands3 = buildCodeFixCandidates(replaceTrail, { originalSource: original, errorLine: 5 });
+  assert.equal((cands3[0].match(/pop\(\);/g) || []).length, 1);
+  const diff3 = formatCodeDiffSummary(replaceTrail, original, cands3[0], 1);
+  assert.ok(diff3.diffText.includes("-    circle(x, 64.0, 40);"));
+  assert.ok(diff3.diffText.includes("+    circle(x, 64.0, 40.0);"));
+});
