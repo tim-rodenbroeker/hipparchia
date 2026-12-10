@@ -118,11 +118,9 @@ fn verify_in_temp_dir(
     };
 
     println!("sketch_source: {:?}", config.sketch_source);
-    if require_bundled && !matches!(config.sketch_source, SketchCrateSource::LocalPath(_)) {
-        return Err(format!(
-            "--require-bundled was set, but hipparchia-sketch resolved to {:?} instead of a bundled LocalPath",
-            config.sketch_source
-        ));
+    if require_bundled {
+        let bundled = SketchCrateSource::discover_bundled();
+        ensure_bundled_sketch_source(&config.sketch_source, bundled.as_deref())?;
     }
 
     let (sketch_path, assets_dir) = match explicit_sketch {
@@ -183,4 +181,60 @@ fn verify_in_temp_dir(
         frame.height
     );
     Ok(())
+}
+
+fn ensure_bundled_sketch_source(
+    source: &SketchCrateSource,
+    bundled: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let is_bundled = matches!(
+        (source, bundled),
+        (SketchCrateSource::LocalPath(resolved), Some(bundled_path))
+            if resolved.as_path() == bundled_path
+    );
+    if is_bundled {
+        Ok(())
+    } else {
+        Err(format!(
+            "--require-bundled was set, but hipparchia-sketch resolved to {source:?} instead of the bundled crate ({bundled:?})"
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn require_bundled_accepts_matching_bundled_crate_and_rejects_workspace_fallback() {
+        let bundled = PathBuf::from("/app/Contents/Resources/crates/hipparchia-sketch");
+        let workspace = PathBuf::from("/repo/crates/hipparchia-sketch");
+
+        assert!(ensure_bundled_sketch_source(
+            &SketchCrateSource::LocalPath(bundled.clone()),
+            Some(bundled.as_path()),
+        )
+        .is_ok());
+
+        // Must reject a workspace LocalPath when no bundled crate was discovered
+        assert!(ensure_bundled_sketch_source(
+            &SketchCrateSource::LocalPath(workspace.clone()),
+            None,
+        )
+        .is_err());
+
+        // Must reject a different LocalPath even when a bundled crate exists
+        assert!(ensure_bundled_sketch_source(
+            &SketchCrateSource::LocalPath(workspace),
+            Some(bundled.as_path()),
+        )
+        .is_err());
+
+        // Must reject Git fallback
+        assert!(ensure_bundled_sketch_source(
+            &SketchCrateSource::git_default(),
+            Some(bundled.as_path()),
+        )
+        .is_err());
+    }
 }
