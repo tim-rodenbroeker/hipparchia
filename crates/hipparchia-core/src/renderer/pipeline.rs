@@ -5,7 +5,13 @@ use std::collections::HashMap;
 
 use wgpu::util::DeviceExt;
 
+use crate::dither::DitherAlgorithm;
 use crate::shader::{ShaderCacheKey, ShaderDraw};
+
+use super::dither_gpu::GpuDither;
+
+/// Texture format for the per-pixel highlight mask attachment (`0.0` = gray, `1.0` = highlight).
+const HIGHLIGHT_MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
 /// One ordered rendering step inside a frame.
 pub enum RenderStep {
@@ -26,6 +32,7 @@ pub enum RenderStep {
 pub struct FrameCommands {
     pub clear: wgpu::Color,
     pub steps: Vec<RenderStep>,
+    pub dither: Option<(DitherAlgorithm, u8)>,
 }
 
 struct ScratchTarget {
@@ -34,18 +41,40 @@ struct ScratchTarget {
     size: (u32, u32),
 }
 
-/// One vertex: pixel-space position + linear RGBA color.
+struct MaskTarget {
+    #[allow(dead_code)]
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    size: (u32, u32),
+}
+
+/// One vertex: pixel-space position + linear RGBA color + highlight-mask flag.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Vertex {
     pub pos: [f32; 2],
     pub color: [f32; 4],
+    /// `1.0` for highlight spot-color fill vertices, `0.0` for regular gray geometry.
+    pub highlight: f32,
 }
 
 impl Vertex {
-    /// Create a vertex from a pixel-space position and a linear RGBA color.
+    /// Create a regular (non-highlight) vertex from a pixel-space position and a linear RGBA color.
     pub fn new(x: f32, y: f32, color: [f32; 4]) -> Self {
-        Vertex { pos: [x, y], color }
+        Vertex {
+            pos: [x, y],
+            color,
+            highlight: 0.0,
+        }
+    }
+
+    /// Create a vertex with an explicit highlight-mask flag (`true` = spot color).
+    pub fn with_highlight(x: f32, y: f32, color: [f32; 4], highlight: bool) -> Self {
+        Vertex {
+            pos: [x, y],
+            color,
+            highlight: if highlight { 1.0 } else { 0.0 },
+        }
     }
 }
 
@@ -68,7 +97,8 @@ struct ResUniform {
 
 /// WGSL source shared by the vertex and fragment stage. The vertex stage maps
 /// y-down pixel coordinates to clip space using the resolution uniform; the
-/// fragment stage passes the vertex color through unchanged.
+/// fragment stage writes the vertex color to `@location(0)` and the explicit
+/// highlight-mask flag (`0.0` or `1.0`) to `@location(1)`.
 const SHADER: &str = r#"
 struct Res {
     size: vec2<f32>,
@@ -78,11 +108,18 @@ struct Res {
 struct VsIn {
     @location(0) position: vec2<f32>,
     @location(1) color: vec4<f32>,
+    @location(2) highlight: f32,
 };
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) color: vec4<f32>,
+    @location(1) highlight: f32,
+};
+
+struct FsOut {
+    @location(0) color: vec4<f32>,
+    @location(1) mask: vec4<f32>,
 };
 
 @vertex
@@ -95,18 +132,21 @@ fn vs_main(in: VsIn) -> VsOut {
     );
     out.clip = vec4<f32>(ndc, 0.0, 1.0);
     out.color = in.color;
+    out.highlight = in.highlight;
     return out;
 }
 
 @fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    return in.color;
+fn fs_main(in: VsOut) -> FsOut {
+    return FsOut(in.color, vec4<f32>(in.highlight, 0.0, 0.0, 1.0));
 }
 "#;
 
 /// Shader for textured image quads: same pixel->clip mapping via the shared
 /// resolution uniform (group 0), plus a texture + sampler (group 1) that the
-/// fragment stage samples with the interpolated uv.
+/// fragment stage samples with the interpolated uv. Images are grayscale, so
+/// opaque image pixels clear the highlight mask while transparent pixels leave
+/// the underlying highlight mask intact via alpha blending.
 const IMAGE_SHADER: &str = r#"
 struct Res {
     size: vec2<f32>,
@@ -125,6 +165,11 @@ struct VsOut {
     @location(0) uv: vec2<f32>,
 };
 
+struct FsOut {
+    @location(0) color: vec4<f32>,
+    @location(1) mask: vec4<f32>,
+};
+
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
     var out: VsOut;
@@ -138,8 +183,9 @@ fn vs_main(in: VsIn) -> VsOut {
 }
 
 @fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    return textureSample(tex, samp, in.uv);
+fn fs_main(in: VsOut) -> FsOut {
+    let c = textureSample(tex, samp, in.uv);
+    return FsOut(c, vec4<f32>(0.0, 0.0, 0.0, c.a));
 }
 "#;
 
@@ -159,8 +205,12 @@ pub struct Renderer {
     shader_bind_group_layout: wgpu::BindGroupLayout,
     shader_pipeline_layout: wgpu::PipelineLayout,
     shader_pipelines: HashMap<ShaderCacheKey, wgpu::RenderPipeline>,
-    /// lazily created canvas copy read by PixelShader passes
+    /// lazily created canvas copy read by PixelShader and Bayer dither passes
     scratch: Option<ScratchTarget>,
+    /// lazily created R8Unorm highlight mask written by geometry passes
+    mask: Option<MaskTarget>,
+    /// GPU post-process dithering pipelines (Bayer fragment + Floyd compute)
+    dither: GpuDither,
 }
 
 impl Renderer {
@@ -209,7 +259,7 @@ impl Renderer {
         });
 
         // One vertex buffer layout matching `Vertex`: vec2 position at offset 0,
-        // vec4 color at offset 8 (24 bytes stride).
+        // vec4 color at offset 8, f32 highlight at offset 24 (28 bytes stride).
         let vertex_buffers = [wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
@@ -223,6 +273,11 @@ impl Renderer {
                     offset: 8,
                     shader_location: 1,
                     format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 24,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32,
                 },
             ],
         }];
@@ -240,11 +295,18 @@ impl Renderer {
                 module: &shader,
                 entry_point: Some("fs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: HIGHLIGHT_MASK_FORMAT,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                ],
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -317,11 +379,18 @@ impl Renderer {
                 module: &image_shader,
                 entry_point: Some("fs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: HIGHLIGHT_MASK_FORMAT,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                ],
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -373,6 +442,16 @@ impl Renderer {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
                 ],
             });
         let shader_pipeline_layout =
@@ -381,6 +460,8 @@ impl Renderer {
                 bind_group_layouts: &[&shader_bind_group_layout],
                 push_constant_ranges: &[],
             });
+
+        let dither = GpuDither::new(device, format);
 
         Renderer {
             target_format: format,
@@ -394,6 +475,8 @@ impl Renderer {
             shader_pipeline_layout,
             shader_pipelines: HashMap::new(),
             scratch: None,
+            mask: None,
+            dither,
         }
     }
 
@@ -403,6 +486,7 @@ impl Renderer {
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         view: &wgpu::TextureView,
+        mask_view: &wgpu::TextureView,
         load: wgpu::LoadOp<wgpu::Color>,
         fills: &[Vertex],
         strokes: &[Vertex],
@@ -425,16 +509,31 @@ impl Renderer {
             })
         });
 
+        let mask_load = match load {
+            wgpu::LoadOp::Clear(_) => wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            wgpu::LoadOp::Load => wgpu::LoadOp::Load,
+        };
+
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("hipparchia-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
+            color_attachments: &[
+                Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: mask_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: mask_load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+            ],
             depth_stencil_attachment: None,
             occlusion_query_set: None,
             timestamp_writes: None,
@@ -496,6 +595,23 @@ impl Renderer {
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_vertex_buffer(0, buf.slice(..));
             pass.draw(0..strokes.len() as u32, 0..1);
+        }
+    }
+
+    fn ensure_mask(&mut self, device: &wgpu::Device, size: (u32, u32)) {
+        let needs_new = self
+            .mask
+            .as_ref()
+            .map(|m| m.size != size)
+            .unwrap_or(true);
+        if needs_new {
+            let texture = create_mask_texture(device, size);
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.mask = Some(MaskTarget {
+                texture,
+                view,
+                size,
+            });
         }
     }
 
@@ -592,14 +708,18 @@ impl Renderer {
             }),
         );
 
+        self.ensure_mask(device, size);
+
         let mut cleared = false;
         for step in &frame.steps {
             match step {
                 RenderStep::Clear(color) => {
+                    let mask_view = &self.mask.as_ref().unwrap().view;
                     self.render_geometry_pass(
                         device,
                         encoder,
                         target_view,
+                        mask_view,
                         wgpu::LoadOp::Clear(*color),
                         &[],
                         &[],
@@ -619,10 +739,12 @@ impl Renderer {
                     } else {
                         wgpu::LoadOp::Load
                     };
+                    let mask_view = &self.mask.as_ref().unwrap().view;
                     self.render_geometry_pass(
                         device,
                         encoder,
                         target_view,
+                        mask_view,
                         load,
                         fills,
                         strokes,
@@ -632,10 +754,12 @@ impl Renderer {
                 }
                 RenderStep::Shader(draw) => {
                     if !cleared {
+                        let mask_view = &self.mask.as_ref().unwrap().view;
                         self.render_geometry_pass(
                             device,
                             encoder,
                             target_view,
+                            mask_view,
                             wgpu::LoadOp::Clear(frame.clear),
                             &[],
                             &[],
@@ -651,6 +775,7 @@ impl Renderer {
                     self.ensure_shader_pipeline(device, draw.key, &draw.wgsl);
 
                     let scratch = self.scratch.as_ref().unwrap();
+                    let mask = self.mask.as_ref().unwrap();
                     encoder.copy_texture_to_texture(
                         wgpu::TexelCopyTextureInfo {
                             texture: target_texture,
@@ -692,6 +817,10 @@ impl Renderer {
                                 binding: 2,
                                 resource: uniform_buf.as_entire_binding(),
                             },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(&mask.view),
+                            },
                         ],
                     });
                     let pipeline = &self.shader_pipelines[&draw.key];
@@ -717,15 +846,36 @@ impl Renderer {
         }
 
         if !cleared {
+            let mask_view = &self.mask.as_ref().unwrap().view;
             self.render_geometry_pass(
                 device,
                 encoder,
                 target_view,
+                mask_view,
                 wgpu::LoadOp::Clear(frame.clear),
                 &[],
                 &[],
                 &[],
                 image_assets,
+            );
+        }
+
+        if let Some((algo, colors)) = frame.dither {
+            self.ensure_scratch(device, size);
+            let scratch = self.scratch.as_ref().unwrap();
+            let mask = self.mask.as_ref().unwrap();
+            self.dither.encode(
+                device,
+                queue,
+                encoder,
+                target_texture,
+                target_view,
+                &scratch.texture,
+                &scratch.view,
+                &mask.view,
+                size,
+                algo,
+                colors,
             );
         }
     }
@@ -755,10 +905,13 @@ impl Renderer {
                 size: [size.0 as f32, size.1 as f32, 0.0, 0.0],
             }),
         );
+        let mask_tex = create_mask_texture(device, size);
+        let mask_view = mask_tex.create_view(&wgpu::TextureViewDescriptor::default());
         self.render_geometry_pass(
             device,
             encoder,
             view,
+            &mask_view,
             wgpu::LoadOp::Clear(clear),
             fills,
             strokes,
@@ -766,4 +919,21 @@ impl Renderer {
             image_assets,
         );
     }
+}
+
+fn create_mask_texture(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("hipparchia-highlight-mask"),
+        size: wgpu::Extent3d {
+            width: size.0.max(1),
+            height: size.1.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: HIGHLIGHT_MASK_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    })
 }

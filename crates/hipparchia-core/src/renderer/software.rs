@@ -47,7 +47,13 @@ fn top_left_bias(ax: i64, ay: i64, bx: i64, by: i64) -> i64 {
     }
 }
 
-fn rasterize_solid_triangles(buf: &mut [u8], width: u32, height: u32, verts: &[Vertex]) {
+fn rasterize_solid_triangles(
+    buf: &mut [u8],
+    mask: &mut [u8],
+    width: u32,
+    height: u32,
+    verts: &[Vertex],
+) {
     let w_i64 = width as i64;
     let h_i64 = height as i64;
     let w_usize = width as usize;
@@ -99,6 +105,8 @@ fn rasterize_solid_triangles(buf: &mut [u8], width: u32, height: u32, verts: &[V
 
         let flat = v0.color == v1.color && v1.color == v2.color;
         let flat_rgba = color_to_rgba8(v0.color);
+        let flat_hl = v0.highlight == v1.highlight && v1.highlight == v2.highlight;
+        let flat_mask = float_to_unorm8(v0.highlight);
         let inv_area = 1.0 / (area as f64);
 
         for py in min_y..max_y {
@@ -110,28 +118,42 @@ fn rasterize_solid_triangles(buf: &mut [u8], width: u32, height: u32, verts: &[V
                 let e1 = edge_fn(x2, y2, x0, y0, cx, cy);
                 let e2 = edge_fn(x0, y0, x1, y1, cx, cy);
                 if ((e0 + bias0) | (e1 + bias1) | (e2 + bias2)) >= 0 {
-                    let dst = (row_off + px as usize) * 4;
-                    if flat {
+                    let pix_idx = row_off + px as usize;
+                    let dst = pix_idx * 4;
+                    if flat && flat_hl {
                         buf[dst..dst + 4].copy_from_slice(&flat_rgba);
+                        mask[pix_idx] = flat_mask;
                     } else {
                         let w0 = (e0 as f64) * inv_area;
                         let w1 = (e1 as f64) * inv_area;
                         let w2 = (e2 as f64) * inv_area;
-                        let c = [
-                            (w0 * v0.color[0] as f64
-                                + w1 * v1.color[0] as f64
-                                + w2 * v2.color[0] as f64) as f32,
-                            (w0 * v0.color[1] as f64
-                                + w1 * v1.color[1] as f64
-                                + w2 * v2.color[1] as f64) as f32,
-                            (w0 * v0.color[2] as f64
-                                + w1 * v1.color[2] as f64
-                                + w2 * v2.color[2] as f64) as f32,
-                            (w0 * v0.color[3] as f64
-                                + w1 * v1.color[3] as f64
-                                + w2 * v2.color[3] as f64) as f32,
-                        ];
-                        buf[dst..dst + 4].copy_from_slice(&color_to_rgba8(c));
+                        if flat {
+                            buf[dst..dst + 4].copy_from_slice(&flat_rgba);
+                        } else {
+                            let c = [
+                                (w0 * v0.color[0] as f64
+                                    + w1 * v1.color[0] as f64
+                                    + w2 * v2.color[0] as f64) as f32,
+                                (w0 * v0.color[1] as f64
+                                    + w1 * v1.color[1] as f64
+                                    + w2 * v2.color[1] as f64) as f32,
+                                (w0 * v0.color[2] as f64
+                                    + w1 * v1.color[2] as f64
+                                    + w2 * v2.color[2] as f64) as f32,
+                                (w0 * v0.color[3] as f64
+                                    + w1 * v1.color[3] as f64
+                                    + w2 * v2.color[3] as f64) as f32,
+                            ];
+                            buf[dst..dst + 4].copy_from_slice(&color_to_rgba8(c));
+                        }
+                        mask[pix_idx] = if flat_hl {
+                            flat_mask
+                        } else {
+                            let hl = (w0 * v0.highlight as f64
+                                + w1 * v1.highlight as f64
+                                + w2 * v2.highlight as f64) as f32;
+                            float_to_unorm8(hl)
+                        };
                     }
                 }
             }
@@ -184,6 +206,7 @@ fn sample_bilinear(img: &Image, u: f64, v: f64) -> [f32; 4] {
 
 fn rasterize_image_triangle(
     buf: &mut [u8],
+    mask: &mut [u8],
     size: (u32, u32),
     pts: [[f32; 2]; 3],
     uvs: [[f64; 2]; 3],
@@ -260,9 +283,11 @@ fn rasterize_image_triangle(
                 let v = w0 * uv0[1] + w1 * uv1[1] + w2 * uv2[1];
                 let src = sample_bilinear(img, u, v);
                 let sa = src[3];
-                let dst = (row_off + px as usize) * 4;
+                let pix_idx = row_off + px as usize;
+                let dst = pix_idx * 4;
                 if sa >= 1.0 {
                     buf[dst..dst + 4].copy_from_slice(&color_to_rgba8(src));
+                    mask[pix_idx] = 0;
                 } else if sa > 0.0 {
                     let inv_sa = 1.0 - sa;
                     let dr = buf[dst] as f32 / 255.0;
@@ -276,13 +301,15 @@ fn rasterize_image_triangle(
                         sa + da * inv_sa,
                     ];
                     buf[dst..dst + 4].copy_from_slice(&color_to_rgba8(blended));
+                    let dm = mask[pix_idx] as f32 / 255.0;
+                    mask[pix_idx] = float_to_unorm8(dm * inv_sa);
                 }
             }
         }
     }
 }
 
-fn fill_clear(buf: &mut [u8], clear: wgpu::Color) {
+fn fill_clear(buf: &mut [u8], mask: &mut [u8], clear: wgpu::Color) {
     let clear_rgba = [
         float_to_unorm8(clear.r as f32),
         float_to_unorm8(clear.g as f32),
@@ -292,10 +319,12 @@ fn fill_clear(buf: &mut [u8], clear: wgpu::Color) {
     for px in buf.as_chunks_mut::<4>().0 {
         *px = clear_rgba;
     }
+    mask.fill(0);
 }
 
 fn rasterize_geometry_batch(
     buf: &mut [u8],
+    mask: &mut [u8],
     size: (u32, u32),
     fills: &[Vertex],
     strokes: &[Vertex],
@@ -303,7 +332,7 @@ fn rasterize_geometry_batch(
     image_assets: &[Image],
 ) {
     let (width, height) = size;
-    rasterize_solid_triangles(buf, width, height, fills);
+    rasterize_solid_triangles(buf, mask, width, height, fills);
 
     for draw in images {
         let Some(img) = image_assets.get(draw.image) else {
@@ -312,6 +341,7 @@ fn rasterize_geometry_batch(
         let c = draw.corners;
         rasterize_image_triangle(
             buf,
+            mask,
             (width, height),
             [c[0], c[1], c[2]],
             [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]],
@@ -319,6 +349,7 @@ fn rasterize_geometry_batch(
         );
         rasterize_image_triangle(
             buf,
+            mask,
             (width, height),
             [c[0], c[2], c[3]],
             [[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
@@ -326,12 +357,14 @@ fn rasterize_geometry_batch(
         );
     }
 
-    rasterize_solid_triangles(buf, width, height, strokes);
+    rasterize_solid_triangles(buf, mask, width, height, strokes);
 }
 
-/// Render an ordered [`FrameCommands`] on the CPU. Pixel shader steps cannot
-/// run in the CPU software fallback, so they leave the canvas unchanged; the
-/// returned boolean is `true` if any shader step was skipped.
+/// Render an ordered [`FrameCommands`] on the CPU, including post-process
+/// dithering (using the explicit highlight mask) if configured on `frame`.
+/// Pixel shader steps cannot run in the CPU software fallback, so they leave
+/// the canvas unchanged; the returned boolean is `true` if any shader step was
+/// skipped.
 pub fn render_frame_to_rgba_cpu(
     size: (u32, u32),
     frame: &FrameCommands,
@@ -340,21 +373,33 @@ pub fn render_frame_to_rgba_cpu(
     let (width, height) = size;
     let pixel_count = (width as usize).saturating_mul(height as usize);
     let mut buf = vec![0u8; pixel_count * 4];
-    fill_clear(&mut buf, frame.clear);
+    let mut mask = vec![0u8; pixel_count];
+    fill_clear(&mut buf, &mut mask, frame.clear);
 
     let mut skipped_shaders = false;
     for step in &frame.steps {
         match step {
-            RenderStep::Clear(color) => fill_clear(&mut buf, *color),
+            RenderStep::Clear(color) => fill_clear(&mut buf, &mut mask, *color),
             RenderStep::Geometry {
                 fills,
                 strokes,
                 images,
-            } => rasterize_geometry_batch(&mut buf, size, fills, strokes, images, image_assets),
+            } => rasterize_geometry_batch(
+                &mut buf,
+                &mut mask,
+                size,
+                fills,
+                strokes,
+                images,
+                image_assets,
+            ),
             RenderStep::Shader(_) => {
                 skipped_shaders = true;
             }
         }
+    }
+    if let Some((algo, colors)) = frame.dither {
+        crate::dither::apply_with_mask(&mut buf, Some(&mask), width, height, algo, colors);
     }
     (buf, skipped_shaders)
 }
@@ -372,15 +417,24 @@ pub fn render_to_rgba_cpu(
     let (width, height) = size;
     let pixel_count = (width as usize).saturating_mul(height as usize);
     let mut buf = vec![0u8; pixel_count * 4];
-    fill_clear(&mut buf, clear);
-    rasterize_geometry_batch(&mut buf, size, fills, strokes, images, image_assets);
+    let mut mask = vec![0u8; pixel_count];
+    fill_clear(&mut buf, &mut mask, clear);
+    rasterize_geometry_batch(
+        &mut buf,
+        &mut mask,
+        size,
+        fills,
+        strokes,
+        images,
+        image_assets,
+    );
     buf
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::renderer::{render_to_rgba, with_test_device, Renderer};
+    use crate::renderer::{render_frame_to_rgba, with_test_device, Renderer};
     use crate::{Context, DitherAlgorithm, HighlightColor};
 
     fn render_both(mut setup_and_draw: impl FnMut(&mut Context)) -> (Vec<u8>, Vec<u8>) {
@@ -390,29 +444,19 @@ mod tests {
             setup_and_draw(&mut h);
             h.apply_pending_size();
             let (cw, ch) = h.canvas();
-            let dither_cfg = h.dither_config();
-            let (clear, fills, strokes, image_draws) = h.take_commands();
-            let renderer = Renderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
+            let frame = h.take_frame_commands();
+            let mut renderer = Renderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
 
-            let mut gpu = render_to_rgba(
+            let gpu = render_frame_to_rgba(
                 device,
                 queue,
-                &renderer,
+                &mut renderer,
                 (cw, ch),
-                clear,
-                &fills,
-                &strokes,
-                &image_draws,
+                &frame,
                 h.images(),
             )
             .expect("GPU render failed");
-            let mut cpu =
-                render_to_rgba_cpu((cw, ch), clear, &fills, &strokes, &image_draws, h.images());
-
-            if let Some((algo, colors)) = dither_cfg {
-                crate::dither::apply(&mut gpu, cw, ch, algo, colors);
-                crate::dither::apply(&mut cpu, cw, ch, algo, colors);
-            }
+            let (cpu, _) = render_frame_to_rgba_cpu((cw, ch), &frame, h.images());
             (gpu, cpu)
         })
     }

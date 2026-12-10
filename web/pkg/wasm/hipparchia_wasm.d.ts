@@ -132,8 +132,8 @@ export class HipparchiaCore {
     register_image(path: string, bytes: Uint8Array | number[]): Uint32Array;
     /**
      * Consume recorded frame geometry, render to tightly packed RGBA8 using
-     * WebGPU (if available) or the CPU raster fallback, apply post-process
-     * dithering if enabled, and return the frame bytes.
+     * WebGPU (if available, including GPU dithering) or the CPU raster
+     * fallback (with CPU dithering), and return the frame bytes.
      */
     render_frame(): Promise<Uint8Array>;
     /**
@@ -315,10 +315,10 @@ export interface InitOutput {
     readonly next_random_seed: () => bigint;
     readonly sin_deg: (a: number) => number;
     readonly tan_deg: (a: number) => number;
-    readonly __wasm_bindgen_func_elem_4376: (a: number, b: number, c: any, d: any) => void;
-    readonly __wasm_bindgen_func_elem_4398: (a: number, b: number, c: number, d: any) => void;
-    readonly __wasm_bindgen_func_elem_3086: (a: number, b: number, c: any) => void;
-    readonly __wasm_bindgen_func_elem_3086_84: (a: number, b: number, c: any) => void;
+    readonly __wasm_bindgen_func_elem_4405: (a: number, b: number, c: any, d: any) => void;
+    readonly __wasm_bindgen_func_elem_4427: (a: number, b: number, c: number, d: any) => void;
+    readonly __wasm_bindgen_func_elem_3113: (a: number, b: number, c: any) => void;
+    readonly __wasm_bindgen_func_elem_3113_84: (a: number, b: number, c: any) => void;
     readonly __wbindgen_export: (a: number, b: number) => number;
     readonly __wbindgen_export2: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_export3: (a: number, b: number, c: number) => void;

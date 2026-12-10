@@ -14,6 +14,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::context::Context;
 
+/// Default policy for issue #1: `draw_shader` leaves highlight pixels unchanged
+/// (preserving their exact spot color and highlight mask). Flip to `false` to
+/// let pixel shaders process highlight pixels into grayscale too.
+pub const PRESERVE_HIGHLIGHTS_IN_SHADER: bool = true;
+
 /// Built-in WGSL helper library automatically available inside every [`PixelShader`].
 pub(crate) const SHADER_LIB_WGSL: &str = include_str!("shader_lib.wgsl");
 
@@ -574,7 +579,8 @@ pub(crate) fn wrap_wgsl(user_source: &str, uniforms: &[(String, UniformValue)]) 
     code.push_str("};\n\n");
     code.push_str("@group(0) @binding(0) var _hp_tex: texture_2d<f32>;\n");
     code.push_str("@group(0) @binding(1) var _hp_samp: sampler;\n");
-    code.push_str("@group(0) @binding(2) var<uniform> u: _HpUniforms;\n\n");
+    code.push_str("@group(0) @binding(2) var<uniform> u: _HpUniforms;\n");
+    code.push_str("@group(0) @binding(3) var _hp_mask: texture_2d<f32>;\n\n");
     code.push_str("fn canvas(uv: vec2f) -> vec4f {\n");
     code.push_str("    return textureSampleLevel(_hp_tex, _hp_samp, uv, 0.0);\n");
     code.push_str("}\n\n");
@@ -610,6 +616,12 @@ pub(crate) fn wrap_wgsl(user_source: &str, uniforms: &[(String, UniformValue)]) 
     let postamble_shade_call_start = code.len();
     code.push_str("    let shaded: vec4f = shade(in.uv, current);\n");
     let postamble_shade_call_end = code.len();
+    if PRESERVE_HIGHLIGHTS_IN_SHADER {
+        code.push_str("    let _hp_pix = vec2<i32>(in.pos.xy);\n");
+        code.push_str("    if (textureLoad(_hp_mask, _hp_pix, 0).r >= 0.5) {\n");
+        code.push_str("        return textureLoad(_hp_tex, _hp_pix, 0);\n");
+        code.push_str("    }\n");
+    }
     code.push_str("    let rgb = clamp(shaded.rgb, vec3f(0.0), vec3f(1.0));\n");
     code.push_str("    let luma = dot(rgb, vec3f(0.299, 0.587, 0.114));\n");
     code.push_str("    let gray = round(luma * 127.0) / 127.0;\n");
@@ -1636,6 +1648,67 @@ fn shade(uv: vec2f, color: vec4f) -> vec4f {
                 .expect("sdf/math helper render");
             for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
                 assert_eq!(px, &[255, 255, 255, 255], "sdf/math invariant failed at pixel {i}");
+            }
+        });
+    }
+
+    #[test]
+    fn gpu_draw_shader_preserves_highlight_pixels_and_mask_through_dither() {
+        use crate::{DitherAlgorithm, HighlightColor};
+
+        let invert = PixelShader::new(
+            "fn shade(uv: vec2f, color: vec4f) -> vec4f { return vec4f(1.0 - color.rgb, 1.0); }",
+        );
+        assert!(invert.is_valid());
+
+        with_test_device(|device, queue| {
+            let mut renderer = Renderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
+
+            for dither_opt in [
+                None,
+                Some((DitherAlgorithm::Bayer, 2)),
+                Some((DitherAlgorithm::Floyd, 2)),
+            ] {
+                let mut h = Context::new(32, 32);
+                h.set_gpu(device.clone(), queue.clone());
+                if let Some((algo, colors)) = dither_opt {
+                    h.dither(algo, colors);
+                }
+                h.frame_count = 1;
+                h.background(0); // black -> inverted by shader to white (255)
+                h.no_stroke();
+                h.highlight(HighlightColor::Blue); // #0000ff -> must stay exact Blue
+                h.rect(8.0, 8.0, 16.0, 16.0);
+                h.draw_shader(&invert);
+                // Gray rect drawn AFTER draw_shader over part of the highlight -> clears mask!
+                h.fill(64);
+                h.rect(18.0, 18.0, 6.0, 6.0);
+
+                let frame = h.take_frame_commands();
+                let rgba =
+                    render_frame_to_rgba(device, queue, &mut renderer, (32, 32), &frame, h.images())
+                        .expect("shader+highlight render failed");
+
+                let px = |x: usize, y: usize| -> &[u8] {
+                    let i = (y * 32 + x) * 4;
+                    &rgba[i..i + 4]
+                };
+                // Background was black -> inverted by shader to white
+                assert_eq!(
+                    px(2, 2),
+                    &[255, 255, 255, 255],
+                    "gray background should be inverted by shader (dither={dither_opt:?})"
+                );
+                // Uncovered highlight pixel (12, 12) stays exact Blue #0000ff
+                assert_eq!(
+                    px(12, 12),
+                    &[0, 0, 255, 255],
+                    "highlight pixel must remain untouched by draw_shader and dither (dither={dither_opt:?})"
+                );
+                // Post-shader gray overlay on (20, 20) cleared mask and is achromatic gray
+                let ov = px(20, 20);
+                assert_eq!(ov[0], ov[1], "post-shader gray overlay must be achromatic");
+                assert_eq!(ov[1], ov[2], "post-shader gray overlay must be achromatic");
             }
         });
     }
