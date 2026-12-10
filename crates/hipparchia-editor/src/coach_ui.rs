@@ -714,7 +714,20 @@ impl CoachPaneState {
     }
 }
 
-/// Renders the first-time opt-in confirmation modal before enabling the local Coach.
+const COACH_MODES_LEGEND: &str = "HINT nudges · EXPLAIN explains · CODE fixes";
+
+fn coach_intro_copy(engine: CoachEngine, has_bundled: bool, endpoint: &str) -> String {
+    if engine == CoachEngine::BuiltIn && has_bundled {
+        return "Runs on this device. Your code stays here.".to_string();
+    }
+    match crate::coach::validate_server_endpoint(endpoint) {
+        Ok(ep) if ep.is_loopback => "Runs on this device. Your code stays here.".to_string(),
+        Ok(ep) => format!("Uses {}. Your code is sent there.", ep.host_key),
+        Err(_) => "Uses your server. Your code is sent there.".to_string(),
+    }
+}
+
+/// Renders the first-time opt-in confirmation modal before enabling the AI Coach.
 pub fn show_coach_opt_in_dialog(
     ctx: &egui::Context,
     state: &mut CoachPaneState,
@@ -750,7 +763,7 @@ pub fn show_coach_opt_in_dialog(
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("[LOCAL AI COACH -- OPT-IN]").color(palette.bg),
+                            RichText::new("[AI COACH -- OPT-IN]").color(palette.bg),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
@@ -769,19 +782,14 @@ pub fn show_coach_opt_in_dialog(
                 });
 
             ui.add_space(6.0);
-            let intro_copy = if state.draft_engine == CoachEngine::BuiltIn && has_bundled {
-                "Hipparchia Coach runs 100% locally on your machine. Your sketch code never leaves this computer."
-            } else {
-                "Connect to a local or remote OpenAI-compatible model server (Ollama, LM Studio, or llama-server). Remote servers require a one-time confirmation per host."
-            };
+            let intro_copy =
+                coach_intro_copy(state.draft_engine, has_bundled, &state.draft_endpoint);
             ui.label(RichText::new(intro_copy).color(palette.fg));
             ui.add_space(4.0);
             ui.label(
-                RichText::new(
-                    "Modes: HINT (default, short nudge + reference link), EXPLAIN (what an error means), CODE (fix verified with rustc before [APPLY]).",
-                )
-                .color(palette.muted)
-                .small(),
+                RichText::new(COACH_MODES_LEGEND)
+                    .color(palette.muted)
+                    .small(),
             );
             ui.add_space(6.0);
             thin_hrule(ui, palette);
@@ -3045,5 +3053,95 @@ mod tests {
         state.cf_access_client_secret = "super-secret-value".to_string();
         let dbg = format!("{state:?}");
         assert!(!dbg.contains("super-secret-value"));
+    }
+
+    #[test]
+    fn opt_in_intro_copy_follows_selected_engine_and_uses_compact_mode_legend() {
+        use crate::theme::{apply_theme, install_embedded_font};
+
+        assert_eq!(
+            coach_intro_copy(CoachEngine::BuiltIn, true, "https://ollama.example.com/v1"),
+            "Runs on this device. Your code stays here."
+        );
+        assert_eq!(
+            coach_intro_copy(CoachEngine::External, true, "http://localhost:11434/v1"),
+            "Runs on this device. Your code stays here."
+        );
+        assert_eq!(
+            coach_intro_copy(CoachEngine::External, false, "http://127.0.0.1:11434/v1"),
+            "Runs on this device. Your code stays here."
+        );
+        assert_eq!(
+            coach_intro_copy(CoachEngine::External, true, "http://[::1]:11434/v1"),
+            "Runs on this device. Your code stays here."
+        );
+        assert_eq!(
+            coach_intro_copy(CoachEngine::External, true, "https://ollama.example.com/v1"),
+            "Uses ollama.example.com. Your code is sent there."
+        );
+        assert_eq!(
+            coach_intro_copy(CoachEngine::External, true, "http://192.168.1.50:11434/v1"),
+            "Uses 192.168.1.50:11434. Your code is sent there."
+        );
+        assert_eq!(
+            coach_intro_copy(CoachEngine::External, true, ""),
+            "Uses your server. Your code is sent there."
+        );
+
+        let ctx = egui::Context::default();
+        install_embedded_font(&ctx);
+        let palette = apply_theme(&ctx, true);
+
+        let mut state = CoachPaneState {
+            opt_in_dialog_open: true,
+            bundled_llama_path: Some(std::path::PathBuf::from("/fake/llama-server")),
+            draft_engine: CoachEngine::BuiltIn,
+            draft_endpoint: "http://localhost:11434/v1".to_string(),
+            ..CoachPaneState::default()
+        };
+
+        let render_dialog = |state: &mut CoachPaneState| -> String {
+            let mut text = String::new();
+            for _ in 0..2 {
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(1000.0, 800.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw_input, |ui| {
+                    let _ = show_coach_opt_in_dialog(ui.ctx(), state, palette);
+                });
+                text = collect_rendered_text(&out.shapes);
+                out.textures_delta.clear();
+            }
+            text
+        };
+
+        let builtin_text = render_dialog(&mut state);
+        assert!(
+            builtin_text.contains("Runs on this device. Your code stays here."),
+            "got: {builtin_text}"
+        );
+        assert!(
+            builtin_text.contains("HINT nudges · EXPLAIN explains · CODE fixes"),
+            "got: {builtin_text}"
+        );
+        assert!(!builtin_text.contains("never leaves"));
+        assert!(!builtin_text.contains("verified with rustc"));
+
+        state.draft_engine = CoachEngine::External;
+        state.draft_endpoint = "https://ollama.example.com/v1".to_string();
+        let remote_text = render_dialog(&mut state);
+        assert!(
+            remote_text.contains("Uses ollama.example.com. Your code is sent there."),
+            "got: {remote_text}"
+        );
+        assert!(
+            remote_text.contains("HINT nudges · EXPLAIN explains · CODE fixes"),
+            "got: {remote_text}"
+        );
+        assert!(!remote_text.contains("Runs on this device. Your code stays here."));
     }
 }
