@@ -22,14 +22,18 @@ import {
   buildCodeFixCandidates,
   buildCustomWebLlmModelRecords,
   buildWebLlmAppConfig,
+  COACH_FREQUENCY_PENALTY,
   COACH_MODES_LEGEND,
+  COACH_SHARED_INTRO,
   COACH_WEB_MODELS,
   coachIntroCopy,
   computeLineDiff,
   defaultCoachModel,
+  detectStreamingRepeat,
   estimateTokens,
   FakeCoachBackend,
   findCoachModel,
+  findFirstClosedCodeBlockEnd,
   RETIRED_COACH_WEB_MODELS,
   resolveInitialCoachModel,
   formatCoachError,
@@ -44,6 +48,7 @@ import {
   isLoopbackHostname,
   isThinkingCapableModel,
   isWebLlmRuntimeLoaded,
+  modeExampleReply,
   modeSystemInstruction,
   parseAiPolicy,
   parseCoachMarkdown,
@@ -709,7 +714,8 @@ test("coach prompt assembly includes API card, mode instructions, diagnostics, a
     diagnostics: [rectDiag],
     focusedDiagnostic: rectDiag,
   });
-  assert.ok(hintPrompt.systemPrompt.includes("Do NOT provide the full fixed sketch"));
+  assert.ok(hintPrompt.systemPrompt.includes("Do not write the fixed line or a code block"));
+  assert.ok(hintPrompt.exampleIncluded);
 });
 
 test("BM25 reference retrieval picks the right page for known errors", () => {
@@ -1206,9 +1212,9 @@ test("formatCoachError maps raw engine errors to short plain messages while keep
 });
 
 test("EXPLAIN mode forbids code blocks and strips fenced code blocks while keeping prose and inline identifiers", () => {
-  const instr = modeSystemInstruction("explain");
-  assert.ok(instr.includes("plain prose only"));
-  assert.ok(instr.includes("Do NOT include any fenced code blocks"));
+  const instr = modeSystemInstruction("explain", true);
+  assert.ok(instr.includes("plain prose"));
+  assert.ok(instr.includes("No code blocks"));
 
   const mixed = [
     "In Hipparchia, `rect()` expects `f32` arguments instead of integers. Here's the corrected line:",
@@ -1992,8 +1998,8 @@ test("ASK mode labels typed questions as [ASK] and states 0-error build status f
   });
   assert.ok(prompt.systemPrompt.includes("Mode: ASK"));
   assert.ok(
-    prompt.systemPrompt.includes("at face value") &&
-      prompt.systemPrompt.includes("nothing needs fixing"),
+    prompt.systemPrompt.includes("Trust their description of what they see on the canvas") &&
+      prompt.systemPrompt.includes("do not look for one"),
   );
   assert.ok(
     prompt.userPrompt.toLowerCase().includes("the sketch compiles and runs with no errors"),
@@ -2003,9 +2009,9 @@ test("ASK mode labels typed questions as [ASK] and states 0-error build status f
 });
 
 test("HINT mode forbids and strips multi-line code blocks while allowing at most one concise snippet", () => {
-  const instr = modeSystemInstruction("hint");
-  assert.ok(instr.includes("Do NOT provide the full fixed sketch"));
-  assert.ok(instr.includes("multi-line code blocks"));
+  const instr = modeSystemInstruction("hint", true);
+  assert.ok(instr.includes("Do not write the fixed line or a code block"));
+  assert.ok(instr.includes("Give one short hint"));
 
   const fullDump = [
     "Check the order of calls. Here is the updated sketch:",
@@ -2527,76 +2533,507 @@ test("WebLlmCoachBackend registers self-hosted Gemma 4 models via appConfig, set
   let cachedCheckAppConfig = null;
   let deletedAppConfig = null;
 
-  setWebLlmImporterForTest(async () => ({
-    prebuiltAppConfig: prebuiltStub,
-    async CreateMLCEngine(_modelId, opts, chatOpts) {
-      capturedInitOpts = opts;
-      capturedChatOpts = chatOpts;
-      opts?.initProgressCallback?.({ progress: 1, text: "ready" });
-      return {
-        chat: {
-          completions: {
-            async create(req) {
-              capturedReq = req;
-              return (async function* () {
-                yield { choices: [{ delta: { content: "Use f32 literals." } }] };
-              })();
+    let gemma4StreamMode = "hint";
+    let gemma4CodeChunksYielded = 0;
+
+    setWebLlmImporterForTest(async () => ({
+      prebuiltAppConfig: prebuiltStub,
+      async CreateMLCEngine(_modelId, opts, chatOpts) {
+        capturedInitOpts = opts;
+        capturedChatOpts = chatOpts;
+        opts?.initProgressCallback?.({ progress: 1, text: "ready" });
+        return {
+          chat: {
+            completions: {
+              async create(req) {
+                capturedReq = req;
+                if (gemma4StreamMode === "code") {
+                  const chunks = [
+                    "Changed `40` to `40.0`.\n```rust\n",
+                    "circle(64.0, 64.0, 40.0);\n```\n",
+                    "Trailing chatter after closing fence\n",
+                  ];
+                  return (async function* () {
+                    for (const content of chunks) {
+                      gemma4CodeChunksYielded += 1;
+                      yield { choices: [{ delta: { content } }] };
+                    }
+                  })();
+                }
+                return (async function* () {
+                  yield { choices: [{ delta: { content: "Use f32 literals." } }] };
+                })();
+              },
             },
           },
+          interruptGenerate() {},
+          async unload() {},
+        };
+      },
+      async hasModelInCache(_modelId, appConfig) {
+        cachedCheckAppConfig = appConfig;
+        return true;
+      },
+      async deleteModelAllInfoInCache(_modelId, appConfig) {
+        deletedAppConfig = appConfig;
+      },
+    }));
+
+    try {
+      const backend = new WebLlmCoachBackend({ selfHostedBaseUrl: baseUrl });
+      assert.equal(await backend.hasModelCached(e4b.id), false, "no lazy load before opt-in");
+      assert.equal(isWebLlmRuntimeLoaded(), false);
+
+      await backend.loadModel(e4b.id, () => {});
+      assert.equal(capturedChatOpts?.context_window_size, 8192);
+      assert.ok(
+        capturedInitOpts?.appConfig?.model_list.some((r) => r.model_id === e4b.id),
+        "appConfig includes custom Gemma 4 E4B record",
+      );
+
+      assert.equal(await backend.hasModelCached(e4b.id), true);
+      assert.ok(cachedCheckAppConfig?.model_list.some((r) => r.model_id === e4b.id));
+
+      const prompt = assembleCoachPrompt({
+        mode: "hint",
+        question: "",
+        sketchSource: "fn draw() { circle(64, 64, 40); }",
+        diagnostics: [],
+        focusedDiagnostic: null,
+        contextWindow: 8192,
+      });
+      const reply = await backend.streamChat({
+        modelId: e4b.id,
+        prompt,
+        signal: new AbortController().signal,
+        onDelta: () => {},
+      });
+      assert.equal(reply, "Use f32 literals.");
+      assert.equal(
+        capturedReq?.extra_body,
+        undefined,
+        "Gemma 4 uses non-thinking gemma4_instruction without Qwen <think> prefix",
+      );
+      assert.equal(
+        capturedReq?.frequency_penalty,
+        COACH_FREQUENCY_PENALTY,
+        "custom Gemma 4 WebLLM entry sends frequency_penalty",
+      );
+
+      gemma4StreamMode = "code";
+      const codePrompt = assembleCoachPrompt({
+        mode: "code",
+        question: "",
+        sketchSource: "fn draw() { circle(64.0, 64.0, 40); }",
+        diagnostics: [
+          {
+            severity: "error",
+            code: "E0308",
+            message: "mismatched types",
+            rendered: "error[E0308]",
+            line: 1,
+            col: 28,
+            colEnd: 30,
+          },
+        ],
+        focusedDiagnostic: null,
+        contextWindow: 8192,
+      });
+      const codeReply = await backend.streamChat({
+        modelId: e4b.id,
+        prompt: codePrompt,
+        signal: new AbortController().signal,
+        onDelta: () => {},
+      });
+      assert.equal(
+        codeReply.trimEnd(),
+        "Changed `40` to `40.0`.\n```rust\ncircle(64.0, 64.0, 40.0);\n```",
+        "custom Gemma 4 WebLLM entry stops after first closed CODE fence",
+      );
+      assert.equal(gemma4CodeChunksYielded, 2);
+
+      await backend.removeModel(e4b.id);
+      assert.ok(deletedAppConfig?.model_list.some((r) => r.model_id === e4b.id));
+      assert.equal(isWebLlmRuntimeLoaded(), false);
+    } finally {
+      resetWebLlmRuntimeStateForTest();
+    }
+});
+
+test("prompt variants isolate no-error rules, format multi-line errors, and drop examples before sketch on tight budgets", () => {
+  assert.ok(COACH_SHARED_INTRO.includes("complete beginner"));
+  assert.ok(!COACH_SHARED_INTRO.toLowerCase().includes("nothing needs fixing"));
+  assert.ok(!COACH_SHARED_INTRO.toLowerCase().includes("do not invent"));
+
+  const cleanSketch = [
+    "use hipparchia::prelude::*;",
+    "fn draw() {",
+    "    background(20);",
+    "    circle(64.0, 64.0, 30.0);",
+    "}",
+    "sketch!(fn draw);",
+  ].join("\n");
+
+  const codeClean = assembleCoachPrompt({
+    mode: "code",
+    question: "",
+    sketchSource: cleanSketch,
+    diagnostics: [],
+    focusedDiagnostic: null,
+  });
+  assert.equal(codeClean.mode, "code");
+  assert.ok(codeClean.systemPrompt.includes("Nothing to fix - the sketch compiles and runs."));
+  assert.ok(codeClean.userPrompt.includes("The sketch compiles and runs with no errors."));
+  assert.equal(codeClean.exampleIncluded, true);
+  assert.ok(codeClean.systemPrompt.includes(modeExampleReply("code", false, false)));
+
+  const hintClean = assembleCoachPrompt({
+    mode: "hint",
+    question: "",
+    sketchSource: cleanSketch,
+    diagnostics: [],
+    focusedDiagnostic: null,
+  });
+  assert.ok(hintClean.systemPrompt.includes("an experiment, not a fix"));
+  assert.equal(hintClean.exampleIncluded, true);
+
+  const hintCleanQuestion = assembleCoachPrompt({
+    mode: "hint",
+    question: "How do I change the circle color?",
+    sketchSource: cleanSketch,
+    diagnostics: [],
+    focusedDiagnostic: null,
+  });
+  assert.ok(hintCleanQuestion.systemPrompt.includes("Give one short hint (1-3 sentences) answering their question"));
+  assert.ok(hintCleanQuestion.userPrompt.includes("Question: How do I change the circle color?"));
+
+  // Multi-line diagnostics list all error line numbers in the task line
+  const d1 = {
+    severity: "error",
+    code: "E0308",
+    message: "mismatched types",
+    rendered: "error[E0308]: expected f32",
+    line: 4,
+    col: 12,
+    colEnd: 14,
+  };
+  const d2 = {
+    severity: "error",
+    code: "E0308",
+    message: "mismatched types",
+    rendered: "error[E0308]: expected f32",
+    line: 5,
+    col: 12,
+    colEnd: 14,
+  };
+  const multiErr = assembleCoachPrompt({
+    mode: "code",
+    question: "",
+    sketchSource: cleanSketch,
+    diagnostics: [d1, d2],
+    focusedDiagnostic: d1,
+  });
+  assert.ok(multiErr.userPrompt.includes("There are errors on lines 4, 5."));
+  assert.ok(!multiErr.systemPrompt.includes("Nothing to fix"));
+
+  // Tight 4K context budget drops the example BEFORE trimming the sketch
+  const largeSketch = [
+    "use hipparchia::prelude::*;",
+    "fn draw() {",
+    ...Array.from({ length: 112 }, (_, i) => `    circle(${i}.0, 64.0, 12.0); // marker_${i}`),
+    "}",
+    "sketch!(fn draw);",
+  ].join("\n");
+  const fullPrompt = assembleCoachPrompt({
+    mode: "explain",
+    question: "",
+    sketchSource: largeSketch,
+    diagnostics: [],
+    focusedDiagnostic: null,
+    contextWindow: 8192,
+  });
+  assert.equal(fullPrompt.exampleIncluded, true);
+  assert.equal(fullPrompt.sketchTrimmed, false);
+
+  const tightPrompt = assembleCoachPrompt({
+    mode: "explain",
+    question: "",
+    sketchSource: largeSketch,
+    diagnostics: [],
+    focusedDiagnostic: null,
+    contextWindow: 4096,
+  });
+  assert.equal(tightPrompt.exampleIncluded, false, "example should be dropped first when 4K budget is tight");
+  assert.equal(tightPrompt.sketchTrimmed, false, "sketch should remain intact once example is dropped");
+  assert.ok(tightPrompt.userPrompt.includes("marker_0"));
+  assert.ok(tightPrompt.userPrompt.includes("marker_111"));
+});
+
+test("enhanced buildCodeFixCandidates handles sketch! append, single-line signatures, multi-line replacements, and numbered lines", () => {
+  const missingMacro = [
+    "use hipparchia::prelude::*;",
+    "",
+    "fn draw() {",
+    "    circle(64.0, 64.0, 30.0);",
+    "}",
+  ].join("\n");
+  const macroReply = "Added sketch! so Hipparchia runs draw().\n```rust\nsketch!(fn draw);\n```";
+  const macroCands = buildCodeFixCandidates(macroReply, {
+    originalSource: missingMacro,
+    errorLine: 1,
+  });
+  assert.ok(
+    macroCands.some((c) => c.includes("fn draw() {") && c.trimEnd().endsWith("sketch!(fn draw);")),
+    "sketch!(...) snippet should append to the end of the sketch",
+  );
+
+  const mutSigSketch = [
+    "use hipparchia::prelude::*;",
+    "struct Ball { x: f32 }",
+    "impl Ball {",
+    "    fn draw(&self) {",
+    "        self.x += 1.0;",
+    "    }",
+    "}",
+    "sketch!(Ball);",
+  ].join("\n");
+  const sigReply = "Changed &self to &mut self.\n```rust\nfn draw(&mut self) {\n```";
+  const sigCands = buildCodeFixCandidates(sigReply, {
+    originalSource: mutSigSketch,
+    errorLine: 5,
+  });
+  assert.ok(
+    sigCands.some((c) => c.includes("    fn draw(&mut self) {\n        self.x += 1.0;")),
+    "single-line signature snippet should replace matching fn signature line",
+  );
+
+  const loopSketch = [
+    "use hipparchia::prelude::*;",
+    "struct Model { balls: Vec<f32> }",
+    "impl Model {",
+    "    fn draw(&mut self) {",
+    "        for b in self.balls {",
+    "            circle(b, 64.0, 10.0);",
+    "        }",
+    "    }",
+    "}",
+    "sketch!(Model);",
+  ].join("\n");
+  const numberedReply = "Borrow self.balls instead of moving it.\n```rust\n5 | for b in &self.balls {\n6 |     circle(*b, 64.0, 10.0);\n```";
+  const numberedCands = buildCodeFixCandidates(numberedReply, {
+    originalSource: loopSketch,
+    errorLine: 5,
+  });
+  assert.ok(
+    numberedCands.some(
+      (c) => c.includes("        for b in &self.balls {") && c.includes("circle(*b, 64.0, 10.0);"),
+    ),
+    "numbered multi-line snippet should splice over the error line range",
+  );
+});
+
+test("detectStreamingRepeat and findFirstClosedCodeBlockEnd catch paragraph loops, code block loops, and intra-paragraph sentence loops", () => {
+  // 1. Numbered-list + code-block loop (matches user-report-code-loop.png)
+  const numberedLoop = [
+    "6. In `setup`, replace `drops.push(Drop::new(x, y, speed));` with:",
+    "```rust",
+    "drops.push(Drop::new(x, y, speed));",
+    "```",
+    "",
+    "7. In `setup`, replace `drops.push(Drop::new(x, y, speed));` with:",
+    "```rust",
+    "drops.push(Drop::new(x, y, speed));",
+    "```",
+  ].join("\n");
+  const loopCut = detectStreamingRepeat(numberedLoop);
+  assert.ok(loopCut !== null);
+  const kept = numberedLoop.slice(0, loopCut).trimEnd();
+  assert.ok(kept.includes("6. In `setup`"));
+  assert.ok(!kept.includes("7. In `setup`"));
+
+  // 2. Repeated fenced code block
+  const repeatedBlock = [
+    "Changed `40` to `40.0`.",
+    "```rust",
+    "circle(64.0, 64.0, 40.0);",
+    "```",
+    "",
+    "Here it is again:",
+    "```rust",
+    "circle(64.0, 64.0, 40.0);",
+    "```",
+  ].join("\n");
+  const blockCut = detectStreamingRepeat(repeatedBlock);
+  assert.ok(blockCut !== null);
+  assert.ok(repeatedBlock.slice(0, blockCut).includes("Changed `40` to `40.0`."));
+
+  // 3. Intra-paragraph repeated sentences (>= 40 chars)
+  const sentenceLoop =
+    "Check line 5 where `circle()` is called. " +
+    "The first argument needs to be a decimal number (`f32`) rather than a whole number. " +
+    "The first argument needs to be a decimal number (`f32`) rather than a whole number.";
+  const sentCut = detectStreamingRepeat(sentenceLoop);
+  assert.ok(sentCut !== null);
+  const sentKept = sentenceLoop.slice(0, sentCut);
+  assert.equal(
+    sentKept.split("The first argument needs to be a decimal number").length - 1,
+    1,
+  );
+
+  // 4. Normal reply is untouched
+  const normal = "Changed `40` to `40.0`, because `circle()` takes decimal numbers.\n```rust\ncircle(64.0, 64.0, 40.0);\n```";
+  assert.equal(detectStreamingRepeat(normal), null);
+
+  // 5. findFirstClosedCodeBlockEnd detects closed fence cleanly
+  const openOnly = "Fix:\n```rust\ncircle(64.0, 64.0, 40.0);\n";
+  assert.equal(findFirstClosedCodeBlockEnd(openOnly, false), null);
+  const closedWithTrailing = "Fix:\n```rust\ncircle(64.0, 64.0, 40.0);\n```\nExtra chatter";
+  const endIdx = findFirstClosedCodeBlockEnd(closedWithTrailing, false);
+  assert.ok(endIdx !== null);
+  assert.equal(
+    closedWithTrailing.slice(0, endIdx).trimEnd(),
+    "Fix:\n```rust\ncircle(64.0, 64.0, 40.0);\n```",
+  );
+  // EOF fence without trailing newline is detected only when atEof=true
+  const closedEof = "Fix:\n```rust\ncircle(64.0, 64.0, 40.0);\n```";
+  assert.equal(findFirstClosedCodeBlockEnd(closedEof, false), null);
+  assert.equal(findFirstClosedCodeBlockEnd(closedEof, true), closedEof.length);
+});
+
+test("WebLlmCoachBackend and RemoteCoachBackend send frequency_penalty and stop early on CODE closed fence or repeat loop", async () => {
+  // 1. WebLlmCoachBackend: frequency_penalty + CODE first-closed-fence stop
+  let capturedWebLlmReq = null;
+  let webLlmChunksYielded = 0;
+  resetWebLlmRuntimeStateForTest();
+  setCoachWorkerFactoryForTest(null);
+  setWebLlmImporterForTest(async () => ({
+    CreateMLCEngine: async () => ({
+      chat: {
+        completions: {
+          create: async (req) => {
+            capturedWebLlmReq = req;
+            const chunks = [
+              "Changed `40` to `40.0`.\n```rust\n",
+              "circle(64.0, 64.0, 40.0);\n```\n",
+              "Trailing loop line 1\n",
+              "Trailing loop line 2\n",
+            ];
+            return {
+              async *[Symbol.asyncIterator]() {
+                for (const content of chunks) {
+                  webLlmChunksYielded += 1;
+                  yield { choices: [{ delta: { content } }] };
+                }
+              },
+            };
+          },
         },
-        interruptGenerate() {},
-        async unload() {},
-      };
-    },
-    async hasModelInCache(_modelId, appConfig) {
-      cachedCheckAppConfig = appConfig;
-      return true;
-    },
-    async deleteModelAllInfoInCache(_modelId, appConfig) {
-      deletedAppConfig = appConfig;
-    },
+      },
+      interruptGenerate: () => {},
+      unload: async () => {},
+    }),
   }));
 
   try {
-    const backend = new WebLlmCoachBackend({ selfHostedBaseUrl: baseUrl });
-    assert.equal(await backend.hasModelCached(e4b.id), false, "no lazy load before opt-in");
-    assert.equal(isWebLlmRuntimeLoaded(), false);
-
-    await backend.loadModel(e4b.id, () => {});
-    assert.equal(capturedChatOpts?.context_window_size, 8192);
-    assert.ok(
-      capturedInitOpts?.appConfig?.model_list.some((r) => r.model_id === e4b.id),
-      "appConfig includes custom Gemma 4 E4B record",
-    );
-
-    assert.equal(await backend.hasModelCached(e4b.id), true);
-    assert.ok(cachedCheckAppConfig?.model_list.some((r) => r.model_id === e4b.id));
-
-    const prompt = assembleCoachPrompt({
-      mode: "hint",
+    const webBackend = new WebLlmCoachBackend();
+    const modelId = defaultCoachModel().id;
+    await webBackend.loadModel(modelId, () => {});
+    const codePrompt = assembleCoachPrompt({
+      mode: "code",
       question: "",
-      sketchSource: "fn draw() { circle(64, 64, 40); }",
-      diagnostics: [],
+      sketchSource: "fn draw() { circle(64.0, 64.0, 40); }",
+      diagnostics: [
+        {
+          severity: "error",
+          code: "E0308",
+          message: "mismatched types",
+          rendered: "error[E0308]",
+          line: 1,
+          col: 28,
+          colEnd: 30,
+        },
+      ],
       focusedDiagnostic: null,
-      contextWindow: 8192,
     });
-    const reply = await backend.streamChat({
-      modelId: e4b.id,
-      prompt,
+    const out = await webBackend.streamChat({
+      modelId,
+      prompt: codePrompt,
       signal: new AbortController().signal,
       onDelta: () => {},
     });
-    assert.equal(reply, "Use f32 literals.");
-    assert.equal(
-      capturedReq?.extra_body,
-      undefined,
-      "Gemma 4 uses non-thinking gemma4_instruction without Qwen <think> prefix",
-    );
-
-    await backend.removeModel(e4b.id);
-    assert.ok(deletedAppConfig?.model_list.some((r) => r.model_id === e4b.id));
-    assert.equal(isWebLlmRuntimeLoaded(), false);
+    assert.equal(capturedWebLlmReq?.frequency_penalty, COACH_FREQUENCY_PENALTY);
+    assert.equal(out.trimEnd(), "Changed `40` to `40.0`.\n```rust\ncircle(64.0, 64.0, 40.0);\n```");
+    assert.equal(webLlmChunksYielded, 2, "WebLLM should stop iterating immediately after closing fence");
   } finally {
+    setWebLlmImporterForTest(null);
     resetWebLlmRuntimeStateForTest();
   }
+
+  // 2. RemoteCoachBackend: frequency_penalty + repeat-loop early abort
+  let capturedRemoteBody = null;
+  let remoteAborted = false;
+  const fakeFetch = async (url, init) => {
+    if (String(url).endsWith("/models")) {
+      return new Response(JSON.stringify({ data: [{ id: "qwen3.5:4b" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    capturedRemoteBody = JSON.parse(String(init.body));
+    const signal = init.signal;
+    const sseChunks = [
+      'data: {"choices":[{"delta":{"content":"6. In `setup`, replace `drops.push(Drop::new(x, y, speed));` with:\\n```rust\\ndrops.push(Drop::new(x, y, speed));\\n```\\n\\n"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"7. In `setup`, replace `drops.push(Drop::new(x, y, speed));` with:\\n```rust\\ndrops.push(Drop::new(x, y, speed));\\n```\\n\\n"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"8. Should never be read"}}]}\n\n',
+      "data: [DONE]\n\n",
+    ];
+    let idx = 0;
+    const enc = new TextEncoder();
+    const body = new ReadableStream({
+      pull(controller) {
+        if (signal?.aborted) {
+          remoteAborted = true;
+          controller.close();
+          return;
+        }
+        if (idx >= sseChunks.length) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(enc.encode(sseChunks[idx++]));
+      },
+      cancel() {
+        remoteAborted = true;
+      },
+    });
+    return new Response(body, {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  };
+
+  const remote = new RemoteCoachBackend({
+    endpoint: "http://127.0.0.1:11434/v1",
+    trustedHosts: new Set(["127.0.0.1:11434"]),
+    fetchFn: fakeFetch,
+    pageLocation: { protocol: "http:", hostname: "localhost" },
+  });
+  await remote.loadModel("qwen3.5:4b", () => {});
+  const explainPrompt = assembleCoachPrompt({
+    mode: "explain",
+    question: "",
+    sketchSource: "fn draw() {}",
+    diagnostics: [],
+    focusedDiagnostic: null,
+  });
+  const remoteOut = await remote.streamChat({
+    modelId: "qwen3.5:4b",
+    prompt: explainPrompt,
+    signal: new AbortController().signal,
+    onDelta: () => {},
+  });
+  assert.equal(capturedRemoteBody?.frequency_penalty, COACH_FREQUENCY_PENALTY);
+  assert.ok(remoteAborted, "RemoteCoachBackend should abort/cancel stream when repeat loop triggers");
+  assert.ok(remoteOut.includes("6. In `setup`, replace"));
+  assert.ok(!remoteOut.includes("7. In `setup`, replace"));
 });

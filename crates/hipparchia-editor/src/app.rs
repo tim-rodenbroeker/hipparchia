@@ -1518,7 +1518,7 @@ impl EditorApp {
                     if let Some(turn) = self.coach.active_turn_mut() {
                         turn.streaming = false;
                         turn.verifying_code = false;
-                        if turn.raw_response.is_empty() {
+                        if !full_text.is_empty() {
                             turn.raw_response = full_text;
                         }
                         if turn.mode == CoachMode::Code {

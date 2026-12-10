@@ -37,6 +37,13 @@ pub const DEFAULT_COACH_CONTEXT_WINDOW: usize = 8192;
 /// Overhead reserved for chat-template role tags and separators.
 pub const CHAT_FRAMING_OVERHEAD_TOKENS: usize = 64;
 
+/// Mild output-only frequency penalty sent to local and remote chat-completion
+/// engines to discourage degenerate repetition loops without harming Rust syntax.
+pub const COACH_FREQUENCY_PENALTY: f32 = 0.05;
+
+/// Shared Coach system intro prepended before the active mode instruction.
+pub const COACH_SHARED_INTRO: &str = "You are Coach, a friendly helper inside the Hipparchia editor. Hipparchia is a small Rust creative-coding library, similar to Processing. The person you help is a complete beginner to programming. Keep answers short (about 120 words at most unless they ask for more), plain and kind, and explain any programming word you use. Use only functions from the API card; Hipparchia names use snake_case (stroke_weight, not strokeWeight). Shaders are WGSL, not GLSL. If you are not sure, say so instead of guessing.";
+
 /// Interaction modes in the Coach panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CoachMode {
@@ -65,18 +72,79 @@ impl CoachMode {
     }
 
     pub const fn system_instruction(self) -> &'static str {
-        match self {
-            Self::Hint => {
-                "Mode: HINT. Give a concise, beginner-friendly nudge in 2-4 sentences pointing the learner toward the cause and the relevant Hipparchia function or concept. Include the exact reference page URL from the provided Hipparchia Reference snippets. Do NOT provide the full fixed sketch, multi-line code blocks, or complete solution code (keep at most a single one-line snippet)."
+        self.system_instruction_for(true, false)
+    }
+
+    /// Returns the mode-specific system instruction tailored to whether the sketch
+    /// currently has errors and whether the user asked a specific question.
+    pub const fn system_instruction_for(self, has_errors: bool, has_question: bool) -> &'static str {
+        match (self, has_errors, has_question) {
+            (Self::Hint, true, _) => {
+                "Mode: HINT. Give one short hint so they can fix it themselves: say what is wrong, where to look, and name the right Hipparchia function, enum variant, or Rust term inline (for example `sketch!`, `add_thing`, or `RectMode::Center`), in 1-3 sentences. Cover every error in the diagnostics. Do not write the fixed line or a code block. End with the reference link for the function involved from the Hipparchia Reference pages below."
             }
-            Self::Explain => {
-                "Mode: EXPLAIN. Answer in plain prose only: explain in beginner-friendly terms what the compiler error or Hipparchia concept means and why it happens, grounded in the Hipparchia API card and reference snippets below. Mention the relevant Hipparchia reference link. Do NOT include any fenced code blocks or rewritten sketch code (short inline identifier names in backticks are fine)."
+            (Self::Hint, false, false) => {
+                "Mode: HINT. The sketch works, so do not invent bugs. Say that it works in one sentence, then suggest one small, optional thing they could try next with this sketch (an experiment, not a fix), ending with its reference link from the Hipparchia Reference pages below."
             }
-            Self::Code => {
-                "Mode: CODE. Fix ONLY the broken line(s) using real Hipparchia APIs from the API card below. Reply with one short sentence stating what changed, then put ONLY the corrected line(s) (or corrected function) inside a single fenced ```rust ... ``` code block on its own lines. Do NOT repeat unchanged parts of the sketch or invent extra structs."
+            (Self::Hint, false, true) => {
+                "Mode: HINT. The sketch compiles with no errors, so do not invent compiler bugs. Give one short hint (1-3 sentences) answering their question and naming the right Hipparchia function or Rust idea inline so they can make the change themselves. Do not write a code block. End with the relevant reference link from the Hipparchia Reference pages below."
             }
-            Self::Ask => {
-                "Mode: ASK. Answer the user's message directly and concisely, grounded in the Hipparchia API card, reference snippets, and current sketch below. Take the user's description of the visual output at face value. If the sketch compiles and runs with no errors and the user is not reporting a problem, confirm plainly that nothing needs fixing and do NOT invent bugs or suggest unsolicited rewrites. Mention relevant Hipparchia reference links when helpful."
+            (Self::Explain, true, _) => {
+                "Mode: EXPLAIN. Explain what the error(s) mean and why they happen, in 2-4 short sentences of plain prose. Name the exact Hipparchia function, enum variant, or Rust term inline (like `circle`, `f32`, or `&mut self`) and explain it in plain words. No code blocks. End with the reference link for the function involved from the Hipparchia Reference pages below."
+            }
+            (Self::Explain, false, false) => {
+                "Mode: EXPLAIN. The sketch works, so do not invent bugs. Explain how it works in up to 5 short sentences of plain prose: what `setup()` prepares, what `draw()` does each frame, and what makes it move or change. No code blocks."
+            }
+            (Self::Explain, false, true) => {
+                "Mode: EXPLAIN. The sketch compiles with no errors, so do not invent compiler bugs. Answer their question in 2-4 short sentences of plain prose, naming the relevant Hipparchia function or concept inline and explaining it in plain words. No code blocks. End with the relevant reference link from the Hipparchia Reference pages below."
+            }
+            (Self::Code, true, _) => {
+                "Mode: CODE. Fix every error with the smallest possible change. Reply with one sentence saying what you changed and why, then one ```rust code block containing only the changed line(s), exactly as they should appear in the sketch (if multiple lines change, show the smallest block or function that contains all the changes). Say nothing after the closing ```."
+            }
+            (Self::Code, false, false) => {
+                "Mode: CODE. The sketch works, so there is nothing to fix. Reply with only: Nothing to fix - the sketch compiles and runs."
+            }
+            (Self::Code, false, true) => {
+                "Mode: CODE. The sketch compiles with no errors. Make the change or fix their question asks for: reply with one sentence saying what you changed and why, then one ```rust code block containing only the changed line(s) or updated function (combine all changes into that one code block), and say nothing after the closing ```."
+            }
+            (Self::Ask, _, _) => {
+                "Mode: ASK. Answer their question about the sketch directly. Trust their description of what they see on the canvas. If they are not reporting a problem, do not look for one and say plainly that nothing needs fixing. Show code only when they ask for it or it is clearly the best answer, and keep it to the lines that matter. Add a reference link from the Hipparchia Reference pages below when it helps."
+            }
+        }
+    }
+
+    /// Returns one short example reply for this mode variant (dropped before trimming
+    /// the sketch when the context budget is tight).
+    pub const fn example_reply_for(self, has_errors: bool, has_question: bool) -> &'static str {
+        match (self, has_errors, has_question) {
+            (Self::Hint, true, _) => {
+                "Example reply (for a different error):\nOn line 32, `circle()` expects decimal numbers (`f32`) like `40.0`, while `40` is a whole number. Change the whole-number arguments to decimals.\nReference: https://timrodenbroeker.github.io/hipparchia/reference/circle/"
+            }
+            (Self::Hint, false, false) => {
+                "Example reply:\nYour sketch compiles and runs with no errors. As an optional experiment, you could try adding an outline with `stroke()` to see how it changes the look.\nReference: https://timrodenbroeker.github.io/hipparchia/reference/stroke/"
+            }
+            (Self::Hint, false, true) => {
+                "Example reply (for a different question):\nLook at `fill()` on line 12: Hipparchia uses a single gray level (`0` to `127`) instead of RGB. Try passing one whole number like `100`.\nReference: https://timrodenbroeker.github.io/hipparchia/reference/fill/"
+            }
+            (Self::Explain, true, _) => {
+                "Example reply (for a different error):\nRust treats whole numbers like `40` and decimal numbers (`f32`) like `40.0` as different kinds of values. Processing accepts whole numbers here, but Rust asks you to write a decimal point when `circle()` expects a decimal number. Adding `.0` tells Rust you mean a decimal value.\nReference: https://timrodenbroeker.github.io/hipparchia/reference/circle/"
+            }
+            (Self::Explain, false, false) => {
+                "Example reply:\nYour sketch compiles and runs cleanly. `setup()` runs once at the start to set the canvas size and starting position. Each frame, `draw()` clears the background and draws the circle at its current spot. Updating that position every frame is what makes the circle move."
+            }
+            (Self::Explain, false, true) => {
+                "Example reply (for a different question):\nIn Hipparchia, `fill()` sets the gray shade for shapes drawn after it, from `0` (black) to `127` (white). Calling `fill()` again later replaces the previous shade for the next shapes.\nReference: https://timrodenbroeker.github.io/hipparchia/reference/fill/"
+            }
+            (Self::Code, true, _) => {
+                "Example reply (for a different error):\nChanged `40` to `40.0`, because `circle()` takes decimal numbers (`f32`).\n```rust\ncircle(x, 64.0, 40.0);\n```"
+            }
+            (Self::Code, false, false) => {
+                "Example reply:\nNothing to fix - the sketch compiles and runs."
+            }
+            (Self::Code, false, true) => {
+                "Example reply (for a different request):\nChanged `40` to `40.0`, because `circle()` takes decimal numbers (`f32`).\n```rust\ncircle(x, 64.0, 40.0);\n```"
+            }
+            (Self::Ask, _, _) => {
+                "Example reply:\nYour sketch is working as intended, so nothing needs fixing. `background(127)` draws the white canvas and `fill(0)` draws the black circle as it moves."
             }
         }
     }
@@ -184,6 +252,7 @@ pub struct CoachPromptContext {
 /// Grounded OpenAI-format chat prompt plus the reference docs selected by BM25.
 #[derive(Debug, Clone)]
 pub struct AssembledPrompt {
+    pub mode: CoachMode,
     pub system_prompt: String,
     pub user_prompt: String,
     pub history_messages: Vec<OwnedChatMessage>,
@@ -193,6 +262,7 @@ pub struct AssembledPrompt {
     pub estimated_tokens: usize,
     pub sketch_trimmed: bool,
     pub api_card_trimmed: bool,
+    pub example_included: bool,
     pub original_sketch: String,
     pub primary_error_line: Option<usize>,
 }
@@ -1636,53 +1706,66 @@ pub fn assemble_prompt_with_budget(
         candidate_docs = retrieve_reference_docs(&ctx.sketch_source, 3);
     }
 
-    // Priority 1: System + mode instructions + user question/task footer
-    let sys_base = format!(
-        "You are the local Hipparchia Coach inside the Hipparchia creative-coding editor.\n{}\nOnly use real Hipparchia APIs from the API card below. Never invent Processing/p5.js functions (like createCanvas or background(r,g,b)) or GLSL syntax. Take the user's description of the visual output at face value, never invent compiler errors or bugs that are not present, and say plainly when nothing needs fixing.",
-        ctx.mode.system_instruction()
-    );
-
     let has_errors = ctx.focused_diagnostic.is_some()
         || ctx
             .diagnostics
             .iter()
             .any(|d| d.severity == DiagnosticSeverity::Error);
     let trimmed_q = ctx.question.trim();
-    let raw_footer = if trimmed_q.is_empty() {
-        match ctx.mode {
-            CoachMode::Hint if has_errors => {
-                "Give me a short hint for the current error or sketch, plus the relevant reference link."
-                    .to_string()
+    let has_question = !trimmed_q.is_empty();
+
+    let mut error_lines: Vec<usize> = Vec::new();
+    if let Some(diag) = &ctx.focused_diagnostic {
+        if diag.line_start > 0 {
+            error_lines.push(diag.line_start);
+        }
+    }
+    for diag in &ctx.diagnostics {
+        if diag.severity == DiagnosticSeverity::Error
+            && diag.line_start > 0
+            && !error_lines.contains(&diag.line_start)
+        {
+            error_lines.push(diag.line_start);
+            if error_lines.len() >= 6 {
+                break;
             }
-            CoachMode::Hint => {
-                "Give a short, helpful tip or observation about the current sketch (it currently compiles and runs with no errors), plus the relevant reference link."
-                    .to_string()
+        }
+    }
+    let primary_error_line = error_lines
+        .first()
+        .copied()
+        .or_else(|| ctx.diagnostics.first().map(|d| d.line_start));
+
+    // Priority 1: System + mode instructions + situational task line
+    let sys_core = format!(
+        "{COACH_SHARED_INTRO}\n{}",
+        ctx.mode.system_instruction_for(has_errors, has_question)
+    );
+    let mode_example = ctx.mode.example_reply_for(has_errors, has_question);
+
+    let raw_footer = if has_question {
+        format!("Question: {trimmed_q}")
+    } else if has_errors {
+        match error_lines.as_slice() {
+            [line] => format!("There is an error on line {line}."),
+            [] => "There is an error in the sketch.".to_string(),
+            many => {
+                let joined = many
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("There are errors on lines {joined}.")
             }
-            CoachMode::Explain if has_errors => {
-                "Explain the current error clearly and why it happens in Hipparchia.".to_string()
-            }
-            CoachMode::Explain => {
-                "Explain clearly how the current sketch works in Hipparchia (it currently compiles and runs with no errors)."
-                    .to_string()
-            }
-            CoachMode::Code if has_errors => {
-                "Fix the error on the failing line and reply with one short sentence plus ONLY the fixed line(s) inside a ```rust code block."
-                    .to_string()
-            }
-            CoachMode::Code => {
-                "The current sketch compiles and runs with no errors; only suggest a change if there is a clear issue, otherwise say plainly that nothing needs fixing."
-                    .to_string()
-            }
-            CoachMode::Ask => "Answer the user's question about the current sketch.".to_string(),
         }
     } else {
-        format!("Question: {trimmed_q}")
+        "The sketch compiles and runs with no errors.".to_string()
     };
     let max_footer_tokens = (budget / 4).clamp(48, 384);
     let user_footer = truncate_to_token_budget(&raw_footer, max_footer_tokens);
 
     let mut remaining = budget
-        .saturating_sub(estimate_tokens(&sys_base))
+        .saturating_sub(estimate_tokens(&sys_core))
         .saturating_sub(estimate_tokens(&user_footer))
         .saturating_sub(4);
 
@@ -1760,9 +1843,20 @@ pub fn assemble_prompt_with_budget(
         }
     }
 
-    // Priority 3: Sketch (full if fits, else error region + structural signatures)
+    // Priority 3: Optional mode example — dropped BEFORE trimming/dropping the sketch if tight.
     let full_sketch_est =
         estimate_tokens(&ctx.sketch_source) + sketch_lines.len().saturating_mul(3) + 24;
+    let example_block = format!("\n\n{mode_example}");
+    let example_cost = estimate_tokens(&example_block);
+    let (sys_base, mut example_included) =
+        if !mode_example.is_empty() && full_sketch_est + example_cost + 120 <= remaining {
+            remaining = remaining.saturating_sub(example_cost);
+            (format!("{sys_core}{example_block}"), true)
+        } else {
+            (sys_core.clone(), false)
+        };
+
+    // Priority 4: Sketch (full if fits, else error region + structural signatures)
     let sketch_budget = if full_sketch_est > remaining && remaining > 260 {
         let api_reserve = if remaining > 400 {
             (remaining / 4).min(560)
@@ -1963,7 +2057,8 @@ pub fn assemble_prompt_with_budget(
         if sys_tok.saturating_sub(excess) >= sys_base_tok {
             system_prompt = truncate_to_token_budget(&system_prompt, sys_tok - excess);
         } else {
-            system_prompt = sys_base;
+            system_prompt = sys_core;
+            example_included = false;
             let user_allowed = budget
                 .saturating_sub(estimate_tokens(&system_prompt))
                 .saturating_sub(hist_tokens)
@@ -1972,15 +2067,11 @@ pub fn assemble_prompt_with_budget(
         }
     }
 
-    let primary_error_line = ctx
-        .focused_diagnostic
-        .as_ref()
-        .map(|d| d.line_start)
-        .or_else(|| ctx.diagnostics.first().map(|d| d.line_start));
     let estimated_tokens = estimate_tokens(&system_prompt)
         + count_history_tokens(&history_messages)
         + estimate_tokens(&user_prompt);
     AssembledPrompt {
+        mode: ctx.mode,
         system_prompt,
         user_prompt,
         history_messages,
@@ -1990,6 +2081,7 @@ pub fn assemble_prompt_with_budget(
         estimated_tokens,
         sketch_trimmed,
         api_card_trimmed,
+        example_included,
         original_sketch: ctx.sketch_source.clone(),
         primary_error_line,
     }
@@ -3003,6 +3095,57 @@ fn extract_fn_name(line: &str) -> Option<&str> {
     after.starts_with('(').then_some(&rest[..name_len])
 }
 
+fn splice_numbered_lines_into_sketch(original_source: &str, raw_block: &str) -> Option<String> {
+    let raw_lines: Vec<&str> = raw_block
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if raw_lines.is_empty() || raw_lines.len() > 12 {
+        return None;
+    }
+    let mut parsed: Vec<(usize, &str)> = Vec::with_capacity(raw_lines.len());
+    for line in raw_lines {
+        let trimmed_start = line.trim_start();
+        let pipe_idx = trimmed_start.find('|')?;
+        let digits = trimmed_start[..pipe_idx].trim();
+        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let line_no = digits.parse::<usize>().ok()?;
+        let after = &trimmed_start[pipe_idx + 1..];
+        let content = after.strip_prefix(' ').unwrap_or(after);
+        parsed.push((line_no, content));
+    }
+    let orig_lines = split_lines_for_diff(original_source);
+    if parsed
+        .iter()
+        .any(|(ln, _)| *ln < 1 || *ln > orig_lines.len())
+    {
+        return None;
+    }
+    let mut next_lines: Vec<String> = orig_lines.iter().map(|s| (*s).to_string()).collect();
+    for (ln, content) in parsed {
+        let indent = leading_spaces(orig_lines[ln - 1]);
+        next_lines[ln - 1] = if content.trim().is_empty() {
+            String::new()
+        } else {
+            format!("{indent}{}", content.trim_start())
+        };
+    }
+    Some(format!("{}\n", next_lines.join("\n")))
+}
+
+fn splice_append_sketch_macro(original_source: &str, snippet: &str) -> Option<String> {
+    let trimmed = snippet.trim();
+    if original_source.contains("sketch!(")
+        || !trimmed.starts_with("sketch!(")
+        || trimmed.contains('\n')
+    {
+        return None;
+    }
+    Some(format!("{}\n\n{trimmed}\n", original_source.trim_end()))
+}
+
 fn splice_function_into_sketch(original_source: &str, snippet: &str) -> Option<String> {
     if snippet.contains("sketch!(") {
         return None;
@@ -3013,6 +3156,15 @@ fn splice_function_into_sketch(original_source: &str, snippet: &str) -> Option<S
     let start_idx = orig_lines
         .iter()
         .position(|l| extract_fn_name(l) == Some(fn_name))?;
+
+    // Single-line function signature update (e.g. `fn draw(&mut self) {`) without closing `}`.
+    let non_empty: Vec<&str> = snippet.lines().filter(|l| !l.trim().is_empty()).collect();
+    if non_empty.len() == 1 && non_empty[0].contains('{') && !non_empty[0].contains('}') {
+        let target_indent = leading_spaces(orig_lines[start_idx]);
+        let mut next_lines: Vec<String> = orig_lines.iter().map(|s| (*s).to_string()).collect();
+        next_lines[start_idx] = format!("{target_indent}{}", non_empty[0].trim());
+        return Some(format!("{}\n", next_lines.join("\n")));
+    }
 
     let mut depth = 0usize;
     let mut saw_open = false;
@@ -3051,6 +3203,7 @@ fn splice_statement_at_error_line(
     original_source: &str,
     snippet: &str,
     error_line: usize,
+    replace_count: usize,
 ) -> Option<String> {
     if snippet.contains("sketch!(")
         || snippet.lines().any(|l| {
@@ -3066,11 +3219,12 @@ fn splice_statement_at_error_line(
         return None;
     }
     let snip_lines: Vec<&str> = snippet.trim_end().split('\n').collect();
-    if snip_lines.is_empty() || snip_lines.len() > 6 {
+    if snip_lines.is_empty() || snip_lines.len() > 6 || replace_count == 0 {
         return None;
     }
     let orig_lines = split_lines_for_diff(original_source);
-    if error_line < 1 || error_line > orig_lines.len() {
+    let end_line = error_line.checked_add(replace_count - 1)?;
+    if error_line < 1 || end_line > orig_lines.len() {
         return None;
     }
     let target_indent = leading_spaces(orig_lines[error_line - 1]);
@@ -3078,7 +3232,7 @@ fn splice_statement_at_error_line(
         snippet.trim_end(),
         &orig_lines,
         error_line - 1,
-        error_line - 1,
+        end_line - 1,
     );
     let indented = reindent_block_to_match(&deduped, target_indent);
     let mut next_lines: Vec<String> = orig_lines[..error_line - 1]
@@ -3086,13 +3240,117 @@ fn splice_statement_at_error_line(
         .map(|s| (*s).to_string())
         .collect();
     next_lines.extend(indented.split('\n').map(str::to_string));
-    next_lines.extend(orig_lines[error_line..].iter().map(|s| (*s).to_string()));
+    next_lines.extend(orig_lines[end_line..].iter().map(|s| (*s).to_string()));
     Some(format!("{}\n", next_lines.join("\n")))
 }
 
+fn take_ident_prefix(s: &str) -> Option<&str> {
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if (idx == 0 && (ch.is_ascii_alphabetic() || ch == '_'))
+            || (idx > 0 && (ch.is_ascii_alphanumeric() || ch == '_'))
+        {
+            end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (end > 0).then_some(&s[..end])
+}
+
+fn line_match_key(line: &str) -> Option<String> {
+    let t = line.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(rest) = t.strip_prefix("let ") {
+        let rest = rest.trim_start();
+        let rest = rest
+            .strip_prefix("mut ")
+            .map(str::trim_start)
+            .unwrap_or(rest);
+        let ident = take_ident_prefix(rest)?;
+        return Some(format!("let:{ident}"));
+    }
+    if let Some(rest) = t.strip_prefix("for ") {
+        let rest = rest.trim_start();
+        let ident = take_ident_prefix(rest)?;
+        let after = rest[ident.len()..].trim_start();
+        if after.starts_with("in ") || after.starts_with("in\t") {
+            return Some(format!("for:{ident}"));
+        }
+    }
+    if let Some(fn_name) = extract_fn_name(t) {
+        return Some(format!("fn:{fn_name}"));
+    }
+    if let Some(ident) = take_ident_prefix(t) {
+        let after = t[ident.len()..].trim_start();
+        if after.starts_with('(') {
+            return Some(format!("call:{}", ident.to_ascii_lowercase()));
+        }
+    }
+    None
+}
+
+fn splice_matching_lines_into_sketch(
+    original_source: &str,
+    snippet: &str,
+    error_line: Option<usize>,
+) -> Option<String> {
+    if snippet.contains("sketch!(") {
+        return None;
+    }
+    let snip_lines: Vec<&str> = snippet.lines().filter(|l| !l.trim().is_empty()).collect();
+    if snip_lines.is_empty() || snip_lines.len() > 6 {
+        return None;
+    }
+    let orig_lines = split_lines_for_diff(original_source);
+    let mut next_lines: Vec<String> = orig_lines.iter().map(|s| (*s).to_string()).collect();
+    let mut used_indices: HashSet<usize> = HashSet::new();
+    let mut matched_any = false;
+
+    for sl in snip_lines {
+        let Some(key) = line_match_key(sl) else {
+            continue;
+        };
+        let key_norm = key.replace('_', "");
+        let mut cands: Vec<usize> = Vec::new();
+        for (idx, ol) in orig_lines.iter().enumerate() {
+            if used_indices.contains(&idx) {
+                continue;
+            }
+            if let Some(ok) = line_match_key(ol) {
+                if ok == key || ok.replace('_', "") == key_norm {
+                    cands.push(idx);
+                }
+            }
+        }
+        if cands.is_empty() {
+            continue;
+        }
+        let target = if cands.len() == 1 {
+            cands[0]
+        } else if let Some(err_line) = error_line {
+            *cands
+                .iter()
+                .min_by_key(|&&idx| (idx + 1).abs_diff(err_line))
+                .expect("non-empty candidates")
+        } else {
+            continue;
+        };
+        let indent = leading_spaces(orig_lines[target]);
+        next_lines[target] = format!("{indent}{}", sl.trim());
+        used_indices.insert(target);
+        matched_any = true;
+    }
+
+    matched_any.then(|| format!("{}\n", next_lines.join("\n")))
+}
+
 /// Builds candidate full Rust sketch sources from a CODE-mode model response,
-/// supporting `REPLACE start..end` directives, complete sketch blocks, single
-/// function splices, and single-line error-site splices.
+/// supporting `REPLACE start..end` directives, numbered lines, standalone
+/// `sketch!(...)` appends, function/signature splices, error-line splices,
+/// matching-line splices, and complete sketch blocks.
 pub fn build_code_fix_candidates(
     response_text: &str,
     splice: Option<&CodeSpliceContext<'_>>,
@@ -3119,8 +3377,18 @@ pub fn build_code_fix_candidates(
     }
 
     for raw in extract_rust_code_blocks(answer_text) {
+        if let Some(ctx) = splice {
+            push_unique(
+                &mut candidates,
+                splice_numbered_lines_into_sketch(ctx.original_source, &raw),
+            );
+        }
         let cleaned = strip_line_number_prefixes(&raw);
         if let Some(ctx) = splice {
+            push_unique(
+                &mut candidates,
+                splice_append_sketch_macro(ctx.original_source, &cleaned),
+            );
             if !cleaned.contains("sketch!(") {
                 push_unique(
                     &mut candidates,
@@ -3129,9 +3397,25 @@ pub fn build_code_fix_candidates(
                 if let Some(err_line) = ctx.error_line {
                     push_unique(
                         &mut candidates,
-                        splice_statement_at_error_line(ctx.original_source, &cleaned, err_line),
+                        splice_statement_at_error_line(ctx.original_source, &cleaned, err_line, 1),
                     );
+                    let snip_count = cleaned.trim_end().split('\n').count();
+                    if (2..=6).contains(&snip_count) {
+                        push_unique(
+                            &mut candidates,
+                            splice_statement_at_error_line(
+                                ctx.original_source,
+                                &cleaned,
+                                err_line,
+                                snip_count,
+                            ),
+                        );
+                    }
                 }
+                push_unique(
+                    &mut candidates,
+                    splice_matching_lines_into_sketch(ctx.original_source, &cleaned, ctx.error_line),
+                );
             }
         }
         push_unique(&mut candidates, Some(cleaned));
@@ -3153,7 +3437,7 @@ pub fn build_code_fix_candidates(
                     if !inner.contains('\n') && inner.ends_with(';') && inner.contains('(') {
                         push_unique(
                             &mut candidates,
-                            splice_statement_at_error_line(ctx.original_source, inner, err_line),
+                            splice_statement_at_error_line(ctx.original_source, inner, err_line, 1),
                         );
                     }
                 }
@@ -3312,6 +3596,7 @@ struct ChatCompletionRequest<'a> {
     model: &'a str,
     stream: bool,
     temperature: f32,
+    frequency_penalty: f32,
     messages: Vec<ChatMessage<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     options: Option<ChatCompletionOptions>,
@@ -3319,6 +3604,303 @@ struct ChatCompletionRequest<'a> {
     chat_template_kwargs: Option<ChatTemplateKwargs>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<&'static str>,
+}
+
+fn strip_list_item_prefix(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    if let Some(first) = trimmed.bytes().next() {
+        if matches!(first, b'-' | b'*' | b'+') {
+            let rest = &trimmed[1..];
+            if rest.starts_with(' ') || rest.starts_with('\t') {
+                return Some(rest.trim_start());
+            }
+        }
+        if first.is_ascii_digit() {
+            let digit_len = trimmed
+                .bytes()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            let after_digits = &trimmed[digit_len..];
+            if let Some(rest) = after_digits
+                .strip_prefix('.')
+                .or_else(|| after_digits.strip_prefix(')'))
+            {
+                if rest.starts_with(' ') || rest.starts_with('\t') {
+                    return Some(rest.trim_start());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn normalize_guard_block_text(text: &str, strip_list_marker: bool) -> String {
+    let s = text.trim();
+    let s = if strip_list_marker {
+        strip_list_item_prefix(s).unwrap_or(s)
+    } else {
+        s
+    };
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn visible_answer_start_offset(text: &str) -> Option<usize> {
+    if text.contains("<think>") {
+        let end_think = text.find("</think>")?;
+        Some(end_think + "</think>".len())
+    } else {
+        Some(0)
+    }
+}
+
+/// Detects when a streaming Coach reply starts repeating an earlier paragraph,
+/// fenced code block, or 40+ character sentence (after normalizing whitespace,
+/// case, and leading list numbering such as `6. ` vs `7. `).
+///
+/// Returns the byte offset where the repeated section begins (trimmed of
+/// trailing whitespace before it) so the caller can stop generation and drop
+/// the repeat while keeping everything before it.
+pub fn detect_streaming_repeat(text: &str) -> Option<usize> {
+    let visible_start = visible_answer_start_offset(text)?;
+    let visible = &text[visible_start..];
+
+    enum GuardBlockKind {
+        Para,
+        Code,
+    }
+    struct GuardBlock {
+        kind: GuardBlockKind,
+        start_off: usize,
+        end_off: usize,
+        norm: String,
+        closed: bool,
+    }
+
+    let mut blocks: Vec<GuardBlock> = Vec::new();
+    let mut pos = 0usize;
+    let n = visible.len();
+    let mut in_fence = false;
+    let mut fence_start = 0usize;
+    let mut fence_body: Vec<&str> = Vec::new();
+    let mut para_start: Option<usize> = None;
+    let mut para_end = 0usize;
+    let mut para_lines: Vec<&str> = Vec::new();
+
+    let flush_para = |blocks: &mut Vec<GuardBlock>,
+                      para_start: &mut Option<usize>,
+                      para_end: usize,
+                      para_lines: &mut Vec<&str>,
+                      closed: bool| {
+        if let Some(start) = *para_start {
+            if !para_lines.is_empty() {
+                let joined = para_lines.join("\n");
+                let norm = normalize_guard_block_text(&joined, true);
+                blocks.push(GuardBlock {
+                    kind: GuardBlockKind::Para,
+                    start_off: visible_start + start,
+                    end_off: visible_start + para_end,
+                    norm,
+                    closed,
+                });
+            }
+        }
+        *para_start = None;
+        para_lines.clear();
+    };
+
+    while pos < n {
+        let nl = visible[pos..].find('\n').map(|rel| pos + rel);
+        let line_end = nl.unwrap_or(n);
+        let line = &visible[pos..line_end];
+        let next_pos = nl.map_or(n, |idx| idx + 1);
+        let trimmed = line.trim();
+
+        if !in_fence {
+            if trimmed.starts_with("```") {
+                flush_para(&mut blocks, &mut para_start, para_end, &mut para_lines, true);
+                in_fence = true;
+                fence_start = pos;
+                fence_body.clear();
+            } else if trimmed.is_empty() {
+                flush_para(&mut blocks, &mut para_start, para_end, &mut para_lines, true);
+            } else {
+                if !para_lines.is_empty() && strip_list_item_prefix(line).is_some() {
+                    flush_para(&mut blocks, &mut para_start, para_end, &mut para_lines, true);
+                }
+                if para_start.is_none() {
+                    para_start = Some(pos);
+                }
+                para_lines.push(line);
+                para_end = line_end;
+            }
+        } else if trimmed == "```" {
+            let joined = fence_body.join("\n");
+            let norm = normalize_guard_block_text(&joined, false);
+            blocks.push(GuardBlock {
+                kind: GuardBlockKind::Code,
+                start_off: visible_start + fence_start,
+                end_off: visible_start + line_end,
+                norm,
+                closed: true,
+            });
+            in_fence = false;
+            fence_body.clear();
+        } else {
+            fence_body.push(line);
+        }
+        pos = next_pos;
+    }
+
+    if in_fence && !fence_body.is_empty() {
+        let joined = fence_body.join("\n");
+        let norm = normalize_guard_block_text(&joined, false);
+        blocks.push(GuardBlock {
+            kind: GuardBlockKind::Code,
+            start_off: visible_start + fence_start,
+            end_off: visible_start + n,
+            norm,
+            closed: false,
+        });
+    } else {
+        flush_para(&mut blocks, &mut para_start, para_end, &mut para_lines, false);
+    }
+
+    let mut seen_paras: Vec<String> = Vec::new();
+    let mut seen_codes: Vec<String> = Vec::new();
+    let mut seen_sentences: HashSet<String> = HashSet::new();
+
+    for block in blocks {
+        match block.kind {
+            GuardBlockKind::Para => {
+                // Intra-paragraph repeated sentence check (catches single-paragraph loops).
+                let slice = &text[block.start_off..block.end_off];
+                let bytes = slice.as_bytes();
+                let mut sent_start = 0usize;
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    let is_term = matches!(bytes[i], b'.' | b'!' | b'?')
+                        && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace());
+                    let is_nl = bytes[i] == b'\n';
+                    if is_term || is_nl || i + 1 == bytes.len() {
+                        let sent_end = if is_nl { i } else { i + 1 };
+                        let raw_sent = &slice[sent_start..sent_end];
+                        let sent_norm = normalize_guard_block_text(raw_sent, true);
+                        if sent_norm.len() >= 40 {
+                            if seen_sentences.contains(&sent_norm) {
+                                let cut = block.start_off + sent_start;
+                                return Some(text[..cut].trim_end().len());
+                            }
+                            if is_term {
+                                seen_sentences.insert(sent_norm);
+                            }
+                        }
+                        sent_start = i + 1;
+                    }
+                    i += 1;
+                }
+
+                if block.closed && block.norm.len() >= 32 {
+                    if seen_paras.iter().any(|p| p == &block.norm) {
+                        return Some(text[..block.start_off].trim_end().len());
+                    }
+                    seen_paras.push(block.norm);
+                } else if !block.closed && block.norm.len() >= 48 {
+                    for prev in &seen_paras {
+                        if block.norm == *prev
+                            || (prev.len() >= 32 && block.norm.starts_with(prev.as_str()))
+                            || (block.norm.len() >= 64 && prev.starts_with(block.norm.as_str()))
+                        {
+                            return Some(text[..block.start_off].trim_end().len());
+                        }
+                    }
+                }
+            }
+            GuardBlockKind::Code => {
+                if block.closed && block.norm.len() >= 24 {
+                    if seen_codes.iter().any(|c| c == &block.norm) {
+                        return Some(text[..block.start_off].trim_end().len());
+                    }
+                    seen_codes.push(block.norm);
+                } else if !block.closed && block.norm.len() >= 48 {
+                    for prev in &seen_codes {
+                        if block.norm == *prev
+                            || (prev.len() >= 24 && block.norm.starts_with(prev.as_str()))
+                            || (block.norm.len() >= 64 && prev.starts_with(block.norm.as_str()))
+                        {
+                            return Some(text[..block.start_off].trim_end().len());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// In CODE mode, returns the byte offset immediately after the closing ```` ``` ````
+/// of the first fenced code block once that closing fence line is complete
+/// (followed by a newline, or at EOF when `at_eof` is true).
+pub fn find_first_closed_code_block_end(text: &str, at_eof: bool) -> Option<usize> {
+    let visible_start = visible_answer_start_offset(text)?;
+    let visible = &text[visible_start..];
+    let mut pos = 0usize;
+    let n = visible.len();
+    let mut in_fence = false;
+
+    while pos < n {
+        let nl = visible[pos..].find('\n').map(|rel| pos + rel);
+        let has_nl = nl.is_some();
+        let line_end = nl.unwrap_or(n);
+        let line = &visible[pos..line_end];
+        let trimmed = line.trim();
+        if !in_fence {
+            if has_nl && line.contains("```") {
+                in_fence = true;
+            }
+        } else if trimmed == "```" && (has_nl || at_eof) {
+            return Some(visible_start + line_end);
+        }
+        pos = nl.map_or(n, |idx| idx + 1);
+    }
+    None
+}
+
+fn apply_stream_guard_chunk<F>(
+    accumulated: &mut String,
+    chunk: &str,
+    mode: CoachMode,
+    at_eof: bool,
+    on_delta: &mut F,
+) -> bool
+where
+    F: FnMut(&str),
+{
+    let prev_len = accumulated.len();
+    accumulated.push_str(chunk);
+
+    if mode == CoachMode::Code {
+        if let Some(fence_end) = find_first_closed_code_block_end(accumulated, at_eof) {
+            if fence_end > prev_len {
+                on_delta(&accumulated[prev_len..fence_end]);
+            }
+            accumulated.truncate(fence_end);
+            return true;
+        }
+    }
+
+    if let Some(repeat_cut) = detect_streaming_repeat(accumulated) {
+        if repeat_cut > prev_len {
+            on_delta(&accumulated[prev_len..repeat_cut]);
+        }
+        accumulated.truncate(repeat_cut);
+        return true;
+    }
+
+    on_delta(chunk);
+    false
 }
 
 #[derive(Debug, Serialize)]
@@ -3602,6 +4184,7 @@ where
         model,
         stream: true,
         temperature: 0.2,
+        frequency_penalty: COACH_FREQUENCY_PENALTY,
         messages,
         options,
         chat_template_kwargs: disable_thinking.then_some(ChatTemplateKwargs {
@@ -3678,8 +4261,13 @@ where
                 saw_reasoning_content = true;
             }
             if let Some(text) = extract_choice_text(&parsed) {
-                on_delta(&text);
-                accumulated.push_str(&text);
+                let _ = apply_stream_guard_chunk(
+                    &mut accumulated,
+                    &text,
+                    prompt.mode,
+                    true,
+                    &mut on_delta,
+                );
             }
         }
         if accumulated.trim().is_empty() && saw_reasoning_content {
@@ -3715,9 +4303,16 @@ where
                 saw_reasoning_content = true;
             }
             if let Some(text) = extract_choice_text(&parsed) {
-                if !text.is_empty() {
-                    on_delta(&text);
-                    accumulated.push_str(&text);
+                if !text.is_empty()
+                    && apply_stream_guard_chunk(
+                        &mut accumulated,
+                        &text,
+                        prompt.mode,
+                        false,
+                        &mut on_delta,
+                    )
+                {
+                    break;
                 }
             }
         }
@@ -4016,8 +4611,9 @@ mod tests {
             history: Vec::new(),
         });
         assert!(
-            hint.system_prompt.contains("Do NOT provide the full fixed sketch"),
-            "HINT mode must forbid full answers"
+            hint.system_prompt
+                .contains("Do not write the fixed line or a code block"),
+            "HINT mode must forbid writing the fixed line or code block"
         );
     }
 
@@ -4474,8 +5070,8 @@ mod tests {
     #[test]
     fn explain_mode_forbids_and_strips_code_blocks() {
         let instr = CoachMode::Explain.system_instruction();
-        assert!(instr.contains("plain prose only"));
-        assert!(instr.contains("Do NOT include any fenced code blocks"));
+        assert!(instr.contains("plain prose"));
+        assert!(instr.contains("No code blocks"));
 
         let mixed = "In Hipparchia, `rect()` expects `f32` values. Here's the corrected line:\n\n```rust\nrect(10.0, 20.0, 30.0, 40.0);\n```\n\nExample:\n```rust\ncircle(64.0, 64.0, 20.0);\n```\n\nSee https://timrodenbroeker.github.io/hipparchia/reference/rect/.";
         let stripped = strip_code_blocks_for_explain(mixed);
@@ -5156,9 +5752,9 @@ mod tests {
             "ASK prompt must use Mode: ASK"
         );
         assert!(
-            prompt.system_prompt.contains("at face value")
+            prompt.system_prompt.contains("Trust their description")
                 && prompt.system_prompt.contains("nothing needs fixing"),
-            "system prompt must instruct taking user output description at face value and not inventing bugs"
+            "system prompt must instruct trusting user output description and not inventing bugs"
         );
         assert!(
             prompt
@@ -5174,8 +5770,7 @@ mod tests {
     #[test]
     fn hint_mode_forbids_and_strips_full_code_blocks_keeping_at_most_one_liner() {
         let instr = CoachMode::Hint.system_instruction();
-        assert!(instr.contains("Do NOT provide the full fixed sketch"));
-        assert!(instr.contains("multi-line code blocks"));
+        assert!(instr.contains("Do not write the fixed line or a code block"));
 
         let full_dump = concat!(
             "Everything looks fine, but try moving `circle()`. Here is the updated sketch:\n\n",
@@ -5507,5 +6102,290 @@ mod tests {
         let req2_lower = reqs[2].to_ascii_lowercase();
         assert!(!req2_lower.contains("cf-access-client-id"));
         assert!(!req2_lower.contains("cf-access-client-secret"));
+    }
+
+    #[test]
+    fn prompt_variants_drop_example_before_sketch_and_isolate_no_error_rules() {
+        let small_sketch = "use hipparchia::prelude::*;\n\nfn draw() {\n    background(0);\n    circle(64, 64, 40);\n}\n\nsketch!(fn draw);\n";
+        let diag = sample_rect_e0308();
+
+        // Error modes must NOT include "do not invent bugs" / "nothing to fix" mixed signal.
+        for mode in CoachMode::ALL {
+            let err_prompt = assemble_prompt_with_budget(
+                &CoachPromptContext {
+                    mode,
+                    question: String::new(),
+                    sketch_source: small_sketch.to_string(),
+                    diagnostics: vec![diag.clone()],
+                    focused_diagnostic: Some(diag.clone()),
+                    history: Vec::new(),
+                },
+                4096,
+            );
+            assert!(err_prompt.system_prompt.contains(COACH_SHARED_INTRO));
+            assert!(
+                err_prompt.example_included,
+                "4K context should fit example for small sketch in {mode:?}"
+            );
+            assert!(!err_prompt.sketch_trimmed);
+            assert!(err_prompt.estimated_tokens <= err_prompt.prompt_budget);
+            assert!(
+                !err_prompt
+                    .system_prompt
+                    .to_ascii_lowercase()
+                    .contains("nothing to fix"),
+                "error mode {mode:?} must not contain no-error 'nothing to fix' text"
+            );
+            assert!(
+                err_prompt
+                    .user_prompt
+                    .contains("There is an error on line 6."),
+                "task line should state error line cleanly, got: {}",
+                err_prompt.user_prompt
+            );
+        }
+
+        // Clean no-error CODE & HINT variants state clean behavior explicitly.
+        let clean_code = assemble_prompt(&CoachPromptContext {
+            mode: CoachMode::Code,
+            question: String::new(),
+            sketch_source: small_sketch.to_string(),
+            diagnostics: Vec::new(),
+            focused_diagnostic: None,
+            history: Vec::new(),
+        });
+        assert!(clean_code
+            .system_prompt
+            .contains("Nothing to fix - the sketch compiles and runs."));
+        assert!(clean_code
+            .user_prompt
+            .contains("The sketch compiles and runs with no errors."));
+
+        let clean_hint = assemble_prompt(&CoachPromptContext {
+            mode: CoachMode::Hint,
+            question: String::new(),
+            sketch_source: small_sketch.to_string(),
+            diagnostics: Vec::new(),
+            focused_diagnostic: None,
+            history: Vec::new(),
+        });
+        assert!(clean_hint
+            .system_prompt
+            .contains("Say that it works in one sentence"));
+        assert!(clean_hint.system_prompt.contains("experiment, not a fix"));
+
+        // Tight 4K budget drops the example BEFORE trimming or dropping the sketch.
+        let mut large_sketch = String::from("use hipparchia::prelude::*;\nfn draw() {\n");
+        for i in 0..112 {
+            large_sketch.push_str(&format!("    circle({i}.0, 64.0, 12.0); // marker_{i}\n"));
+        }
+        large_sketch.push_str("}\nsketch!(fn draw);\n");
+        let full = assemble_prompt_with_budget(
+            &CoachPromptContext {
+                mode: CoachMode::Explain,
+                question: String::new(),
+                sketch_source: large_sketch.clone(),
+                diagnostics: Vec::new(),
+                focused_diagnostic: None,
+                history: Vec::new(),
+            },
+            8192,
+        );
+        assert!(full.example_included);
+        assert!(!full.sketch_trimmed);
+
+        let tight = assemble_prompt_with_budget(
+            &CoachPromptContext {
+                mode: CoachMode::Explain,
+                question: String::new(),
+                sketch_source: large_sketch,
+                diagnostics: Vec::new(),
+                focused_diagnostic: None,
+                history: Vec::new(),
+            },
+            4096,
+        );
+        assert!(
+            !tight.example_included,
+            "tight 4K budget must drop the example before trimming the sketch"
+        );
+        assert!(
+            !tight.sketch_trimmed,
+            "sketch should remain untrimmed when dropping the example frees enough room"
+        );
+        assert!(tight.user_prompt.contains("marker_0"));
+        assert!(tight.user_prompt.contains("marker_111"));
+        assert!(tight.estimated_tokens <= tight.prompt_budget);
+    }
+
+    #[test]
+    fn enhanced_code_splicer_handles_macro_append_signature_multiline_and_matching_lines() {
+        // 1. Standalone sketch!(fn draw); append
+        let no_macro = "use hipparchia::prelude::*;\n\nfn draw() {\n    circle(64.0, 64.0, 40.0);\n}\n";
+        let cands = build_code_fix_candidates(
+            "Add sketch macro:\n```rust\nsketch!(fn draw);\n```",
+            Some(&CodeSpliceContext {
+                original_source: no_macro,
+                error_line: Some(5),
+            }),
+        );
+        assert!(cands
+            .iter()
+            .any(|c| c.contains("fn draw()") && c.contains("sketch!(fn draw);")));
+
+        // 2. Single-line signature replacement `fn draw(&mut self) {`
+        let imm_self = "use hipparchia::prelude::*;\nstruct S { x: f32 }\nimpl Sketch for S {\n    fn draw(&self) {\n        self.x += 1.0;\n    }\n}\nsketch!(S);\n";
+        let sig_cands = build_code_fix_candidates(
+            "Make draw mutable:\n```rust\n    fn draw(&mut self) {\n```",
+            Some(&CodeSpliceContext {
+                original_source: imm_self,
+                error_line: Some(4),
+            }),
+        );
+        assert!(sig_cands
+            .iter()
+            .any(|c| c.contains("    fn draw(&mut self) {") && c.contains("self.x += 1.0;")));
+
+        // 3. Matching-line splice when error is reported inside loop body
+        let iter_src = "fn draw(&mut self) {\n    for b in &self.balls {\n        b.x += 1.0;\n    }\n}\n";
+        let iter_cands = build_code_fix_candidates(
+            "Iterate mutably:\n```rust\nfor b in self.balls.iter_mut() {\n```",
+            Some(&CodeSpliceContext {
+                original_source: iter_src,
+                error_line: Some(3),
+            }),
+        );
+        assert!(iter_cands
+            .iter()
+            .any(|c| c.contains("    for b in self.balls.iter_mut() {") && c.contains("b.x += 1.0;")));
+
+        // 4. Numbered-line snippet on clean sketch (error_line = None)
+        let rot_src = "fn draw() {\n    let angle = frame_count() as f32 * 0.05;\n    rotate(angle);\n}\n";
+        let num_cands = build_code_fix_candidates(
+            "Increase speed:\n```rust\n  2 |     let angle = frame_count() as f32 * 2.0;\n```",
+            Some(&CodeSpliceContext {
+                original_source: rot_src,
+                error_line: None,
+            }),
+        );
+        assert!(num_cands
+            .iter()
+            .any(|c| c.contains("    let angle = frame_count() as f32 * 2.0;") && c.contains("rotate(angle);")));
+    }
+
+    #[test]
+    fn streaming_repeat_guard_and_code_first_fence_stop_prevent_loops() {
+        // 1. Exact numbered-list + code-block loop reported on Qwen3.5 4B
+        let numbered_loop = concat!(
+            "1. Line 66: `self.drops` is not initialized in `setup()`. You need to populate it.\n",
+            "```rust\n",
+            "fn setup(&mut self) {\n    self.drops = vec![];\n}\n",
+            "```\n",
+            "2. Line 66: `self.drops` is not initialized in `setup()`. You need to populate it.\n",
+            "```rust\n",
+            "fn setup(&mut self) {\n    self.drops = vec![];\n}\n",
+            "```\n"
+        );
+        let cut = detect_streaming_repeat(numbered_loop).expect("must catch numbered repeat loop");
+        let kept = &numbered_loop[..cut];
+        assert!(kept.contains("1. Line 66:"));
+        assert!(kept.contains("fn setup(&mut self)"));
+        assert!(!kept.contains("2. Line 66:"));
+
+        // 2. Repeated code block with different prose lead-in
+        let code_loop = concat!(
+            "First attempt:\n```rust\nfn setup(&mut self) {\n    size(128, 128);\n    self.drops = vec![];\n}\n```\n\n",
+            "Second attempt:\n```rust\nfn setup(&mut self) {\n    size(128, 128);\n    self.drops = vec![];\n}\n```\n"
+        );
+        let cut2 = detect_streaming_repeat(code_loop).expect("must catch repeated code block");
+        assert!(!code_loop[..cut2].contains("Second attempt:\n```rust"));
+
+        // 3. Intra-paragraph repeated sentence loop (no newlines between repeats)
+        let para_loop = "Since `draw_band` takes `&mut self`, and the loop borrows `self` immutably, you cannot call it directly. Try iterating by index instead. Since `draw_band` takes `&mut self`, and the loop borrows `self` immutably, you cannot call it directly.";
+        let cut3 = detect_streaming_repeat(para_loop).expect("must catch intra-paragraph loop");
+        assert_eq!(
+            &para_loop[..cut3],
+            "Since `draw_band` takes `&mut self`, and the loop borrows `self` immutably, you cannot call it directly. Try iterating by index instead."
+        );
+
+        // 4. Normal distinct prose + single code block must NOT trigger repeat guard
+        let normal = "Changed `40` to `40.0`, because `circle()` expects decimal numbers (`f32`).\n```rust\ncircle(64.0, 64.0, 40.0);\n```\n";
+        assert_eq!(detect_streaming_repeat(normal), None);
+
+        // 5. CODE first-closed-fence stop cuts immediately after the first closing fence
+        let code_extra = "Changed `40` to `40.0`.\n```rust\ncircle(64.0, 64.0, 40.0);\n```\nExtra trailing paragraph that must be dropped.\n```rust\ncircle(64.0, 64.0, 40.0);\n```\n";
+        let end = find_first_closed_code_block_end(code_extra, false)
+            .expect("must detect closing fence of first code block");
+        let kept_code = &code_extra[..end];
+        assert!(kept_code.ends_with("```"));
+        assert!(!kept_code.contains("Extra trailing paragraph"));
+
+        // 6. End-to-end SSE test: sends frequency_penalty, stops CODE stream on first closed fence,
+        // and stops HINT stream when a paragraph repeats.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = thread::spawn(move || {
+            let mut captured = Vec::new();
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                captured.push(read_http_request(&mut stream));
+                let sse = if idx == 0 {
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Changed `40` to `40.0`.\\n```rust\\ncircle(64.0, 64.0, 40.0);\\n```\\n\"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"2. Repeated block should never appear\"}}]}\n\n",
+                        "data: [DONE]\n\n"
+                    )
+                } else {
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"1. Check line 6: `circle()` expects decimal numbers (`f32`) like `40.0`.\\n\\n\"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"2. Check line 6: `circle()` expects decimal numbers (`f32`) like `40.0`.\\n\\n\"}}]}\n\n",
+                        "data: [DONE]\n\n"
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            captured
+        });
+
+        let endpoint = format!("http://{addr}/v1");
+        let cancel = AtomicBool::new(false);
+
+        let code_prompt = assemble_prompt(&CoachPromptContext {
+            mode: CoachMode::Code,
+            question: String::new(),
+            sketch_source: "fn draw() { circle(64, 64, 40); }".to_string(),
+            diagnostics: vec![sample_rect_e0308()],
+            focused_diagnostic: None,
+            history: Vec::new(),
+        });
+        let code_reply = stream_local_chat(&endpoint, "qwen3.5-4b", &code_prompt, &cancel, |_| {})
+            .expect("code stream");
+        assert!(code_reply.ends_with("```"));
+        assert!(!code_reply.contains("2. Repeated block"));
+
+        let hint_prompt = assemble_prompt(&CoachPromptContext {
+            mode: CoachMode::Hint,
+            question: String::new(),
+            sketch_source: "fn draw() { circle(64, 64, 40); }".to_string(),
+            diagnostics: vec![sample_rect_e0308()],
+            focused_diagnostic: None,
+            history: Vec::new(),
+        });
+        let hint_reply = stream_local_chat(&endpoint, "qwen3.5-4b", &hint_prompt, &cancel, |_| {})
+            .expect("hint stream");
+        assert!(hint_reply.contains("1. Check line 6:"));
+        assert!(!hint_reply.contains("2. Check line 6:"));
+
+        let reqs = server.join().expect("server thread");
+        assert!(
+            reqs[0].contains("\"frequency_penalty\":0.05"),
+            "expected frequency_penalty in request, got: {}",
+            reqs[0]
+        );
     }
 }
