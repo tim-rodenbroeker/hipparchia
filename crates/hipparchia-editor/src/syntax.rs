@@ -193,6 +193,76 @@ pub fn build_rust_layout_job(
     job
 }
 
+/// Builds a syntax-highlighted `LayoutJob` for a fenced Coach code block
+/// (supports Rust, WGSL, or plain monochrome fallback for other languages).
+pub fn build_code_block_layout_job(
+    code: &str,
+    lang: &str,
+    palette: MonoPalette,
+    syntax_enabled: bool,
+    font_size: f32,
+) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let font_id = FontId::monospace(font_size);
+    let clean_lang = lang.trim().to_ascii_lowercase();
+    let is_rust = clean_lang.is_empty() || clean_lang == "rust" || clean_lang == "rs";
+    let is_wgsl = clean_lang == "wgsl";
+
+    if !is_rust && !is_wgsl {
+        job.append(
+            code,
+            0.0,
+            TextFormat {
+                font_id,
+                color: palette.fg,
+                ..Default::default()
+            },
+        );
+        return job;
+    }
+
+    let mut lex_state = LineLexState::default();
+    let mut wgsl_comment_depth = 0usize;
+    let mut offset = 0usize;
+
+    while offset < code.len() {
+        let rest = &code[offset..];
+        let line_len = match rest.find('\n') {
+            Some(pos) => pos + 1,
+            None => rest.len(),
+        };
+        let line = &rest[..line_len];
+        offset += line_len;
+
+        let mut tokens = Vec::new();
+        if is_wgsl {
+            tokenize_wgsl_segment(line, &mut wgsl_comment_depth, &mut tokens);
+        } else {
+            tokens = tokenize_rust_line(line, &mut lex_state);
+        }
+
+        for (kind, slice) in tokens {
+            let (fg, italics) = if syntax_enabled {
+                style_for_token(kind, palette)
+            } else {
+                mono_style_for_token(kind, palette)
+            };
+            job.append(
+                slice,
+                0.0,
+                TextFormat {
+                    font_id: font_id.clone(),
+                    color: fg,
+                    italics,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    job
+}
+
 fn style_for_token(kind: TokenKind, p: MonoPalette) -> (Color32, bool) {
     let s = SyntaxPalette::for_mode(p.dark_mode);
     match kind {

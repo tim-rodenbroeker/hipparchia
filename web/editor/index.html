@@ -161,6 +161,7 @@
             <span id="coach-model-label" class="small coach-model-label"></span>
             <span class="coach-meta-actions">
               <span id="coach-status-label" class="small muted">LOCAL</span>
+              <button id="btn-coach-clear" class="tbtn small muted-btn" type="button" hidden title="Clear conversation history for this sketch">[CLEAR]</button>
               <button id="btn-coach-remove" class="tbtn small muted-btn" type="button" title="Unload and delete downloaded model from browser storage">[REMOVE]</button>
             </span>
           </div>
@@ -173,19 +174,9 @@
           </div>
 
           <div id="coach-body" class="coach-body">
-            <div id="coach-diag-banner" class="coach-diag-banner small" hidden></div>
             <div id="coach-error-box" class="coach-error-box small" hidden></div>
             <div id="coach-intro" class="coach-intro small muted"></div>
-            <pre id="coach-response" class="coach-response" hidden></pre>
-          </div>
-
-          <div id="coach-refs" class="coach-refs small" hidden></div>
-          <div id="coach-verify-box" class="coach-verify-box small" hidden>
-            <div class="coach-verify-row">
-              <span id="coach-verify-status"></span>
-              <button id="btn-coach-apply" class="tbtn small coach-apply-btn" type="button" hidden>[APPLY]</button>
-            </div>
-            <div id="coach-verify-detail" class="small muted" hidden></div>
+            <div id="coach-thread" class="coach-thread" role="log" aria-live="polite" hidden></div>
           </div>
 
           <form id="coach-form" class="coach-input-row">
