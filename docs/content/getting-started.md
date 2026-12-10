@@ -1,20 +1,25 @@
 ---
 title: "Getting Started"
-description: "Run your first Hipparchia sketch in two minutes: cargo run --example rectangle."
+description: "Start writing Hipparchia sketches with the standalone Hipparchia Editor or run them with cargo."
 ---
 
-## Requirements
+## Option 1: Hipparchia Editor (easiest)
 
-- **Only to run sketches** with the `hipparchia` binary: no Rust toolchain
-  needed — just a display for the sketch window and a WebGPU-capable graphics
-  stack (Vulkan/GL; without a GPU, wgpu falls back to a software adapter such
-  as Lavapipe).
-- **To write and compile your own sketches** (`cargo run --example my_sketch`):
-  the Rust toolchain (cargo) — install it via [rustup.rs](https://rustup.rs)
-  (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`), then
-  Source releases: [GitHub releases](https://github.com/timrodenbroeker/hipparchia/releases).
+The fastest way to start is the standalone **Hipparchia Editor** — it bundles its own Rust toolchain, so you do not need to install Rust separately.
 
-## Run your first sketch
+1. Download the installer for macOS, Windows, or Linux from [GitHub release v0.1.0](https://github.com/timrodenbroeker/hipparchia/releases/tag/v0.1.0).
+2. Open the app — it opens directly with a starter sketch.
+3. Edit the code and press `Ctrl/Cmd+S` to compile and see the live preview update beside the editor.
+
+See the [Editor](/editor/) page for per-platform install notes, the Explorer sidebar (templates and bundled examples), GIF export, and keyboard shortcuts.
+
+## Option 2: Running with cargo
+
+If you prefer your own editor and the command line:
+
+- Install the Rust toolchain (`cargo`) via [rustup.rs](https://rustup.rs) (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`).
+- You need a display with a WebGPU-capable graphics stack (Vulkan/GL; without a GPU, wgpu falls back to a software adapter such as Lavapipe).
+- Clone the repository or download the source from [GitHub releases](https://github.com/timrodenbroeker/hipparchia/releases), then run an example:
 
 ```bash
 cargo run --example rectangle
@@ -60,8 +65,10 @@ fn main() {
 }
 ```
 
-Save it as `examples/my_sketch.rs` (cargo autodiscovers `examples/*.rs`,
-no `Cargo.toml` entry needed — see [DEVELOPMENT.md](https://github.com/timrodenbroeker/hipparchia/blob/main/DEVELOPMENT.md)), then:
+In the [Hipparchia Editor](/editor/), paste this into a new `.rs` sketch and
+press `Ctrl/Cmd+S`. With `cargo`, save it as `examples/my_sketch.rs` (cargo
+autodiscovers `examples/*.rs`, no `Cargo.toml` entry needed — see
+[DEVELOPMENT.md](https://github.com/timrodenbroeker/hipparchia/blob/main/DEVELOPMENT.md)), then:
 
 ```bash
 cargo run --example my_sketch

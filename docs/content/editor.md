@@ -1,0 +1,138 @@
+---
+title: "Editor"
+description: "Desktop editor for Hipparchia sketches with a bundled Rust toolchain, compile-on-save WebAssembly preview, output pane, and GIF export."
+---
+
+The Hipparchia Editor is a standalone desktop editor for Hipparchia sketches. It puts a terminal-style code editor next to a live preview canvas, compiles your `.rs` sketch to WebAssembly (`wasm32-unknown-unknown`) against `hipparchia-sketch` whenever you save, and exports animated GIFs with a 128 KB budget check.
+
+## Install
+
+Prebuilt installers are published on [GitHub release v0.1.0](https://github.com/timrodenbroeker/hipparchia/releases/tag/v0.1.0). Every platform archive bundles a self-contained minimal Rust 1.100.1 toolchain (`rustc`, `cargo`, and `rust-std` for `wasm32-unknown-unknown`) plus `hipparchia-sketch`, so no separate Rust, Xcode, Visual Studio, or system linker setup is needed.
+
+### macOS
+
+Download `Hipparchia-Editor-0.1.0-macos-arm64.dmg` (Apple Silicon) or `Hipparchia-Editor-0.1.0-macos-x86_64.dmg` (Intel), open the disk image, and drag `Hipparchia Editor.app` into `Applications`.
+
+The v0.1.0 macOS builds are ad-hoc signed (not notarized with an Apple Developer ID). On first launch, if macOS blocks the app, open System Settings → Privacy & Security and click Open Anyway, or clear the quarantine attribute in Terminal:
+
+```bash
+xattr -cr "/Applications/Hipparchia Editor.app"
+```
+
+### Windows
+
+Download `Hipparchia-Editor-0.1.0-windows-x86_64.zip`, extract it, and run `hipparchia-editor.exe`. Keep the `toolchain` and `crates` directories alongside `hipparchia-editor.exe`.
+
+### Linux
+
+Download `Hipparchia-Editor-0.1.0-linux-x86_64.tar.xz` (x86_64, glibc 2.31+) and extract it. Run `./hipparchia-editor` directly from the extracted directory, or run `./install.sh` to install user-locally into `~/.local/opt/hipparchia-editor` with a `~/.local/bin/hipparchia-editor` symlink and desktop launcher.
+
+### From source
+
+If you already have a Rust toolchain installed locally, add the WebAssembly target and run the editor from the repository root:
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo run -p hipparchia-editor
+```
+
+You can also pass a sketch path directly: `cargo run -p hipparchia-editor -- examples/dither.rs`.
+
+## Opening and creating sketches
+
+Launching the editor without a file argument opens a writable starter sketch (`untitled.rs` in the app's local data directory).
+
+- Click `[OPEN]` or press `Ctrl/Cmd+O` to open any `.rs` sketch file.
+- Click `[NEW]` or press `Ctrl/Cmd+N` to create a new sketch (from the Minimal template in your My Sketches folder once one is configured, or via a save dialog).
+- Press `Ctrl/Cmd+B` to show or hide the Explorer sidebar (hidden by default; `Ctrl/Cmd+1` opens and focuses it).
+
+The Explorer sidebar has three sections:
+
+- `My Sketches` — pick a folder of your own `.rs` files (remembered across sessions in plain-text `settings.txt`).
+- `Templates` — create a new editable sketch from any of the five [Boilerplates](/boilerplates/).
+- `Examples` — browse and run the bundled read-only framework examples (including their image assets). Click `[DUP]` or press `Ctrl/Cmd+D` to copy the active example and its assets into My Sketches so you can edit it.
+
+## Compile on save and live preview
+
+Press `Ctrl/Cmd+S` (or click `[SAVE]`) to save the file and recompile it to `wasm32-unknown-unknown` using `hipparchia-sketch` — the WebAssembly guest crate that exposes the same Hipparchia API as `hipparchia`. When the build finishes, the updated sketch loads in the preview pane on the right.
+
+- External edits saved to the open file by another editor are detected automatically and trigger a rebuild. If the editor buffer has unsaved edits, a banner lets you choose `[RELOAD]` or `[KEEP]`.
+- If compilation fails, the last working sketch keeps running uninterrupted in the preview pane. Compiler errors and warnings appear as `[E]` / `[W]` markers in the line-number gutter (hover for the full message) with underlines on the affected spans.
+- Moving and clicking the pointer over the preview canvas forwards `mouse_x`, `mouse_y`, and `mouse_pressed` to the sketch.
+
+## Output pane
+
+The bottom Output pane is open by default. Toggle it with `Ctrl/Cmd+J` or `[OUTPUT]`, and focus it with `Ctrl/Cmd+4`. Click the tab labels or press `Tab` while the Output pane is focused to switch between its two tabs:
+
+- `Problems` (`[PROBLEMS]`) — structured list of compiler errors and warnings with `line:col`, plus runtime and GIF export errors. Click any row, press `Enter`, or press `F8` / `Shift+F8` from anywhere to jump straight to that line in the code pane.
+- `Raw` (`[RAW]`) — full raw compiler output, runtime and GIF export errors, and `h.println(...)` output from your sketch under `[SKETCH PRINTLN]` (keeping up to the 200 most recent lines, cleared when the sketch restarts).
+
+## Playback, loop, and restart
+
+The preview toolbar provides transport controls for the running sketch:
+
+- `[PLAY]` / `[PAUSE]` (`Ctrl/Cmd+P` or `F5`) — pause or resume playback.
+- `[RESTART]` (`Ctrl/Cmd+R`) — reset the sketch and run again from `setup()` and frame 1.
+- `[STEP]` (`F6`) — advance a single frame while paused.
+- `[LOOP:ON]` / `[LOOP:OFF]` (`Ctrl/Cmd+L`) — looping is on by default. When a sketch reaches `dur(...)` or calls `exit()`, looping restarts it from `setup()` and frame 1. With looping off, playback pauses on the final frame.
+
+Playback ticks at the sketch's target FPS and pauses automatically whenever the window is unfocused or minimized.
+
+## GIF export
+
+Click `[EXPORT GIF]` or press `Ctrl/Cmd+E` to choose a `.gif` output path. Export runs a fresh instance of the sketch from frame 1 once, unaffected by preview looping.
+
+- If the sketch calls `save_gif(...)` or `save_gif_to(...)`, the editor uses that FPS and frame count (capped by `dur(...)` if shorter).
+- Otherwise, set the `fps:` and `f:` fields in the preview toolbar (defaulting to 15 fps and 60 frames, or `dur` when set).
+
+When export finishes, a preview overlay plays back the exported `.gif` and reports its file size against Hipparchia's 128 KB budget (green at or under 128 KB, red over). A `[GIF .../128KB]` button stays in the toolbar so you can reopen the preview.
+
+## Themes and syntax colors
+
+The editor uses a monochrome terminal interface with Dark and Light themes (inverted black, white, and grays) that initially follows your system preference. Click `[THEME:DARK]` / `[THEME:LIGHT]` or press `Ctrl/Cmd+I` to switch; the choice is saved in `settings.txt`.
+
+Press `Ctrl/Cmd+Shift+H` to toggle syntax colors on or off.
+
+## Keyboard shortcuts
+
+Press `F1` or `Ctrl/Cmd+/` at any time to open the built-in Help overlay.
+
+| Shortcut | Context | Action |
+|---|---|---|
+| `Ctrl/Cmd+S` | Global | Save & compile / live-reload sketch |
+| `Ctrl/Cmd+O` | Global | Open sketch file (`.rs`) |
+| `Ctrl/Cmd+N` | Global | New sketch |
+| `Ctrl/Cmd+D` | Global | Duplicate active read-only example into My Sketches |
+| `Ctrl/Cmd+B` | Global | Toggle Explorer sidebar |
+| `Ctrl/Cmd+J` | Global | Toggle Output pane |
+| `Ctrl/Cmd+1` | Global | Focus Explorer pane |
+| `Ctrl/Cmd+2` | Global | Focus Code editor pane |
+| `Ctrl/Cmd+3` | Global | Focus Render preview pane |
+| `Ctrl/Cmd+4` | Global | Focus Output pane |
+| `Ctrl/Cmd+P` or `F5` | Global | Play / Pause preview |
+| `Ctrl/Cmd+R` | Global | Restart preview from frame 1 |
+| `F6` | Global | Step one frame (when paused) |
+| `Ctrl/Cmd+L` | Global | Toggle Loop playback |
+| `Ctrl/Cmd+E` | Global | Export GIF (save dialog + preview) |
+| `Ctrl/Cmd+I` | Global | Invert theme (Dark / Light) |
+| `Ctrl/Cmd+Shift+H` | Global | Toggle syntax colors |
+| `F8` / `Shift+F8` | Global | Jump to next / previous error or warning |
+| `F1` or `Ctrl/Cmd+/` | Global | Toggle Help overlay |
+| `Esc` | Global | Close active overlay |
+| `j` / `k` or `Up` / `Down`, `Enter` | Explorer | Navigate tree & open sketch / create from template |
+| `d` / `f` / `r` | Explorer | Duplicate example / Pick folder / Refresh sketches |
+| `j` / `k` or `Up` / `Down`, `Enter`, `Tab` | Output | Select diagnostic, jump to line, switch Problems / Raw |
+
+## Web editor (experimental)
+
+The repository also includes an experimental single-page browser editor under `web/editor/`. It pairs an in-browser Rust compiler Web Worker (`web/rustc-in-browser/`, using `rustc.wasm` and the `riwl_wasm.wasm` static linker) with the browser WebAssembly sketch runtime (`web/pkg/`, WebGPU with a CPU fallback) in the same monochrome terminal UI as the desktop editor.
+
+Because compilation runs entirely inside the browser against a prepacked sysroot (`std` plus `hipparchia-sketch`) with no Cargo resolver, sketches in the web editor are limited to `std` and Hipparchia — no external crates.
+
+The web editor is not hosted online; run it locally from a checkout of the repository. You need `cargo` with the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`), `node` (>= 20), `curl`, `tar`, `zstd`, `xz`, and `python3` (plus `wasm-pack` if passing `--rebuild`):
+
+```bash
+./web/editor/run.sh
+```
+
+On the first run, the script downloads and builds the compiler and runtime artifacts (stored gitignored under `web/rustc-in-browser/dist/`) and starts a local server. Open `http://127.0.0.1:4174/editor/` in your browser. Pass `HOST` / `PORT` environment variables to change the address, or `--rebuild` to rebuild all artifacts.
