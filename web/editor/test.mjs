@@ -24,10 +24,13 @@ import {
   defaultCoachModel,
   estimateTokens,
   FakeCoachBackend,
+  RETIRED_COACH_WEB_MODELS,
+  resolveInitialCoachModel,
   formatCoachError,
   formatCodeDiffSummary,
   formatCodeRationale,
   formatExplainResponse,
+  formatHintResponse,
   formatHistoryUserText,
   formatUserTurnLabel,
   isThinkingCapableModel,
@@ -45,6 +48,7 @@ import {
   setWebLlmImporterForTest,
   splitThinkingOutput,
   stripCodeBlocksForExplain,
+  stripLongCodeBlocksForHint,
   verifyCodeFixWith,
   WebLlmCoachBackend,
 } from "./dist/coach.js";
@@ -1058,18 +1062,26 @@ test("coach priority order keeps diagnostics and error region while trimming doc
 });
 
 test("COACH_WEB_MODELS records context windows and WebLlmCoachBackend passes context_window_size with 4K fallback", async () => {
-  const qwen15 = COACH_WEB_MODELS.find((m) => m.id === "Qwen2.5-Coder-1.5B-Instruct-q4f16_1-MLC");
-  const smol = COACH_WEB_MODELS.find((m) => m.id === "SmolLM2-1.7B-Instruct-q4f16_1-MLC");
-  const ministral = COACH_WEB_MODELS.find(
-    (m) => m.id === "Ministral-3-3B-Instruct-2512-BF16-q4f16_1-MLC",
+  assert.deepEqual(
+    COACH_WEB_MODELS.map((m) => m.id),
+    [
+      "Qwen3.5-4B-q4f16_1-MLC",
+      "Qwen3-4B-q4f16_1-MLC",
+      "Ministral-3-3B-Instruct-2512-BF16-q4f16_1-MLC",
+    ],
+    "web models should be ordered best-first with sub-60% models removed",
   );
-  assert.ok(qwen15 && qwen15.contextWindow === 8192 && qwen15.maxContextWindow >= 32768);
-  assert.equal(defaultCoachModel().id, qwen15.id, "Qwen2.5-Coder 1.5B stays the default");
-  assert.ok(smol && smol.contextWindow === 4096 && smol.maxContextWindow === 8192);
+  const qwen35 = COACH_WEB_MODELS[0];
+  const qwen3 = COACH_WEB_MODELS[1];
+  const ministral = COACH_WEB_MODELS[2];
+  assert.ok(qwen35 && qwen35.contextWindow === 8192 && qwen35.maxContextWindow >= 262144);
+  assert.equal(qwen35.supportsThinking, true);
+  assert.equal(defaultCoachModel().id, qwen35.id, "Qwen3.5 4B is the default");
+  assert.ok(qwen3 && qwen3.contextWindow === 8192 && qwen3.supportsThinking === true);
   assert.ok(
     ministral &&
       ministral.license === "Apache-2.0" &&
-      ministral.note === "large" &&
+      ministral.note === "lighter" &&
       ministral.contextWindow === 4096 &&
       ministral.maxContextWindow >= 131072,
   );
@@ -1077,10 +1089,32 @@ test("COACH_WEB_MODELS records context windows and WebLlmCoachBackend passes con
     !COACH_WEB_MODELS.some((m) => m.id.toLowerCase().includes("codestral")),
     "Codestral must not be in web COACH_WEB_MODELS",
   );
+  assert.ok(
+    !COACH_WEB_MODELS.some((m) => m.id.toLowerCase().includes("gemma")),
+    "Gemma 4 must not be in web COACH_WEB_MODELS",
+  );
 
-  // Low-RAM device falls back to 4096 for 1.5B model
-  assert.equal(resolveTargetContextWindow(qwen15, 4), 4096);
-  assert.equal(resolveTargetContextWindow(qwen15, 16), 8192);
+  // Existing users with a retired model keep it working when opted in; fresh setups get the new default.
+  assert.equal(
+    resolveInitialCoachModel("Qwen2.5-Coder-1.5B-Instruct-q4f16_1-MLC", true).id,
+    "Qwen2.5-Coder-1.5B-Instruct-q4f16_1-MLC",
+  );
+  assert.equal(
+    resolveInitialCoachModel("Qwen2.5-Coder-1.5B-Instruct-q4f16_1-MLC", true).retired,
+    true,
+  );
+  assert.equal(
+    resolveInitialCoachModel("Qwen2.5-Coder-1.5B-Instruct-q4f16_1-MLC", false).id,
+    qwen35.id,
+  );
+  assert.equal(resolveInitialCoachModel(null, false).id, qwen35.id);
+  assert.ok(
+    RETIRED_COACH_WEB_MODELS.every((m) => m.retired && m.note === "no longer offered"),
+  );
+
+  // Low-RAM device falls back to 4096 for 4B model
+  assert.equal(resolveTargetContextWindow(qwen35, 8), 4096);
+  assert.equal(resolveTargetContextWindow(qwen35, 16), 8192);
 
   resetWebLlmRuntimeStateForTest();
   const seenChatOpts = [];
@@ -1117,11 +1151,11 @@ test("COACH_WEB_MODELS records context windows and WebLlmCoachBackend passes con
 
   try {
     const backend = new WebLlmCoachBackend();
-    await backend.loadModel(qwen15.id, () => {});
+    await backend.loadModel(qwen35.id, () => {});
     assert.equal(seenChatOpts.length, 2);
     assert.equal(seenChatOpts[0]?.context_window_size, 8192);
     assert.equal(seenChatOpts[1]?.context_window_size, 4096);
-    assert.equal(backend.activeContextWindow(qwen15.id), 4096);
+    assert.equal(backend.activeContextWindow(qwen35.id), 4096);
   } finally {
     resetWebLlmRuntimeStateForTest();
   }
@@ -1595,7 +1629,7 @@ test("WebLlmCoachBackend uses Web Worker, sends enable_thinking=false only for t
 
   try {
     const backend = new WebLlmCoachBackend();
-    const qwen35 = "Qwen3.5-2B-q4f16_1-MLC";
+    const qwen35 = "Qwen3.5-4B-q4f16_1-MLC";
     await backend.loadModel(qwen35, () => {});
     assert.equal(workerEngineCalls, 1);
 
@@ -1625,20 +1659,368 @@ test("WebLlmCoachBackend uses Web Worker, sends enable_thinking=false only for t
     assert.equal(capturedReqs[0].messages[2].role, "assistant");
 
     // Non-thinking model must NOT send extra_body.enable_thinking
-    const qwen25 = "Qwen2.5-Coder-1.5B-Instruct-q4f16_1-MLC";
-    await backend.loadModel(qwen25, () => {});
+    const ministral = "Ministral-3-3B-Instruct-2512-BF16-q4f16_1-MLC";
+    await backend.loadModel(ministral, () => {});
     assert.equal(workerTerminated, 1, "switching models must terminate previous worker");
     await backend.streamChat({
-      modelId: qwen25,
+      modelId: ministral,
       prompt,
       signal: new AbortController().signal,
       onDelta: () => {},
     });
     assert.equal(capturedReqs[1].extra_body, undefined);
 
-    await backend.removeModel(qwen25);
+    await backend.removeModel(ministral);
     assert.equal(workerTerminated, 2, "removeModel must terminate active worker");
   } finally {
     resetWebLlmRuntimeStateForTest();
   }
+});
+
+test("estimateTokens stays above recorded real tokenizer counts", () => {
+  // Empirical prompt_tokens recorded on 01_circle_int_literals (HINT, 9,708 bytes):
+  // Gemma 4 = 4,049; Ministral 3 = 3,853; Qwen3.5 = 3,836; Qwen2.5 = 3,751.
+  const est = estimateTokens("a".repeat(9708));
+  for (const [model, real] of [
+    ["Gemma 4", 4049],
+    ["Ministral 3", 3853],
+    ["Qwen3.5", 3836],
+    ["Qwen2.5", 3751],
+  ]) {
+    assert.ok(est >= real, `estimateTokens (${est}) underestimated ${model} (${real})`);
+  }
+});
+
+test("trimmed API card keeps snake_case APIs for Processing camelCase calls", () => {
+  const sketch = [
+    "use hipparchia::prelude::*;",
+    "",
+    "fn draw() {",
+    "    background(0);",
+    "    rectMode(CENTER);",
+    "    noFill();",
+    "    stroke(127);",
+    "    strokeWeight(2.0);",
+    "    rect(64.0, 64.0, 60.0, 40.0);",
+    "}",
+    "",
+    "sketch!(fn draw);",
+  ].join("\n");
+  const diags = [
+    {
+      severity: "error",
+      code: "E0425",
+      message: "cannot find function `rectMode` in this scope",
+      label: null,
+      file: "sketch.rs",
+      line: 5,
+      col: 5,
+      colEnd: 13,
+    },
+    {
+      severity: "error",
+      code: "E0425",
+      message: "cannot find function `noFill` in this scope",
+      label: null,
+      file: "sketch.rs",
+      line: 6,
+      col: 5,
+      colEnd: 11,
+    },
+    {
+      severity: "error",
+      code: "E0425",
+      message: "cannot find function `strokeWeight` in this scope",
+      label: null,
+      file: "sketch.rs",
+      line: 8,
+      col: 5,
+      colEnd: 17,
+    },
+  ];
+  const prompt = assembleCoachPrompt({
+    mode: "code",
+    question: "",
+    sketchSource: sketch,
+    diagnostics: diags,
+    focusedDiagnostic: diags[0],
+    contextWindow: 4096,
+  });
+  assert.equal(prompt.apiCardTrimmed, true);
+  assert.ok(prompt.systemPrompt.includes("fn rect_mode(mode: RectMode)"));
+  assert.ok(prompt.systemPrompt.includes("fn no_fill()"));
+  assert.ok(prompt.systemPrompt.includes("fn stroke_weight(w: f32)"));
+});
+
+test("COACH_API_CARD clarifies highlight() sets fill to spot color and fill() overrides it", () => {
+  const lower = COACH_API_CARD.toLowerCase();
+  assert.ok(
+    lower.includes("highlight") &&
+      lower.includes("spot color") &&
+      lower.includes("fill()") &&
+      lower.includes("override"),
+  );
+});
+
+test("BM25 retrieval fixes circle/rotate/sketch bakeoff cases and reserves doc room in 4K CODE mode", () => {
+  const circleDiag = {
+    severity: "error",
+    code: "E0308",
+    message: "arguments to this function are incorrect",
+    label: null,
+    file: "sketch.rs",
+    line: 6,
+    col: 5,
+    colEnd: 11,
+  };
+  const circlePrompt = assembleCoachPrompt({
+    mode: "code",
+    question: "",
+    sketchSource:
+      "use hipparchia::prelude::*;\n\nfn draw() {\n    background(0);\n    fill(127);\n    circle(64, 64, 40);\n}\n\nsketch!(fn draw);\n",
+    diagnostics: [circleDiag],
+    focusedDiagnostic: circleDiag,
+    contextWindow: 4096,
+  });
+  assert.ok(circlePrompt.retrievedDocs.length >= 1, "4K CODE mode must reserve at least 1 ref page");
+  assert.equal(circlePrompt.retrievedDocs[0].slug, "circle");
+
+  const rotatePrompt = assembleCoachPrompt({
+    mode: "hint",
+    question: "Why is my square rotating so slowly?",
+    sketchSource:
+      "use hipparchia::prelude::*;\n\nfn draw() {\n    background(0);\n    rect_mode(RectMode::Center);\n    translate(64.0, 64.0);\n    let angle = frame_count() as f32 * 0.05;\n    rotate(angle);\n    fill(127);\n    square(0.0, 0.0, 48.0);\n}\n\nsketch!(fn draw);\n",
+    diagnostics: [],
+    focusedDiagnostic: null,
+    contextWindow: 4096,
+  });
+  assert.equal(rotatePrompt.retrievedDocs[0]?.slug, "rotate");
+
+  const e0601 = {
+    severity: "error",
+    code: "E0601",
+    message: "`main` function not found in crate `hipparchia_user_sketch`",
+    label: "consider adding a `main` function to `src/main.rs`",
+    file: "sketch.rs",
+    line: 7,
+    col: 2,
+    colEnd: 2,
+  };
+  const e0601Prompt = assembleCoachPrompt({
+    mode: "code",
+    question: "",
+    sketchSource:
+      "use hipparchia::prelude::*;\n\nfn draw() {\n    background(10);\n    fill(120);\n    circle(64.0, 64.0, 48.0);\n}\n",
+    diagnostics: [e0601],
+    focusedDiagnostic: e0601,
+    contextWindow: 4096,
+  });
+  assert.equal(e0601Prompt.retrievedDocs[0]?.slug, "sketch");
+});
+
+test("web CODE gate validates WGSL via hipparchia_wasm::validate_wgsl_shader and surfaces naga root cause", async () => {
+  const wasmJs = await import("../pkg/wasm/hipparchia_wasm.js");
+  const wasmBytes = fs.readFileSync(
+    path.join(REPO_ROOT, "web", "pkg", "wasm", "hipparchia_wasm_bg.wasm"),
+  );
+  wasmJs.initSync({ module: wasmBytes });
+  const validateWgsl = (src, uniformsSpec) => {
+    const err = wasmJs.validate_wgsl_shader(src, uniformsSpec);
+    if (!err) return null;
+    try {
+      return { message: err.message, line: err.line, column: err.column };
+    } finally {
+      err.free();
+    }
+  };
+
+  const brokenWgslReply = [
+    "Here is the shader:",
+    "```rust",
+    "use hipparchia::prelude::*;",
+    "#[derive(Default)] struct S { shader: PixelShader }",
+    "impl Sketch for S {",
+    "    fn setup(&mut self) {",
+    '        self.shader = PixelShader::new(r#"',
+    "            fn shade(uv: vec2f, color: vec4f) -> vec4f {",
+    "                let g = uv.x;",
+    "                return vec3f(g, g, g);",
+    "            }",
+    '        "#);',
+    "    }",
+    "    fn draw(&mut self) { draw_shader(&self.shader); }",
+    "}",
+    "sketch!(S);",
+    "```",
+  ].join("\n");
+
+  const rejected = await verifyCodeFixWith(
+    brokenWgslReply,
+    async () => ({ ok: true }),
+    undefined,
+    validateWgsl,
+  );
+  assert.equal(rejected.ok, false);
+  if (!rejected.ok) {
+    assert.ok(rejected.reason.includes("[WGSL]"), `got: ${rejected.reason}`);
+    assert.ok(
+      rejected.reason.toLowerCase().includes("does not match"),
+      `expected naga root cause in reason, got: ${rejected.reason}`,
+    );
+  }
+
+  const fixedWgslReply = brokenWgslReply.replace(
+    "return vec3f(g, g, g);",
+    "return vec4f(g, g, g, 1.0);",
+  );
+  const accepted = await verifyCodeFixWith(
+    fixedWgslReply,
+    async () => ({ ok: true }),
+    undefined,
+    validateWgsl,
+  );
+  assert.equal(accepted.ok, true);
+});
+
+test("WebLlmCoachBackend ignores reasoning_content, errors if starved, and disables thinking for Gemma 4", async () => {
+  assert.equal(isThinkingCapableModel("gemma-4-E2B-it-q4f16_1-MLC"), true);
+  assert.equal(isThinkingCapableModel("gemma4:e4b"), true);
+  assert.equal(isThinkingCapableModel("smollm3:3b"), true);
+
+  resetWebLlmRuntimeStateForTest();
+  let callIdx = 0;
+  const seenReqs = [];
+  setWebLlmImporterForTest(async () => ({
+    async CreateMLCEngine() {
+      return {
+        chat: {
+          completions: {
+            async create(req) {
+              seenReqs.push(req);
+              const idx = callIdx++;
+              return (async function* () {
+                if (idx === 0) {
+                  yield { choices: [{ delta: { reasoning_content: "hidden thinking" } }] };
+                  yield { choices: [{ delta: { content: "Visible answer." } }] };
+                } else {
+                  yield { choices: [{ delta: { reasoning_content: "exhausted budget" } }] };
+                }
+              })();
+            },
+          },
+        },
+        interruptGenerate() {},
+        async unload() {},
+      };
+    },
+    async hasModelInCache() {
+      return false;
+    },
+    async deleteModelAllInfoInCache() {},
+  }));
+
+  try {
+    const backend = new WebLlmCoachBackend();
+    await backend.loadModel("gemma-4-E2B-it-q4f16_1-MLC", () => {});
+    const prompt = assembleCoachPrompt({
+      mode: "hint",
+      question: "help",
+      sketchSource: "fn draw() { circle(64, 64, 40); }",
+      diagnostics: [],
+      focusedDiagnostic: null,
+    });
+    const text = await backend.streamChat({
+      modelId: "gemma-4-E2B-it-q4f16_1-MLC",
+      prompt,
+      signal: new AbortController().signal,
+      onDelta: () => {},
+    });
+    assert.equal(text, "Visible answer.");
+    assert.equal(seenReqs[0].extra_body?.enable_thinking, false);
+
+    await assert.rejects(
+      () =>
+        backend.streamChat({
+          modelId: "gemma-4-E2B-it-q4f16_1-MLC",
+          prompt,
+          signal: new AbortController().signal,
+          onDelta: () => {},
+        }),
+      /reasoning tokens/i,
+    );
+    const mapped = formatCoachError(new Error("The model returned only hidden reasoning tokens"));
+    assert.ok(mapped.summary.toLowerCase().includes("reasoning"));
+  } finally {
+    resetWebLlmRuntimeStateForTest();
+  }
+});
+
+test("ASK mode labels typed questions as [ASK] and states 0-error build status for bouncing-ball no-problem case", () => {
+  const variablesSketch = fs.readFileSync(
+    path.join(REPO_ROOT, "examples", "variables.rs"),
+    "utf8",
+  );
+  const userMsg =
+    "the canvas is white and the ball is bouncing correctly in black. that's the intended render, so there is no issues";
+
+  assert.equal(formatUserTurnLabel("ask", userMsg, null), `[ASK] ${userMsg}`);
+
+  const prompt = assembleCoachPrompt({
+    mode: "ask",
+    question: userMsg,
+    sketchSource: variablesSketch,
+    diagnostics: [],
+    focusedDiagnostic: null,
+    contextWindow: 8192,
+  });
+  assert.ok(prompt.systemPrompt.includes("Mode: ASK"));
+  assert.ok(
+    prompt.systemPrompt.includes("at face value") &&
+      prompt.systemPrompt.includes("nothing needs fixing"),
+  );
+  assert.ok(
+    prompt.userPrompt.toLowerCase().includes("the sketch compiles and runs with no errors"),
+    `expected explicit clean-build status in userPrompt, got: ${prompt.userPrompt}`,
+  );
+  assert.ok(prompt.userPrompt.includes(userMsg));
+});
+
+test("HINT mode forbids and strips multi-line code blocks while allowing at most one concise snippet", () => {
+  const instr = modeSystemInstruction("hint");
+  assert.ok(instr.includes("Do NOT provide the full fixed sketch"));
+  assert.ok(instr.includes("multi-line code blocks"));
+
+  const fullDump = [
+    "Check the order of calls. Here is the updated sketch:",
+    "",
+    "```rust",
+    "use hipparchia::prelude::*;",
+    "fn draw() {",
+    "    background(120);",
+    "    circle(64.0, 64.0, 16.0);",
+    "}",
+    "sketch!(fn draw);",
+    "```",
+    "",
+    "See https://timrodenbroeker.github.io/hipparchia/reference/circle/.",
+  ].join("\n");
+  const stripped = formatHintResponse(fullDump, true);
+  assert.ok(stripped.includes("Check the order of calls."));
+  assert.ok(!stripped.includes("Here is the updated sketch:"));
+  assert.ok(!stripped.includes("use hipparchia::prelude::*;"));
+  assert.ok(!stripped.includes("sketch!(fn draw);"));
+  assert.ok(stripped.includes("reference/circle/"));
+
+  // Concise one-line snippet is allowed
+  const oneLiner =
+    "Pass `f32` values to `circle()`:\n```rust\ncircle(64.0, 64.0, 40.0);\n```\nSee https://timrodenbroeker.github.io/hipparchia/reference/circle/.";
+  assert.ok(stripLongCodeBlocksForHint(oneLiner).includes("circle(64.0, 64.0, 40.0);"));
+
+  // Unclosed fence while streaming stays hidden
+  const streaming = "Check the types. Try this:\n```rust\nuse hipparchia::prelude::*;";
+  assert.equal(formatHintResponse(streaming, false), "Check the types.");
+
+  // Code-only reply gets a clean fallback note once finished
+  const codeOnly = "```rust\nfn draw() {\n    circle(64.0, 64.0, 40.0);\n}\n```";
+  assert.match(formatHintResponse(codeOnly, true), /full code block instead of a short hint/i);
 });

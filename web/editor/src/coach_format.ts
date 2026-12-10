@@ -10,12 +10,12 @@ import {
   type RustToken,
 } from "./syntax.js";
 
-export type CoachModeKind = "hint" | "explain" | "code";
+export type CoachModeKind = "hint" | "explain" | "code" | "ask";
 
 /**
  * Returns true when `modelId` belongs to a thinking/reasoning-capable family
- * (Qwen3, Qwen3.5, DeepSeek-R1, QwQ, MiniCPM5) where the runtime's no-think
- * option (`enable_thinking: false`) should be sent.
+ * (Gemma 4, Qwen3, Qwen3.5, Qwen4, SmolLM3, DeepSeek-R1, QwQ, MiniCPM5) where
+ * the runtime's no-think option (`enable_thinking: false`) should be sent.
  */
 export function isThinkingCapableModel(modelId: string): boolean {
   const lower = modelId.trim().toLowerCase();
@@ -24,6 +24,12 @@ export function isThinkingCapableModel(modelId: string): boolean {
     /(?:^|[^a-z0-9])qwen3(?:\.\d+)?(?:$|[^a-z0-9])/.test(lower) ||
     lower.includes("qwen3.5") ||
     lower.includes("qwen3-") ||
+    lower.includes("qwen4") ||
+    lower.includes("gemma-4") ||
+    lower.includes("gemma4") ||
+    lower.includes("gemma_4") ||
+    lower.includes("smollm3") ||
+    lower.includes("smollm-3") ||
     lower.includes("deepseek-r1") ||
     /(?:^|[^a-z0-9])qwq(?:$|[^a-z0-9])/.test(lower) ||
     lower.includes("minicpm5")
@@ -688,6 +694,8 @@ export function formatUserTurnLabel(
       return `${tag} Explain current sketch`;
     case "code":
       return `${tag} Fix current sketch`;
+    case "ask":
+      return `${tag} Question about current sketch`;
   }
 }
 

@@ -5,6 +5,7 @@
 // - Model weights are cached lazily by WebLLM (Cache API / IndexedDB) and are
 //   never precached by the PWA service worker.
 // - Model-agnostic chat messages (no Qwen-specific prompt tokens).
+import { buildWgslDiagnostics, } from "./autocomplete.js";
 import { COACH_API_CARD, COACH_REFERENCE_DOCS, } from "./coach_catalogue.js";
 import { isThinkingCapableModel, splitThinkingOutput, } from "./coach_format.js";
 export { formatHistoryUserText, formatUserTurnLabel, isSafeLinkUrl, isThinkingCapableModel, mdBlockKey, parseCoachMarkdown, parseInlineMarkdown, renderCoachMarkdownToHtml, renderHighlightedCodeBlockHtml, renderMdBlockToHtml, splitThinkingOutput, } from "./coach_format.js";
@@ -14,21 +15,61 @@ export const WEBLLM_RUNTIME_CACHE = "hipparchia-coach-runtime-v1";
 export const DEFAULT_COACH_CONTEXT_WINDOW = 4096;
 export const CHAT_FRAMING_OVERHEAD_TOKENS = 64;
 /**
- * Editable list of prebuilt `@mlc-ai/web-llm@0.2.89` models.
+ * Editable list of prebuilt `@mlc-ai/web-llm@0.2.89` models, ordered best-first.
  * Any model from WebLLM's `prebuiltAppConfig.model_list` can be added here;
  * prompts use standard OpenAI chat messages so each model's own template applies.
  *
  * Context windows and VRAM figures are based on `@mlc-ai/web-llm@0.2.89`'s
- * `prebuiltAppConfig.model_list` (which defaults to 4096) plus each model's
- * native `mlc-chat-config.json` KV-cache cost when raised to 8192:
- * - Qwen2.5-Coder 1.5B (GQA 2 KV heads, max 32K): +112 MB for 8K
- * - Qwen2.5-Coder 0.5B (GQA 2 KV heads, max 32K): +48 MB for 8K
- * - Qwen3.5 2B (hybrid GQA, max 256K): up to +192 MB for 8K
- * - SmolLM2 1.7B (MHA 32 KV heads, max 8K): +768 MB for 8K, so keep 4K default
- * - Llama 3.2 1B (GQA 8 KV heads, max 128K): +128 MB for 8K
+ * `prebuiltAppConfig.model_list` plus each model's native `mlc-chat-config.json`:
+ * - Qwen3.5 4B (hybrid GQA, max 256K): 8K default with 4K fallback, thinking disabled
+ * - Qwen3 4B (GQA, max 40K): 8K default with 4K fallback, thinking disabled
  * - Ministral 3 3B (GQA 8 KV heads, max 256K, 2864 MB @ 4K): keep 4K to stay within ~2.9 GB VRAM
  */
 export const COACH_WEB_MODELS = [
+    {
+        id: "Qwen3.5-4B-q4f16_1-MLC",
+        label: "Qwen3.5 4B",
+        downloadMB: 2273,
+        vramMB: 3868,
+        contextWindow: 8192,
+        maxContextWindow: 262144,
+        fallbackContextWindow: 4096,
+        license: "Apache-2.0",
+        recommendedRamGB: 12,
+        note: "default",
+        isDefault: true,
+        supportsThinking: true,
+    },
+    {
+        id: "Qwen3-4B-q4f16_1-MLC",
+        label: "Qwen3 4B",
+        downloadMB: 2171,
+        vramMB: 3432,
+        contextWindow: 8192,
+        maxContextWindow: 40960,
+        fallbackContextWindow: 4096,
+        license: "Apache-2.0",
+        recommendedRamGB: 12,
+        supportsThinking: true,
+    },
+    {
+        id: "Ministral-3-3B-Instruct-2512-BF16-q4f16_1-MLC",
+        label: "Ministral 3 3B",
+        downloadMB: 1856,
+        vramMB: 2864,
+        contextWindow: 4096,
+        maxContextWindow: 262144,
+        fallbackContextWindow: 4096,
+        license: "Apache-2.0",
+        recommendedRamGB: 12,
+        note: "lighter",
+    },
+];
+/**
+ * Previously offered models kept only so existing users who already downloaded
+ * one are not broken and can see it marked "no longer offered" with [REMOVE].
+ */
+export const RETIRED_COACH_WEB_MODELS = [
     {
         id: "Qwen2.5-Coder-1.5B-Instruct-q4f16_1-MLC",
         label: "Qwen2.5-Coder 1.5B",
@@ -39,8 +80,8 @@ export const COACH_WEB_MODELS = [
         fallbackContextWindow: 4096,
         license: "Apache-2.0",
         recommendedRamGB: 8,
-        note: "default",
-        isDefault: true,
+        note: "no longer offered",
+        retired: true,
     },
     {
         id: "Qwen2.5-Coder-0.5B-Instruct-q4f16_1-MLC",
@@ -52,7 +93,8 @@ export const COACH_WEB_MODELS = [
         fallbackContextWindow: 4096,
         license: "Apache-2.0",
         recommendedRamGB: 4,
-        note: "lightweight",
+        note: "no longer offered",
+        retired: true,
     },
     {
         id: "Qwen3.5-2B-q4f16_1-MLC",
@@ -64,7 +106,9 @@ export const COACH_WEB_MODELS = [
         fallbackContextWindow: 4096,
         license: "Apache-2.0",
         recommendedRamGB: 12,
+        note: "no longer offered",
         supportsThinking: true,
+        retired: true,
     },
     {
         id: "SmolLM2-1.7B-Instruct-q4f16_1-MLC",
@@ -76,6 +120,8 @@ export const COACH_WEB_MODELS = [
         fallbackContextWindow: 4096,
         license: "Apache-2.0",
         recommendedRamGB: 8,
+        note: "no longer offered",
+        retired: true,
     },
     {
         id: "Llama-3.2-1B-Instruct-q4f16_1-MLC",
@@ -87,18 +133,8 @@ export const COACH_WEB_MODELS = [
         fallbackContextWindow: 4096,
         license: "Llama-3.2",
         recommendedRamGB: 4,
-    },
-    {
-        id: "Ministral-3-3B-Instruct-2512-BF16-q4f16_1-MLC",
-        label: "Ministral 3 3B",
-        downloadMB: 1856,
-        vramMB: 2864,
-        contextWindow: 4096,
-        maxContextWindow: 262144,
-        fallbackContextWindow: 4096,
-        license: "Apache-2.0",
-        recommendedRamGB: 16,
-        note: "large",
+        note: "no longer offered",
+        retired: true,
     },
 ];
 export function defaultCoachModel() {
@@ -107,7 +143,29 @@ export function defaultCoachModel() {
 export function findCoachModel(id) {
     if (!id)
         return defaultCoachModel();
-    return COACH_WEB_MODELS.find((m) => m.id === id) ?? defaultCoachModel();
+    return (COACH_WEB_MODELS.find((m) => m.id === id) ??
+        RETIRED_COACH_WEB_MODELS.find((m) => m.id === id) ??
+        defaultCoachModel());
+}
+/**
+ * Resolves the initial web model from saved state:
+ * - Offered models are preserved.
+ * - Previously downloaded retired models are preserved when the user already
+ *   opted in so existing setups keep working until they switch or click [REMOVE].
+ * - Fresh setups (not opted in, or no saved model) use the new default.
+ */
+export function resolveInitialCoachModel(savedId, optedIn) {
+    if (savedId) {
+        const offered = COACH_WEB_MODELS.find((m) => m.id === savedId);
+        if (offered)
+            return offered;
+        if (optedIn) {
+            const retired = RETIRED_COACH_WEB_MODELS.find((m) => m.id === savedId);
+            if (retired)
+                return retired;
+        }
+    }
+    return defaultCoachModel();
 }
 /**
  * Picks the context window to request from WebLLM for `model` on the current
@@ -233,6 +291,9 @@ const STOPWORDS = new Set([
     "are", "not", "but", "you", "can", "use", "how", "why", "what", "does",
     "when", "found", "expected", "error", "warning", "help", "note", "line",
     "src", "rs",
+    "is", "to", "in", "of", "on", "or", "as", "at", "by", "be", "do", "if",
+    "it", "my", "so", "an", "we", "me", "us", "up", "am", "was", "has", "had",
+    "its",
 ]);
 function splitCamelCase(word) {
     const parts = [];
@@ -253,28 +314,62 @@ function splitCamelCase(word) {
         parts.push(cur);
     return parts;
 }
+function isAllDigits(word) {
+    if (word.length === 0)
+        return false;
+    for (let i = 0; i < word.length; i++) {
+        const c = word.charCodeAt(i);
+        if (c < 48 || c > 57)
+            return false;
+    }
+    return true;
+}
+function lightQueryStems(tok) {
+    const out = [];
+    if (tok.length > 5 && tok.endsWith("ing")) {
+        const base = tok.slice(0, -3);
+        out.push(base, `${base}e`);
+        if (base.length >= 3 && base[base.length - 1] === base[base.length - 2]) {
+            out.push(base.slice(0, -1));
+        }
+    }
+    else if (tok.length > 4 && tok.endsWith("ed")) {
+        const base = tok.slice(0, -2);
+        out.push(base, `${base}e`);
+    }
+    else if (tok.length > 5 && tok.endsWith("s") && !tok.endsWith("ss")) {
+        out.push(tok.slice(0, -1));
+    }
+    return out;
+}
 export function tokenizeBm25(text) {
     const tokens = [];
     const matches = text.match(/[A-Za-z0-9_]+/g);
     if (!matches)
         return tokens;
     for (const word of matches) {
+        if (isAllDigits(word))
+            continue;
         const lower = word.toLowerCase();
         if (lower.length >= 2 && !STOPWORDS.has(lower)) {
             tokens.push(lower);
         }
         if (lower.includes("_")) {
             for (const part of lower.split("_")) {
-                if (part.length >= 2 && !STOPWORDS.has(part)) {
+                if (part.length >= 2 && !isAllDigits(part) && !STOPWORDS.has(part)) {
                     tokens.push(part);
                 }
             }
         }
         const camel = splitCamelCase(word);
         if (camel.length > 1) {
+            const snake = camel.map((part) => part.toLowerCase()).join("_");
+            if (snake.length >= 2 && !STOPWORDS.has(snake) && snake !== lower) {
+                tokens.push(snake);
+            }
             for (const part of camel) {
                 const p = part.toLowerCase();
-                if (p.length >= 2 && !STOPWORDS.has(p) && p !== lower) {
+                if (p.length >= 2 && !isAllDigits(p) && !STOPWORDS.has(p) && p !== lower) {
                     tokens.push(p);
                 }
             }
@@ -324,21 +419,43 @@ function getBm25Index() {
     cachedBm25Index = { docTfs, docLens, df, avgDl };
     return cachedBm25Index;
 }
-export function retrieveReferenceDocs(query, topK = 3) {
+export function retrieveReferenceDocs(query, topK = 3, priorityIdents) {
     if (topK <= 0 || COACH_REFERENCE_DOCS.length === 0)
         return [];
     let expanded = query;
     const lower = query.toLowerCase();
+    const extraPriority = new Set(priorityIdents ?? []);
     if (lower.includes("e0601") || lower.includes("main` function not found")) {
-        expanded += " sketch entry point main";
+        expanded += " sketch entry point";
+        extraPriority.add("sketch");
     }
     if (lower.includes("wgsl") || lower.includes("fn shade") || lower.includes("shader")) {
         expanded += " pixel_shader draw_shader uniform";
+        extraPriority.add("pixel_shader");
     }
-    const queryTokens = tokenizeBm25(expanded);
-    if (queryTokens.length === 0)
+    const rawQueryTokens = tokenizeBm25(expanded);
+    if (rawQueryTokens.length === 0)
         return [];
     const { docTfs, docLens, df, avgDl } = getBm25Index();
+    const queryCounts = new Map();
+    const queryTokens = [];
+    const pushQueryTok = (tok) => {
+        const count = queryCounts.get(tok) ?? 0;
+        if (count < 2) {
+            queryCounts.set(tok, count + 1);
+            queryTokens.push(tok);
+        }
+    };
+    for (const tok of rawQueryTokens) {
+        pushQueryTok(tok);
+        if (!df.has(tok)) {
+            for (const stem of lightQueryStems(tok)) {
+                if (df.has(stem) && !STOPWORDS.has(stem)) {
+                    pushQueryTok(stem);
+                }
+            }
+        }
+    }
     const nDocs = COACH_REFERENCE_DOCS.length;
     const k1 = 1.5;
     const b = 0.75;
@@ -363,6 +480,9 @@ export function retrieveReferenceDocs(query, topK = 3) {
         if (uniqueQuery.has(cleanTitle) || uniqueQuery.has(slugLower)) {
             score += 6.0;
         }
+        if (extraPriority.has(cleanTitle) || extraPriority.has(slugLower)) {
+            score += 10.0;
+        }
         if (score > 0) {
             scored.push({ score, idx });
         }
@@ -373,23 +493,26 @@ export function retrieveReferenceDocs(query, topK = 3) {
 export function modeSystemInstruction(mode) {
     switch (mode) {
         case "hint":
-            return "Mode: HINT. Give a concise, beginner-friendly nudge in 2-4 sentences pointing the learner toward the cause and the relevant Hipparchia function or concept. Include the exact reference page URL from the provided Hipparchia Reference snippets. Do NOT provide the full fixed sketch or complete solution code.";
+            return "Mode: HINT. Give a concise, beginner-friendly nudge in 2-4 sentences pointing the learner toward the cause and the relevant Hipparchia function or concept. Include the exact reference page URL from the provided Hipparchia Reference snippets. Do NOT provide the full fixed sketch, multi-line code blocks, or complete solution code (keep at most a single one-line snippet).";
         case "explain":
             return "Mode: EXPLAIN. Answer in plain prose only: explain in beginner-friendly terms what the compiler error or Hipparchia concept means and why it happens, grounded in the Hipparchia API card and reference snippets below. Mention the relevant Hipparchia reference link. Do NOT include any fenced code blocks or rewritten sketch code (short inline identifier names in backticks are fine).";
         case "code":
             return "Mode: CODE. Fix ONLY the broken line(s) using real Hipparchia APIs from the API card below. Reply with one short sentence stating what changed, then put ONLY the corrected line(s) (or corrected function) inside a single fenced ```rust ... ``` code block on its own lines. Do NOT repeat unchanged parts of the sketch or invent extra structs.";
+        case "ask":
+            return "Mode: ASK. Answer the user's message directly and concisely, grounded in the Hipparchia API card, reference snippets, and current sketch below. Take the user's description of the visual output at face value. If the sketch compiles and runs with no errors and the user is not reporting a problem, confirm plainly that nothing needs fixing and do NOT invent bugs or suggest unsolicited rewrites. Mention relevant Hipparchia reference links when helpful.";
     }
 }
 /**
  * Conservative token estimator for Rust/WGSL code + English prompts.
- * Dense Rust/WGSL prompts tokenize at ~2.8-2.9 chars/token in Qwen/Llama BPE,
- * so `ceil(chars * 3 / 8)` (~2.67 chars/token) stays conservatively above the
- * actual token count.
+ * Empirical measurements across Gemma 4, Qwen3.5, Qwen3, Qwen2.5, and Ministral
+ * show dense Rust/WGSL prompts tokenize as tightly as ~2.40 bytes/token, so
+ * `ceil(chars / 2)` (2.0 chars/token) stays safely above real token counts and
+ * prevents context-window truncation.
  */
 export function estimateTokens(text) {
     if (!text)
         return 0;
-    return Math.ceil((text.length * 3) / 8);
+    return Math.ceil(text.length / 2);
 }
 /**
  * Output tokens reserved for the model's reply per Coach mode.
@@ -402,6 +525,8 @@ export function reservedOutputTokens(mode) {
             return 640;
         case "code":
             return 1024;
+        case "ask":
+            return 512;
     }
 }
 /**
@@ -417,7 +542,7 @@ export function promptTokenBudget(contextWindow, mode) {
 function maxCharsForTokens(maxTokens) {
     if (maxTokens <= 0)
         return 0;
-    return Math.floor((maxTokens * 8) / 3);
+    return maxTokens * 2;
 }
 function truncateToTokenBudget(text, maxTokens) {
     if (maxTokens <= 0 || !text)
@@ -471,6 +596,37 @@ function collectIdentifiers(text, out) {
         const lower = m.toLowerCase();
         if (lower.length >= 2) {
             out.add(lower);
+        }
+        const camel = splitCamelCase(m);
+        if (camel.length > 1) {
+            const snake = camel.map((part) => part.toLowerCase()).join("_");
+            if (snake.length >= 2) {
+                out.add(snake);
+            }
+            for (const part of camel) {
+                const p = part.toLowerCase();
+                if (p.length >= 2 && !STOPWORDS.has(p)) {
+                    out.add(p);
+                }
+            }
+        }
+    }
+}
+function collectPriorityIdentifiers(text, out) {
+    const matches = text.match(/[A-Za-z_][A-Za-z0-9_]*/g);
+    if (!matches)
+        return;
+    for (const m of matches) {
+        const lower = m.toLowerCase();
+        if (lower.length >= 2 && !STOPWORDS.has(lower)) {
+            out.add(lower);
+        }
+        const camel = splitCamelCase(m);
+        if (camel.length > 1) {
+            const snake = camel.map((part) => part.toLowerCase()).join("_");
+            if (snake.length >= 2 && !STOPWORDS.has(snake)) {
+                out.add(snake);
+            }
         }
     }
 }
@@ -864,37 +1020,86 @@ export function assembleCoachPrompt(ctx) {
     const budget = promptTokenBudget(contextWindow, ctx.mode);
     const sketchLines = ctx.sketchSource.split("\n");
     const queryParts = [];
+    const diagPriorityIdents = new Set();
     if (ctx.question.trim()) {
         queryParts.push(ctx.question.trim());
     }
+    const queryDiags = [];
+    const sameDiag = (a, b) => a.line === b.line &&
+        a.col === b.col &&
+        a.code === b.code &&
+        a.message === b.message &&
+        a.label === b.label;
     if (ctx.focusedDiagnostic) {
-        queryParts.push(diagnosticQueryText(ctx.focusedDiagnostic, sketchLines));
+        queryDiags.push(ctx.focusedDiagnostic);
     }
     for (const d of ctx.diagnostics.slice(0, 4)) {
+        if (!queryDiags.some((existing) => sameDiag(existing, d))) {
+            queryDiags.push(d);
+        }
+    }
+    for (const d of queryDiags) {
         queryParts.push(diagnosticQueryText(d, sketchLines));
+        collectPriorityIdentifiers(d.message, diagPriorityIdents);
+        if (d.label) {
+            collectPriorityIdentifiers(d.label, diagPriorityIdents);
+        }
+        const srcLine = sketchLines[Math.max(0, d.line - 1)];
+        if (srcLine) {
+            collectPriorityIdentifiers(srcLine, diagPriorityIdents);
+        }
     }
     const query = queryParts.join("\n").trim() || ctx.sketchSource;
-    const candidateDocs = retrieveReferenceDocs(query, 3);
+    let candidateDocs = retrieveReferenceDocs(query, 3, diagPriorityIdents);
+    if (candidateDocs.length === 0 && ctx.sketchSource.trim()) {
+        candidateDocs = retrieveReferenceDocs(ctx.sketchSource, 3);
+    }
     // Priority 1: System + mode instructions + user question/task footer
     const sysBaseParts = [
         "You are the local Hipparchia Coach inside the Hipparchia creative-coding editor.",
         modeSystemInstruction(ctx.mode),
-        "Only use real Hipparchia APIs from the API card below. Never invent Processing/p5.js functions (like createCanvas or background(r,g,b)) or GLSL syntax.",
+        "Only use real Hipparchia APIs from the API card below. Never invent Processing/p5.js functions (like createCanvas or background(r,g,b)) or GLSL syntax. Take the user's description of the visual output at face value, never invent compiler errors or bugs that are not present, and say plainly when nothing needs fixing.",
     ];
     const sysBase = sysBaseParts.join("\n");
+    const hasErrors = ctx.focusedDiagnostic !== null ||
+        ctx.diagnostics.some((d) => d.severity === "error");
     const trimmedQ = ctx.question.trim();
     const rawFooter = !trimmedQ
         ? ctx.mode === "hint"
-            ? "Give me a short hint for the current error or sketch, plus the relevant reference link."
+            ? hasErrors
+                ? "Give me a short hint for the current error or sketch, plus the relevant reference link."
+                : "Give a short, helpful tip or observation about the current sketch (it currently compiles and runs with no errors), plus the relevant reference link."
             : ctx.mode === "explain"
-                ? "Explain the current error clearly and why it happens in Hipparchia."
-                : "Fix the error on the failing line and reply with one short sentence plus ONLY the fixed line(s) inside a ```rust code block."
+                ? hasErrors
+                    ? "Explain the current error clearly and why it happens in Hipparchia."
+                    : "Explain clearly how the current sketch works in Hipparchia (it currently compiles and runs with no errors)."
+                : ctx.mode === "code"
+                    ? hasErrors
+                        ? "Fix the error on the failing line and reply with one short sentence plus ONLY the fixed line(s) inside a ```rust code block."
+                        : "The current sketch compiles and runs with no errors; only suggest a change if there is a clear issue, otherwise say plainly that nothing needs fixing."
+                    : "Answer the user's question about the current sketch."
         : `Question: ${trimmedQ}`;
     const maxFooterTokens = Math.max(48, Math.min(384, Math.floor(budget / 4)));
     const userFooter = truncateToTokenBudget(rawFooter, maxFooterTokens);
     let remaining = Math.max(0, budget - estimateTokens(sysBase) - estimateTokens(userFooter) - 4);
-    // Priority 2: Diagnostics (focused first, then up to 8 diagnostics)
+    // Priority 2: Diagnostics or explicit clean-build status
     const diagParts = [];
+    if (ctx.focusedDiagnostic === null && ctx.diagnostics.length === 0 && remaining > 16) {
+        const cleanStatus = "Sketch status: The sketch compiles and runs with no errors or warnings.\n\n";
+        const cost = estimateTokens(cleanStatus);
+        if (cost <= remaining) {
+            diagParts.push(cleanStatus);
+            remaining -= cost;
+        }
+    }
+    else if (ctx.focusedDiagnostic === null && !hasErrors && remaining > 16) {
+        const warnStatus = "Sketch status: The sketch compiles and runs with no errors (only warnings below).\n";
+        const cost = estimateTokens(warnStatus);
+        if (cost <= remaining) {
+            diagParts.push(warnStatus);
+            remaining -= cost;
+        }
+    }
     if (ctx.focusedDiagnostic && remaining > 16) {
         const focusedCap = Math.min(remaining, Math.max(96, Math.floor(remaining / 2)));
         const focusedBlock = truncateToTokenBudget(`Focused diagnostic:\n${formatDiagnosticLine(ctx.focusedDiagnostic, sketchLines)}\n\n`, focusedCap);
@@ -940,11 +1145,13 @@ export function assembleCoachPrompt(ctx) {
     const diagnosticsText = diagParts.join("");
     // Priority 3: The sketch (full if it fits, else error region + signatures)
     // When the sketch itself does not fit and must be trimmed anyway, leave a small
-    // slice for the trimmed API card so the model stays grounded in real Hipparchia APIs.
+    // slice for the trimmed API card and at least one reference doc.
     const fullSketchCandidateTokens = estimateTokens(ctx.sketchSource) + sketchLines.length * 3 + 24;
     let sketchBudget = remaining;
     if (fullSketchCandidateTokens > remaining && remaining > 260) {
-        const apiReserve = Math.min(320, Math.floor(remaining * 0.2));
+        const apiReserve = remaining > 400
+            ? Math.min(560, Math.floor(remaining * 0.25))
+            : Math.min(320, Math.floor(remaining * 0.2));
         sketchBudget = Math.max(128, remaining - apiReserve);
     }
     const sketchResult = formatSketchWithinBudget(sketchLines, ctx, sketchBudget);
@@ -954,7 +1161,11 @@ export function assembleCoachPrompt(ctx) {
     const HISTORY_MSG_OVERHEAD = 6;
     const historyMessages = [];
     if (ctx.history && ctx.history.length > 0 && remaining > 40) {
-        const apiReserve = remaining > 300 ? Math.min(240, Math.floor(remaining * 0.25)) : 0;
+        const apiReserve = remaining > 500
+            ? Math.min(480, Math.floor(remaining / 3))
+            : remaining > 300
+                ? Math.min(240, Math.floor(remaining * 0.25))
+                : 0;
         const historyBudget = Math.min(Math.max(0, remaining - apiReserve), Math.max(64, Math.floor(budget * 0.3)));
         const keptPairs = [];
         let usedHistoryTokens = 0;
@@ -999,14 +1210,23 @@ export function assembleCoachPrompt(ctx) {
         remaining = Math.max(0, remaining - usedHistoryTokens);
     }
     // Priority 5: The API card (full if it fits, else trimmed to identifiers in sketch/diagnostics/question/history)
+    // Reserve a minimum slice for at least one retrieved reference page when candidate docs exist
+    // so the full API card never crowds out all reference docs (especially in CODE mode at 4K).
+    const docsHeading = "\n\nRelevant Hipparchia Reference pages:";
+    const headingCost = estimateTokens(docsHeading);
+    const minDocReserve = candidateDocs.length > 0 && remaining > headingCost + 160
+        ? Math.min(headingCost +
+            Math.max(80, Math.min(180, estimateTokens(formatRefDocFull(candidateDocs[0])))), Math.floor(remaining / 4))
+        : 0;
+    const apiCardBudget = Math.max(0, remaining - minDocReserve);
     let apiCardText = "";
     let apiCardTrimmed = false;
     const fullApiCardCost = estimateTokens(`\n\n${COACH_API_CARD}`);
-    if (fullApiCardCost <= remaining) {
+    if (fullApiCardCost <= apiCardBudget) {
         apiCardText = COACH_API_CARD;
         remaining -= fullApiCardCost;
     }
-    else if (remaining > 24) {
+    else if (apiCardBudget > 24) {
         const idents = new Set();
         collectIdentifiers(ctx.sketchSource, idents);
         collectIdentifiers(ctx.question, idents);
@@ -1019,7 +1239,7 @@ export function assembleCoachPrompt(ctx) {
         for (const d of ctx.diagnostics.slice(0, 8)) {
             collectIdentifiers(formatDiagnosticLine(d), idents);
         }
-        const trimmedCard = buildTrimmedApiCard(idents, Math.max(0, remaining - 2));
+        const trimmedCard = buildTrimmedApiCard(idents, Math.max(0, apiCardBudget - 2));
         if (trimmedCard) {
             const cost = estimateTokens(`\n\n${trimmedCard}`);
             if (cost <= remaining) {
@@ -1035,8 +1255,6 @@ export function assembleCoachPrompt(ctx) {
     // Priority 6: Retrieved reference pages (fewer / shorter as budget tightens)
     const includedDocs = [];
     const docBlocks = [];
-    const docsHeading = "\n\nRelevant Hipparchia Reference pages:";
-    const headingCost = estimateTokens(docsHeading);
     if (candidateDocs.length > 0 && remaining > headingCost + 24) {
         let docsRemaining = remaining - headingCost;
         for (const doc of candidateDocs) {
@@ -1217,6 +1435,95 @@ export function formatExplainResponse(raw, finished = true) {
     const stripped = stripCodeBlocksForExplain(cleaned);
     if (!stripped && finished && cleaned.trim().length > 0) {
         return "The model returned only a code block instead of an explanation. Switch to CODE mode to see a suggested fix.";
+    }
+    return stripped;
+}
+function hintBlockIsAllowedOneLiner(bodyLines) {
+    const nonEmpty = bodyLines.filter((l) => l.trim().length > 0);
+    if (nonEmpty.length !== 1)
+        return false;
+    const line = nonEmpty[0].trim();
+    if (line.length > 140)
+        return false;
+    return !(line.includes("use hipparchia::prelude::*") ||
+        line.includes("sketch!(") ||
+        line.startsWith("impl ") ||
+        line.startsWith("struct ") ||
+        line.startsWith("fn draw") ||
+        line.startsWith("fn setup"));
+}
+function dropPrecedingFenceLeadIn(out) {
+    while (out.length > 0 && out[out.length - 1].trim() === "") {
+        out.pop();
+    }
+    while (out.length > 0 && isReplaceDirectiveLine(out[out.length - 1])) {
+        out.pop();
+        while (out.length > 0 && out[out.length - 1].trim() === "") {
+            out.pop();
+        }
+    }
+    if (out.length > 0) {
+        const cleaned = trimDanglingLeadInLine(out[out.length - 1]);
+        if (cleaned === null) {
+            out.pop();
+        }
+        else {
+            out[out.length - 1] = cleaned;
+        }
+    }
+}
+/**
+ * Strips multi-line / full-sketch fenced code blocks from HINT mode output,
+ * keeping at most a single concise one-line snippet (and hiding unclosed
+ * fences while streaming).
+ */
+export function stripLongCodeBlocksForHint(text) {
+    const lines = normalizeInlineFences(text).split("\n");
+    const out = [];
+    let keptSnippet = false;
+    let i = 0;
+    while (i < lines.length) {
+        const line = lines[i];
+        if (line.trimStart().startsWith("```")) {
+            const openLine = line;
+            i += 1;
+            const body = [];
+            let closed = false;
+            while (i < lines.length) {
+                if (lines[i].trimStart().startsWith("```")) {
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                body.push(lines[i]);
+                i += 1;
+            }
+            if (closed && !keptSnippet && hintBlockIsAllowedOneLiner(body)) {
+                keptSnippet = true;
+                out.push(openLine, ...body, "```");
+            }
+            else {
+                dropPrecedingFenceLeadIn(out);
+            }
+            continue;
+        }
+        if (isReplaceDirectiveLine(line)) {
+            i += 1;
+            continue;
+        }
+        out.push(line);
+        i += 1;
+    }
+    return out
+        .join("\n")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+}
+export function formatHintResponse(raw, finished = true) {
+    const cleaned = splitThinkingOutput(raw, !finished).answer;
+    const stripped = stripLongCodeBlocksForHint(cleaned);
+    if (!stripped && finished && cleaned.trim().length > 0) {
+        return "The model returned a full code block instead of a short hint. Switch to CODE mode to see a suggested fix.";
     }
     return stripped;
 }
@@ -1422,7 +1729,7 @@ export function formatCoachError(err) {
         lower.includes("allocation failed") ||
         lower.includes("createbuffer")) {
         return {
-            summary: "The GPU ran out of memory for this model. Close other GPU tabs or switch to a smaller model (such as Qwen2.5-Coder 0.5B).",
+            summary: "The GPU ran out of memory for this model. Close other GPU tabs or switch to a smaller model (such as Ministral 3 3B).",
             details,
         };
     }
@@ -1449,6 +1756,12 @@ export function formatCoachError(err) {
         lower.includes("http 4")) {
         return {
             summary: "Could not download the local model files. Check your network connection and try again.",
+            details,
+        };
+    }
+    if (lower.includes("reasoning tokens")) {
+        return {
+            summary: "The model spent its reply on hidden reasoning tokens and produced no visible answer. Try again or switch to a non-thinking model.",
             details,
         };
     }
@@ -1905,7 +2218,7 @@ export function buildCodeFixCandidates(responseText, splice) {
     }
     return candidates;
 }
-export async function verifyCodeFixWith(responseText, compileCheck, splice) {
+export async function verifyCodeFixWith(responseText, compileCheck, splice, validateWgsl) {
     const candidates = buildCodeFixCandidates(responseText, splice);
     if (candidates.length === 0) {
         return { ok: false, reason: "No Rust code block was found in the response." };
@@ -1913,13 +2226,22 @@ export async function verifyCodeFixWith(responseText, compileCheck, splice) {
     let lastError = "Suggested code did not compile.";
     for (const candidate of candidates) {
         const res = await compileCheck(candidate);
-        if (res.ok) {
-            const normalized = candidate.endsWith("\n") ? candidate : `${candidate}\n`;
-            return { ok: true, code: normalized };
+        if (!res.ok) {
+            if (res.error) {
+                lastError = res.error;
+            }
+            continue;
         }
-        if (res.error) {
-            lastError = res.error;
+        if (validateWgsl) {
+            const wgslDiags = buildWgslDiagnostics(candidate, "sketch.rs", validateWgsl);
+            if (wgslDiags.length > 0) {
+                const first = wgslDiags[0];
+                lastError = `line ${first.line}: [WGSL] ${first.message}`;
+                continue;
+            }
         }
+        const normalized = candidate.endsWith("\n") ? candidate : `${candidate}\n`;
+        return { ok: true, code: normalized };
     }
     return { ok: false, reason: lastError };
 }
@@ -2131,12 +2453,17 @@ export class WebLlmCoachBackend {
         }
         const stream = await this.engine.chat.completions.create(req);
         let accumulated = "";
+        let sawReasoningContent = false;
         for await (const chunk of stream) {
             if (opts.signal.aborted) {
                 this.interrupt();
                 break;
             }
-            const delta = chunk.choices?.[0]?.delta?.content ?? "";
+            const deltaObj = chunk.choices?.[0]?.delta;
+            if (deltaObj?.reasoning_content) {
+                sawReasoningContent = true;
+            }
+            const delta = deltaObj?.content ?? "";
             if (delta) {
                 accumulated += delta;
                 opts.onDelta(delta);
@@ -2144,6 +2471,9 @@ export class WebLlmCoachBackend {
             if (opts.paceDecode && !opts.signal.aborted) {
                 await opts.paceDecode();
             }
+        }
+        if (!opts.signal.aborted && accumulated.trim().length === 0 && sawReasoningContent) {
+            throw new Error("The model returned only hidden reasoning tokens and no visible answer.");
         }
         return accumulated;
     }

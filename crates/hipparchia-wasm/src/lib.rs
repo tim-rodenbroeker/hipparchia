@@ -908,5 +908,18 @@ mod tests {
         assert_eq!(err.line(), Some(2));
         assert!(err.column().is_some());
         assert!(!err.message().is_empty());
+
+        let ret_err = validate_wgsl_shader(
+            "fn shade(uv: vec2f, color: vec4f) -> vec4f {\n    let g = uv.x;\n    return vec3f(g, g, g);\n}\n",
+            "",
+        )
+        .expect("expected return-type mismatch WGSL error");
+        assert_eq!(ret_err.line(), Some(3));
+        let lower = ret_err.message().to_ascii_lowercase();
+        assert!(
+            lower.contains("return") && lower.contains("does not match"),
+            "expected naga root cause in wasm WGSL error, got: {}",
+            ret_err.message()
+        );
     }
 }
