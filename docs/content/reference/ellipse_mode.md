@@ -19,7 +19,7 @@ arguments:
 ```rust
 use hipparchia::prelude::*;
 
-h.ellipse_mode(EllipseMode::Radius); // ellipseMode(RADIUS)
-h.ellipse(64.0, 64.0, 10.0, 5.0);    // center (64, 64), radii 10 / 5
-h.circle(64.0, 64.0, 10.0);          // circle() follows ellipse_mode too
+ellipse_mode(EllipseMode::Radius); // ellipseMode(RADIUS)
+ellipse(64.0, 64.0, 10.0, 5.0);    // center (64, 64), radii 10 / 5
+circle(64.0, 64.0, 10.0);          // circle() follows ellipse_mode too
 ```

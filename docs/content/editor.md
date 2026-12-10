@@ -58,14 +58,14 @@ Press `Ctrl/Cmd+S` (or click `[SAVE]`) to save the file and recompile it to `was
 
 - External edits saved to the open file by another editor are detected automatically and trigger a rebuild. If the editor buffer has unsaved edits, a banner lets you choose `[RELOAD]` or `[KEEP]`.
 - If compilation fails, the last working sketch keeps running uninterrupted in the preview pane. Compiler errors and warnings appear as `[E]` / `[W]` markers in the line-number gutter (hover for the full message) with underlines on the affected spans.
-- Moving and clicking the pointer over the preview canvas forwards `mouse_x`, `mouse_y`, and `mouse_pressed` to the sketch.
+- Moving and clicking the pointer over the preview canvas updates `mouse_x()`, `mouse_y()`, and `mouse_pressed()` in the sketch.
 
 ## Output pane
 
 The bottom Output pane is open by default. Toggle it with `Ctrl/Cmd+J` or `[OUTPUT]`, and focus it with `Ctrl/Cmd+4`. Click the tab labels or press `Tab` while the Output pane is focused to switch between its two tabs:
 
-- `Problems` (`[PROBLEMS]`) — structured list of compiler errors and warnings with `line:col`, plus runtime and GIF export errors. Click any row, press `Enter`, or press `F8` / `Shift+F8` from anywhere to jump straight to that line in the code pane.
-- `Raw` (`[RAW]`) — full raw compiler output, runtime and GIF export errors, and `h.println(...)` output from your sketch under `[SKETCH PRINTLN]` (keeping up to the 200 most recent lines, cleared when the sketch restarts).
+- `Problems` (`[PROBLEMS]`) — structured list of compiler errors and warnings with `line:col`, plus runtime and GIF export errors. Click any row, press `Enter`, or press `F8` / `Shift+F8` from anywhere to jump straight to that line in the code pane. When a sketch is missing `sketch!(Name);` (`E0601`), Problems offers a one-click `[ADD sketch!(...);]` button that appends it to your file.
+- `Raw` (`[RAW]`) — full raw compiler output, runtime and GIF export errors, and `log(...)` output from your sketch under `[SKETCH LOG]` (keeping up to the 200 most recent lines, cleared when the sketch restarts).
 
 ## Playback, loop, and restart
 

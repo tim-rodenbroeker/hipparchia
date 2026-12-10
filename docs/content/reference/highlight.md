@@ -10,6 +10,6 @@ arguments:
 ---
 
 ```rust
-h.highlight(HighlightColor::Blue); // #0000ff — locked for the whole sketch
-h.highlight(HighlightColor::Red);  // ignored: the spot color is already set
+highlight(HighlightColor::Blue); // #0000ff — locked for the whole sketch
+highlight(HighlightColor::Red);  // ignored: the spot color is already set
 ```

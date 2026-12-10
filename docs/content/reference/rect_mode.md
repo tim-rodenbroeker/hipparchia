@@ -19,7 +19,7 @@ arguments:
 ```rust
 use hipparchia::prelude::*;
 
-h.rect_mode(RectMode::Center); // rectMode(CENTER)
-h.rect(64.0, 64.0, 20.0, 10.0); // centered at (64, 64)
-h.square(64.0, 64.0, 20.0);    // square() follows rect_mode too
+rect_mode(RectMode::Center); // rectMode(CENTER)
+rect(64.0, 64.0, 20.0, 10.0); // centered at (64, 64)
+square(64.0, 64.0, 20.0);    // square() follows rect_mode too
 ```

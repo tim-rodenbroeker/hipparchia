@@ -12,6 +12,6 @@ description: "Recording mode for save_gif/save_gif_to: every frame, or only on p
 ```rust
 use hipparchia::prelude::*;
 
-h.save_gif(15, 30, GifMode::EveryFrame); // every frame
-h.save_gif(15, 30, GifMode::OnKey);      // only frames captured with "s"
+save_gif(15, 30, GifMode::EveryFrame); // every frame
+save_gif(15, 30, GifMode::OnKey);      // only frames captured with "s"
 ```

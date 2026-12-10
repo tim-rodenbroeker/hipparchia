@@ -5,6 +5,6 @@ cascade:
   type: reference
 ---
 
-All commands are methods on `Context` (except the free functions `sin`,
-`cos`, `tan`, `map`, `random_*` and the runner functions `run`/`run_headless`,
-which are re-exported at the crate root and in `hipparchia::prelude`).
+Import everything with `use hipparchia::prelude::*;`. All drawing, style,
+transform, image, GIF, console, math, random, list, and canvas value commands
+are plain functions you call directly inside `setup()` and `draw()`.

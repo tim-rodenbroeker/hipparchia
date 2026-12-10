@@ -16,5 +16,5 @@ description: "The six spot colors — the only non-gray colors in the framework.
 ```rust
 use hipparchia::prelude::*;
 
-h.highlight(HighlightColor::Blue); // fill shapes in #0000ff — the spot color is now locked
+highlight(HighlightColor::Blue); // fill shapes in #0000ff — the spot color is now locked
 ```

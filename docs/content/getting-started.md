@@ -34,35 +34,34 @@ More sketches: `cargo run --example save_gif`, `cargo run --example gradient`,
 
 ## Your own sketch
 
-A sketch is a `struct` implementing `hipparchia::Sketch` with `setup()` (called
-once) and `draw()` (called once per frame):
+A sketch is a `struct` implementing `Sketch` with `setup(&mut self)` (called
+once) and `draw(&mut self)` (called once per frame), started with `sketch!(Name);`:
 
 ```rust
 use hipparchia::prelude::*;
 
+#[derive(Default)]
 struct MySketch;
 
 impl Sketch for MySketch {
-    fn setup(&mut self, h: &mut Context) {
-        h.size(128, 128);   // canvas size (max 128x128)
-        h.zoom(4.0);        // preview window 512x512, canvas stays 128x128
-        h.dur(60);          // stop automatically after 60 frames
-        h.save_gif(15, 60, GifMode::EveryFrame); // record 60 frames at 15 fps -> my_sketch-1.gif
+    fn setup(&mut self) {
+        size(128, 128);   // canvas size (max 128x128)
+        zoom(4.0);        // preview window 512x512, canvas stays 128x128
+        dur(60);          // stop automatically after 60 frames
+        save_gif(15, 60, GifMode::EveryFrame); // record 60 frames at 15 fps -> my_sketch-1.gif
     }
 
-    fn draw(&mut self, h: &mut Context) {
-        h.background(12);
-        h.no_stroke();
-        h.fill(100);
+    fn draw(&mut self) {
+        background(12);
+        no_stroke();
+        fill(100);
         // move a square across the canvas with the frame counter
-        let x = map(h.frame_count as f32, 1.0, 60.0, 8.0, 104.0);
-        h.rect(x, 54.0, 16.0, 20.0);
+        let x = map(frame_count() as f32, 1.0, 60.0, 8.0, 104.0);
+        rect(x, 54.0, 16.0, 20.0);
     }
 }
 
-fn main() {
-    hipparchia::run(MySketch);
-}
+sketch!(MySketch);
 ```
 
 In the [Hipparchia Editor](/editor/), paste this into a new `.rs` sketch and
@@ -95,6 +94,6 @@ These are the deliberate design constraints of the framework. They define what a
 ### Output
 
 - GIF export only — there is no PNG or frame-sequence output. `save_gif(fps, frames, mode)` names the file after the sketch with a running suffix (`<sketch>-1.gif`, `<sketch>-2.gif`, …); `save_gif_to(path, fps, frames, mode)` uses an explicit path. `mode` is `GifMode::EveryFrame` (record every frame) or `GifMode::OnKey` (record a frame only when "s" is pressed in the window).
-- A sketch runs until the window is closed, `h.exit()` is called, or the length set with `dur(frames)` in `setup` is reached.
+- A sketch runs until the window is closed, `exit()` is called, or the length set with `dur(frames)` in `setup` is reached.
 
 All commands are documented in the [Reference](/reference/).

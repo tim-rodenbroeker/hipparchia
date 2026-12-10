@@ -12,6 +12,6 @@ description: "Dithering algorithm used by dither(): error diffusion or ordered m
 ```rust
 use hipparchia::prelude::*;
 
-h.dither(DitherAlgorithm::Floyd, 3);
-h.dither(DitherAlgorithm::Bayer, 16);
+dither(DitherAlgorithm::Floyd, 3);
+dither(DitherAlgorithm::Bayer, 16);
 ```

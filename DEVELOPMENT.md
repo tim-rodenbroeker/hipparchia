@@ -35,9 +35,10 @@ everything they need with `use hipparchia::prelude::*;`.
   (`run()` window runner + `run_headless()`). `cargo run --example <name>`
   works unchanged from the repo root.
 - **`hipparchia-sketch`** — guest SDK for `wasm32-unknown-unknown` with the
-  same user-facing API (`Sketch`, `Context`, `run()`, `prelude`). Its `Context`
-  methods call `extern "C"` imports from wasm module `"hipparchia"`, and `run()`
-  registers the sketch for exported `hp_setup()` / `hp_draw()`.
+  same user-facing API (`Sketch`, `sketch!`, `run()`, `prelude`, plain drawing
+  functions). Its plain functions call `extern "C"` imports from wasm module
+  `"hipparchia"`, and `run()` registers the sketch for exported `hp_setup()` /
+  `hp_draw()`.
 - **`hipparchia-host`** — Wasmtime host (`SketchRunner`, `Frame`, `SketchError`)
   linking `"hipparchia"` imports to `hipparchia-core`, with fuel-bounded
   execution, sandboxed `assets_dir` image loading, and GIF export.
@@ -72,9 +73,11 @@ Then `cargo run --example my_sketch` works.
 
 1. Pick the category module (e.g. `shapes.rs` for a new shape) and add a
    method in an `impl Context` block — fields go into the `Context` struct in
-   `context.rs`.
-2. Re-export free functions/enums at the crate root and in `prelude` (`lib.rs`)
-   if sketches should use them directly.
+   `context.rs`, and expose the plain function wrapper in `api.rs` and in
+   `crates/hipparchia-sketch/src/lib.rs`.
+2. Re-export the function/enum at the crate root and in `prelude` (`lib.rs`)
+   in both `hipparchia-core`/`hipparchia` and `hipparchia-sketch` (enforced by
+   `tests/prelude_parity.rs`).
 3. Add unit tests in the module (`#[cfg(test)]`) and, if it renders, a
    `ref_<name>.rs` demo sketch + GIF (see the reference on the website).
 4. Add a page in `docs/content/reference/<name>.md` (front matter: `title`,
