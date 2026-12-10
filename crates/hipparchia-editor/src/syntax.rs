@@ -4,7 +4,8 @@
 //! tokenizer styled with the nine-color `SyntaxPalette` (same hues in the
 //! dark and light themes, except types: cyan on dark, red on light, and
 //! numbers: yellow on dark, blue on light; italics for strings, macros,
-//! and comments).
+//! and comments), or the monochrome `MonoPalette` grayscale styling when
+//! color highlighting is toggled off.
 //! Pure `egui` — web-buildable.
 
 use crate::diagnostics::{CompilerDiagnostic, DiagnosticSeverity};
@@ -17,7 +18,7 @@ use eframe::egui::{
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-/// Built-in plugin providing monochrome Rust syntax highlighting.
+/// Built-in plugin providing color and grayscale Rust syntax highlighting.
 pub struct SyntaxPlugin;
 
 impl EditorPlugin for SyntaxPlugin {
@@ -33,14 +34,14 @@ impl EditorPlugin for SyntaxPlugin {
         reg.add_command(CommandSpec {
             name: "toggle-syntax",
             aliases: &[],
-            usage: "Toggle Rust syntax highlighting",
-            description: "Switch between colored Rust token highlighting and plain text",
+            usage: "Toggle color / grayscale Rust syntax highlighting",
+            description: "Switch between colored and grayscale Rust token highlighting",
             plugin_id: self.id(),
         });
         reg.add_keybinding(KeybindingSpec {
             keys: "Ctrl/Cmd+Shift+H",
             context: "Global",
-            description: "Toggle syntax highlighting on/off",
+            description: "Toggle syntax highlighting (Color / Grayscale)",
             plugin_id: self.id(),
         });
     }
@@ -117,7 +118,9 @@ impl RustSyntaxHighlighter {
     }
 }
 
-/// Builds a non-wrapping syntax-colored `LayoutJob` preserving the exact source text.
+/// Builds a non-wrapping syntax-highlighted `LayoutJob` preserving the exact
+/// source text (nine-color palette when `syntax_enabled` is true, grayscale
+/// monochrome palette when false).
 pub fn build_rust_layout_job(
     code: &str,
     diagnostics: &[CompilerDiagnostic],
@@ -148,27 +151,14 @@ pub fn build_rust_layout_job(
         let line_bg = line_background_color(line_no, diagnostics, highlighted_line, palette);
         let underlines = collect_line_underlines(line_no, diagnostics);
 
-        if !syntax_enabled {
-            let mut col = 1usize;
-            append_token_with_underlines(
-                &mut job,
-                line,
-                &mut col,
-                &font_id,
-                palette.fg,
-                line_bg,
-                false,
-                palette,
-                &underlines,
-            );
-            line_no += 1;
-            continue;
-        }
-
         let tokens = tokenize_rust_line(line, &mut block_comment_depth);
         let mut col = 1usize;
         for (kind, slice) in tokens {
-            let (fg, italics) = style_for_token(kind, palette);
+            let (fg, italics) = if syntax_enabled {
+                style_for_token(kind, palette)
+            } else {
+                mono_style_for_token(kind, palette)
+            };
             if underlines.is_empty() {
                 job.append(
                     slice,
@@ -218,6 +208,23 @@ fn style_for_token(kind: TokenKind, p: MonoPalette) -> (Color32, bool) {
         TokenKind::Punct => (s.punct, false),
         // Comments: gray italic
         TokenKind::Comment => (s.comment, true),
+    }
+}
+
+fn mono_style_for_token(kind: TokenKind, p: MonoPalette) -> (Color32, bool) {
+    match kind {
+        // Keywords, types & numbers: crisp primary foreground
+        TokenKind::Keyword => (p.fg, false),
+        TokenKind::Type => (p.fg, false),
+        TokenKind::Number => (p.fg, false),
+        // Strings & macros/attributes: primary foreground italic
+        TokenKind::StringLit => (p.fg, true),
+        TokenKind::MacroOrAttr => (p.fg, true),
+        // Identifiers & punctuation: muted gray
+        TokenKind::Plain => (p.muted, false),
+        TokenKind::Punct => (p.muted, false),
+        // Comments: muted gray italic
+        TokenKind::Comment => (p.muted, true),
     }
 }
 
@@ -774,6 +781,107 @@ mod tests {
                 "expected palette color {:?} in sections",
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn layout_job_uses_monochrome_grayscale_styling_when_syntax_disabled() {
+        let code = "// comment\n#[allow(unused)]\nfn main() {\n    let x: u32 = \"oops\";\n    println!(\"{}\", 7);\n}\n";
+        let diag = CompilerDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: Some("E0308".to_string()),
+            message: "mismatched types".to_string(),
+            label: Some("expected `u32`, found `&str`".to_string()),
+            notes: Vec::new(),
+            line_start: 4,
+            line_end: 4,
+            column_start: 18,
+            column_end: 24,
+            rendered: String::new(),
+        };
+
+        for dark_mode in [true, false] {
+            let palette = MonoPalette::for_mode(dark_mode);
+            let job = build_rust_layout_job(
+                code,
+                std::slice::from_ref(&diag),
+                palette,
+                false,
+                Some(2),
+                13.0,
+            );
+            assert_eq!(job.text, code);
+            assert!(
+                job.sections.len() > 6,
+                "expected multiple tokenized grayscale sections"
+            );
+            assert!(
+                job.sections.iter().any(|s| s.format.underline != Stroke::NONE),
+                "expected diagnostic underline on error span"
+            );
+
+            // Every token color must be monochrome from MonoPalette (fg or muted)
+            for sec in &job.sections {
+                let c = sec.format.color;
+                assert_eq!(c.r(), c.g());
+                assert_eq!(c.g(), c.b());
+                assert!(
+                    c == palette.fg || c == palette.muted,
+                    "unexpected grayscale color {:?}",
+                    c
+                );
+            }
+
+            let find_token = |needle: &str| {
+                let pos = job
+                    .text
+                    .find(needle)
+                    .unwrap_or_else(|| panic!("sample code missing {needle:?}"));
+                let needle_end = pos + needle.len();
+                job.sections
+                    .iter()
+                    .find(|sec| {
+                        let start = usize::from(sec.byte_range.start);
+                        let end = usize::from(sec.byte_range.end);
+                        start <= pos && needle_end <= end
+                    })
+                    .unwrap_or_else(|| panic!("missing token section covering {needle:?}"))
+            };
+
+            // Comment: muted gray italic
+            let comment = find_token("// comment");
+            assert_eq!(comment.format.color, palette.muted);
+            assert!(comment.format.italics);
+
+            // Attribute & macro: primary foreground italic; highlighted line keeps surface bg
+            let attr = find_token("#[allow(unused)]");
+            assert_eq!(attr.format.color, palette.fg);
+            assert!(attr.format.italics);
+            assert_eq!(attr.format.background, palette.surface);
+
+            let mac = find_token("println!");
+            assert_eq!(mac.format.color, palette.fg);
+            assert!(mac.format.italics);
+
+            // Keywords, types & numbers: primary foreground, non-italic
+            for tok in ["fn", "let", "u32", "7"] {
+                let sec = find_token(tok);
+                assert_eq!(sec.format.color, palette.fg);
+                assert!(!sec.format.italics);
+            }
+
+            // Strings: primary foreground italic (and keeps error diagnostic underline)
+            let string_tok = find_token("\"oops\"");
+            assert_eq!(string_tok.format.color, palette.fg);
+            assert!(string_tok.format.italics);
+            assert_ne!(string_tok.format.underline, Stroke::NONE);
+
+            // Identifiers & punctuation: muted gray, non-italic
+            for tok in ["main", ";"] {
+                let sec = find_token(tok);
+                assert_eq!(sec.format.color, palette.muted);
+                assert!(!sec.format.italics);
+            }
         }
     }
 
