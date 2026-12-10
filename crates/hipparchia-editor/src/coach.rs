@@ -4114,9 +4114,7 @@ mod tests {
         let server = thread::spawn(move || {
             for _ in 0..2 {
                 let (mut stream, _) = listener.accept().expect("accept");
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let req = read_http_request(&mut stream);
                 if req.starts_with("GET /v1/models") {
                     let body = r#"{"object":"list","data":[{"id":"llama3.2:1b"},{"id":"qwen2.5-coder:1.5b"}]}"#;
                     let resp = format!(
@@ -4125,6 +4123,7 @@ mod tests {
                         body
                     );
                     let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
                 } else if req.starts_with("POST /v1/chat/completions") {
                     let sse = concat!(
                         "data: {\"choices\":[{\"delta\":{\"content\":\"Use floats: \"}}]}\n\n",
@@ -4137,6 +4136,7 @@ mod tests {
                         sse
                     );
                     let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
                 }
             }
         });
@@ -4351,6 +4351,8 @@ mod tests {
     }
 
     fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
         let mut data = Vec::new();
         let mut buf = [0u8; 4096];
         let mut header_end: Option<usize> = None;
@@ -4381,6 +4383,7 @@ mod tests {
                         }
                     }
                 }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
@@ -5076,9 +5079,7 @@ mod tests {
             let mut captured = Vec::new();
             for idx in 0..2 {
                 let (mut stream, _) = listener.accept().expect("accept");
-                let mut buf = [0u8; 16384];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                captured.push(String::from_utf8_lossy(&buf[..n]).to_string());
+                captured.push(read_http_request(&mut stream));
                 let sse = if idx == 0 {
                     // Mix of reasoning_content + visible content: reasoning must be ignored.
                     concat!(
@@ -5099,6 +5100,7 @@ mod tests {
                     sse
                 );
                 let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
             }
             captured
         });

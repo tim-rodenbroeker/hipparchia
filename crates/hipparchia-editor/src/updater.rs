@@ -2260,8 +2260,59 @@ mod tests {
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     use ring::rand::SystemRandom;
     use ring::signature::{Ed25519KeyPair, KeyPair};
-    use std::io::{BufRead, BufReader as IoBufReader};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
+
+    /// Reads a complete HTTP/1.1 request (headers plus any `Content-Length` body)
+    /// from an accepted socket after forcing blocking mode. On macOS/BSD, sockets
+    /// accepted from a non-blocking `TcpListener` inherit `O_NONBLOCK`, so reading
+    /// without resetting blocking mode can fail with `WouldBlock` before client
+    /// bytes arrive.
+    fn read_http_request_path(stream: &mut TcpStream) -> String {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut header_end: Option<usize> = None;
+        let mut content_length: usize = 0;
+
+        loop {
+            if let Some(end) = header_end {
+                if data.len() >= end + content_length {
+                    break;
+                }
+            }
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    data.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let headers = String::from_utf8_lossy(&data[..end]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_length = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+
+        let req = String::from_utf8_lossy(&data);
+        req.lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("/")
+            .to_string()
+    }
 
     /// Minimal pure-Rust RFC 7693 BLAKE2b-512 used strictly in tests to produce
     /// real pre-hashed (`ED`) minisign signatures verified by `minisign-verify`.
@@ -2836,11 +2887,8 @@ mod tests {
             let _ = listener.set_nonblocking(true);
             while !stop_srv.load(Ordering::Relaxed) {
                 if let Ok((mut stream, _)) = listener.accept() {
-                    let mut req_line = String::new();
-                    let mut reader = IoBufReader::new(stream.try_clone().unwrap());
-                    let _ = reader.read_line(&mut req_line);
-                    let path = req_line.split_whitespace().nth(1).unwrap_or("/");
-                    if let Some(body) = server_routes.get(path) {
+                    let path = read_http_request_path(&mut stream);
+                    if let Some(body) = server_routes.get(&path) {
                         let header = format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             body.len()
@@ -2987,11 +3035,8 @@ mod tests {
             let _ = listener.set_nonblocking(true);
             while !stop_srv.load(Ordering::Relaxed) {
                 if let Ok((mut stream, _)) = listener.accept() {
-                    let mut req_line = String::new();
-                    let mut reader = IoBufReader::new(stream.try_clone().unwrap());
-                    let _ = reader.read_line(&mut req_line);
-                    let path = req_line.split_whitespace().nth(1).unwrap_or("/");
-                    if let Some(body) = server_routes.get(path) {
+                    let path = read_http_request_path(&mut stream);
+                    if let Some(body) = server_routes.get(&path) {
                         let header = format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             body.len()

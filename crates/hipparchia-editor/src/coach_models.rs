@@ -882,9 +882,27 @@ fn hex_lower(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use std::collections::HashSet;
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::sync::Arc;
     use std::thread;
+
+    fn drain_http_request(stream: &mut TcpStream) {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut data = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            if data.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => data.extend_from_slice(&buf[..n]),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
 
     #[test]
     fn model_catalogue_has_valid_pinned_entries_and_single_default() {
@@ -999,14 +1017,14 @@ mod tests {
         let server = thread::spawn(move || {
             for body in payloads {
                 let (mut stream, _) = listener.accept().expect("accept");
-                let mut req_buf = [0u8; 1024];
-                let _ = stream.read(&mut req_buf);
+                drain_http_request(&mut stream);
                 let header = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = stream.write_all(header.as_bytes());
                 let _ = stream.write_all(&body);
+                let _ = stream.flush();
             }
         });
 
@@ -1108,14 +1126,14 @@ mod tests {
         let server = thread::spawn(move || {
             for _ in 0..2 {
                 let (mut stream, _) = listener.accept().expect("accept");
-                let mut req_buf = [0u8; 1024];
-                let _ = stream.read(&mut req_buf);
+                drain_http_request(&mut stream);
                 let header = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     payload_srv.len()
                 );
                 let _ = stream.write_all(header.as_bytes());
                 let _ = stream.write_all(&payload_srv);
+                let _ = stream.flush();
             }
         });
 
@@ -1175,8 +1193,7 @@ mod tests {
 
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
-            let mut req_buf = [0u8; 1024];
-            let _ = stream.read(&mut req_buf);
+            drain_http_request(&mut stream);
             let header = "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n";
             let _ = stream.write_all(header.as_bytes());
             let chunk = vec![b'x'; 4096];
