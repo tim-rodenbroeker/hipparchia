@@ -39,6 +39,7 @@ const DEMO_SKETCHES = [
 ];
 const canvas = document.getElementById("hipparchia-canvas");
 const ctx2d = canvas.getContext("2d");
+ctx2d.imageSmoothingEnabled = false;
 const sketchButtonsEl = document.getElementById("sketch-buttons");
 const fileInput = document.getElementById("wasm-file-input");
 const backendBadge = document.getElementById("backend-badge");
@@ -88,8 +89,10 @@ function presentFrame(frame) {
     if (canvas.width !== frame.width || canvas.height !== frame.height) {
         canvas.width = frame.width;
         canvas.height = frame.height;
+        ctx2d.imageSmoothingEnabled = false;
         applyZoom();
     }
+    ctx2d.imageSmoothingEnabled = false;
     const copy = new Uint8ClampedArray(frame.rgba.length);
     copy.set(frame.rgba);
     const imgData = new ImageData(copy, frame.width, frame.height);

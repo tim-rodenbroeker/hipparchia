@@ -239,6 +239,7 @@ const selectBackend = document.getElementById("select-backend") as HTMLSelectEle
 const renderBody = document.getElementById("render-body") as HTMLElement;
 const canvas = document.getElementById("hipparchia-canvas") as HTMLCanvasElement;
 const ctx2d = canvas.getContext("2d")!;
+ctx2d.imageSmoothingEnabled = false;
 const renderOverlay = document.getElementById("render-overlay") as HTMLElement;
 const renderNotice = document.getElementById("render-notice") as HTMLElement;
 
@@ -2893,8 +2894,10 @@ function presentFrame(frame: RenderedFrame): void {
   if (canvas.width !== frame.width || canvas.height !== frame.height) {
     canvas.width = frame.width;
     canvas.height = frame.height;
+    ctx2d.imageSmoothingEnabled = false;
     applyCanvasSize();
   }
+  ctx2d.imageSmoothingEnabled = false;
   const copy = new Uint8ClampedArray(frame.rgba.length);
   copy.set(frame.rgba);
   ctx2d.putImageData(new ImageData(copy, frame.width, frame.height), 0, 0);

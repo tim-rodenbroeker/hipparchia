@@ -3037,3 +3037,46 @@ test("WebLlmCoachBackend and RemoteCoachBackend send frequency_penalty and stop 
   assert.ok(remoteOut.includes("6. In `setup`, replace"));
   assert.ok(!remoteOut.includes("7. In `setup`, replace"));
 });
+
+test("web canvas and GIF preview CSS prioritize pixelated nearest rendering and disable 2D smoothing", () => {
+  function extractRuleBlock(css, selector) {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const match = css.match(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`));
+    assert.ok(match, `expected CSS rule for ${selector}`);
+    return match[1];
+  }
+
+  function assertPixelatedWins(css, selector, fileLabel) {
+    const block = extractRuleBlock(css, selector);
+    const declarations = [...block.matchAll(/image-rendering\s*:\s*([^;]+);/g)].map((m) =>
+      m[1].trim(),
+    );
+    assert.ok(
+      declarations.length > 0,
+      `${fileLabel} (${selector}) must declare image-rendering`,
+    );
+    assert.equal(
+      declarations[declarations.length - 1],
+      "pixelated",
+      `${fileLabel} (${selector}) must end with image-rendering: pixelated so pixelated wins over crisp-edges; got ${JSON.stringify(declarations)}`,
+    );
+  }
+
+  const editorCss = fs.readFileSync(path.join(__dirname, "style.css"), "utf8");
+  assertPixelatedWins(editorCss, "#hipparchia-canvas", "web/editor/style.css");
+  assertPixelatedWins(editorCss, "#gif-preview-img", "web/editor/style.css");
+
+  const demoCss = fs.readFileSync(path.join(REPO_ROOT, "web", "demo", "style.css"), "utf8");
+  assertPixelatedWins(demoCss, "#hipparchia-canvas", "web/demo/style.css");
+  assertPixelatedWins(demoCss, ".gif-preview img", "web/demo/style.css");
+
+  const docsCss = fs.readFileSync(path.join(REPO_ROOT, "docs", "assets", "css", "main.css"), "utf8");
+  assertPixelatedWins(docsCss, ".example-card img", "docs/assets/css/main.css");
+  assertPixelatedWins(docsCss, "img.example-gif", "docs/assets/css/main.css");
+
+  const editorTs = fs.readFileSync(path.join(__dirname, "src", "editor.ts"), "utf8");
+  assert.match(editorTs, /ctx2d\.imageSmoothingEnabled\s*=\s*false/);
+
+  const demoTs = fs.readFileSync(path.join(REPO_ROOT, "web", "demo", "src", "demo.ts"), "utf8");
+  assert.match(demoTs, /ctx2d\.imageSmoothingEnabled\s*=\s*false/);
+});

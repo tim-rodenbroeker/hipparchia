@@ -22,6 +22,8 @@ pub const DEFAULT_EXPORT_FPS: u16 = 15;
 /// Default fallback frame count when a sketch sets neither `save_gif` nor `dur`.
 pub const DEFAULT_EXPORT_FRAMES: u64 = 60;
 
+const GIF_PREVIEW_TEXTURE_OPTIONS: TextureOptions = TextureOptions::NEAREST;
+
 /// Built-in plugin providing GIF export and the 128 KB budget preview overlay.
 pub struct GifExportPlugin;
 
@@ -207,12 +209,12 @@ impl ExportedGifPreview {
             &frame.rgba,
         );
         match &mut self.texture {
-            Some(tex) => tex.set(image, TextureOptions::NEAREST),
+            Some(tex) => tex.set(image, GIF_PREVIEW_TEXTURE_OPTIONS),
             None => {
                 self.texture = Some(ctx.load_texture(
                     "hipparchia-gif-export-preview",
                     image,
-                    TextureOptions::NEAREST,
+                    GIF_PREVIEW_TEXTURE_OPTIONS,
                 ));
             }
         }
@@ -423,5 +425,18 @@ mod tests {
         assert_eq!(preview.frames.len(), 20);
         assert!(preview.file_size > 0);
         assert!(is_within_budget(preview.file_size));
+    }
+
+    #[test]
+    fn gif_preview_texture_options_use_nearest_filtering() {
+        assert_eq!(
+            GIF_PREVIEW_TEXTURE_OPTIONS.magnification,
+            egui::TextureFilter::Nearest
+        );
+        assert_eq!(
+            GIF_PREVIEW_TEXTURE_OPTIONS.minification,
+            egui::TextureFilter::Nearest
+        );
+        assert_eq!(GIF_PREVIEW_TEXTURE_OPTIONS.mipmap_mode, None);
     }
 }

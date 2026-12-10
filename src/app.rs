@@ -230,6 +230,18 @@ impl<S: Sketch> ApplicationHandler for App<S> {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(new_size) => {
+                // Keep the swapchain matched 1:1 to physical device pixels (e.g. when
+                // moving across monitors with different DPI scale factors) so the OS
+                // compositor never applies linear scaling over our nearest blit.
+                if let (Some(surface), Some(device), Some(config)) =
+                    (&self.surface, &self.device, &mut self.config)
+                {
+                    config.width = new_size.width.max(1);
+                    config.height = new_size.height.max(1);
+                    surface.configure(device, config);
+                }
+            }
             WindowEvent::MouseInput { state, .. } => {
                 // any mouse button press/release updates h.mouse_pressed
                 self.h.mouse_pressed = state == winit::event::ElementState::Pressed;

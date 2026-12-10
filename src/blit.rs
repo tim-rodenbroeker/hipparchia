@@ -43,6 +43,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+pub(crate) fn blit_sampler_descriptor() -> wgpu::SamplerDescriptor<'static> {
+    wgpu::SamplerDescriptor {
+        label: Some("hipparchia-blit-sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Nearest,
+        min_filter: wgpu::FilterMode::Nearest,
+        mipmap_filter: wgpu::FilterMode::Nearest,
+        ..Default::default()
+    }
+}
+
 impl Blit {
     /// Create the blit pipeline for the surface `format`.
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
@@ -102,12 +115,7 @@ impl Blit {
             cache: None,
         });
         // nearest neighbor: zoom stays crisp/pixelated
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("hipparchia-blit-sampler"),
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
+        let sampler = device.create_sampler(&blit_sampler_descriptor());
         Blit { pipeline, sampler, layout }
     }
 
@@ -144,5 +152,74 @@ impl Blit {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.draw(0..3, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hipparchia_core::renderer::{create_device, Offscreen};
+
+    #[test]
+    fn blit_sampler_uses_nearest_filtering() {
+        let desc = blit_sampler_descriptor();
+        assert_eq!(desc.mag_filter, wgpu::FilterMode::Nearest);
+        assert_eq!(desc.min_filter, wgpu::FilterMode::Nearest);
+        assert_eq!(desc.mipmap_filter, wgpu::FilterMode::Nearest);
+    }
+
+    #[test]
+    fn blit_at_2x_preserves_hard_edges_without_intermediate_colors() {
+        let (device, queue) = create_device().expect("GPU adapter required for blit test");
+        let src = Offscreen::new(&device, (2, 2));
+        let dst = Offscreen::new(&device, (4, 4));
+        let blit = Blit::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+
+        // 2x2 black/white checkerboard uploaded directly to the source texture.
+        let checker: [u8; 16] = [
+            0, 0, 0, 255, 255, 255, 255, 255,
+            255, 255, 255, 255, 0, 0, 0, 255,
+        ];
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &src.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &checker,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(8),
+                rows_per_image: Some(2),
+            },
+            wgpu::Extent3d {
+                width: 2,
+                height: 2,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("hipparchia-blit-test-encoder"),
+        });
+        blit.render(&device, &mut encoder, &src.view, &dst.view);
+        dst.encode_copy(&mut encoder);
+        queue.submit([encoder.finish()]);
+
+        let rgba = dst.map_readback(&device).expect("blit readback failed");
+        let black = [0u8, 0, 0, 255];
+        let white = [255u8, 255, 255, 255];
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let i = (y * 4 + x) * 4;
+                let px = &rgba[i..i + 4];
+                let expected = if (x < 2) == (y < 2) { &black } else { &white };
+                assert_eq!(
+                    px, expected,
+                    "blitted pixel ({x}, {y}) had interpolated value {px:?} (expected {expected:?})"
+                );
+            }
+        }
     }
 }

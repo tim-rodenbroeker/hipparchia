@@ -1757,4 +1757,49 @@ fn shade(uv: vec2f, color: vec4f) -> vec4f {
             }
         });
     }
+
+    #[test]
+    fn gpu_canvas_sampler_uses_nearest_with_no_intermediate_colors() {
+        // Sample the top-left 2x2 black/white checkerboard at 2x magnification
+        // via `canvas(uv * 0.5)`. Linear filtering would blend across texel
+        // boundaries into intermediate grays; nearest filtering yields only
+        // pure black (0) or pure white (255).
+        let zoom2x = PixelShader::new(
+            "fn shade(uv: vec2f, color: vec4f) -> vec4f { return canvas(uv * 0.5); }",
+        );
+        assert!(zoom2x.is_valid(), "shader invalid: {:?}", zoom2x.error());
+
+        with_test_device(|device, queue| {
+            let mut h = Context::new(4, 4);
+            h.set_gpu(device.clone(), queue.clone());
+            let mut renderer = Renderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
+
+            h.frame_count = 1;
+            h.background(0);
+            h.no_stroke();
+            h.fill(127);
+            h.rect(1.0, 0.0, 1.0, 1.0); // (1, 0) = white
+            h.rect(0.0, 1.0, 1.0, 1.0); // (0, 1) = white
+            h.draw_shader(&zoom2x);
+
+            let frame = h.take_frame_commands();
+            let rgba =
+                render_frame_to_rgba(device, queue, &mut renderer, (4, 4), &frame, h.images())
+                    .expect("nearest canvas() render failed");
+
+            let black = [0u8, 0, 0, 255];
+            let white = [255u8, 255, 255, 255];
+            for y in 0..4usize {
+                for x in 0..4usize {
+                    let i = (y * 4 + x) * 4;
+                    let px = &rgba[i..i + 4];
+                    let expected = if (x < 2) == (y < 2) { &black } else { &white };
+                    assert_eq!(
+                        px, expected,
+                        "canvas(uv) at ({x}, {y}) produced interpolated pixel {px:?} (expected {expected:?})"
+                    );
+                }
+            }
+        });
+    }
 }

@@ -45,6 +45,19 @@ pub(crate) fn quantize_rgba_to_gray(rgba: &mut [u8]) {
     }
 }
 
+pub(crate) fn image_sampler_descriptor() -> wgpu::SamplerDescriptor<'static> {
+    wgpu::SamplerDescriptor {
+        label: Some("hipparchia-image-sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Nearest,
+        min_filter: wgpu::FilterMode::Nearest,
+        mipmap_filter: wgpu::FilterMode::Nearest,
+        ..Default::default()
+    }
+}
+
 fn upload_gpu_image(device: &wgpu::Device, queue: &wgpu::Queue, w: u32, h: u32, rgba: &[u8]) -> GpuImage {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("hipparchia-image"),
@@ -80,12 +93,7 @@ fn upload_gpu_image(device: &wgpu::Device, queue: &wgpu::Queue, w: u32, h: u32, 
         },
     );
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("hipparchia-image-sampler"),
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        ..Default::default()
-    });
+    let sampler = device.create_sampler(&image_sampler_descriptor());
     GpuImage {
         texture,
         view,
@@ -402,5 +410,13 @@ mod tests {
         assert_eq!(h.image_draws.len(), 1); // blocked
         h.image("/etc/passwd", 0.0, 0.0);
         assert_eq!(h.image_draws.len(), 1); // blocked
+    }
+
+    #[test]
+    fn image_sampler_uses_nearest_filtering() {
+        let desc = image_sampler_descriptor();
+        assert_eq!(desc.mag_filter, wgpu::FilterMode::Nearest);
+        assert_eq!(desc.min_filter, wgpu::FilterMode::Nearest);
+        assert_eq!(desc.mipmap_filter, wgpu::FilterMode::Nearest);
     }
 }

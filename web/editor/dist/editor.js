@@ -74,6 +74,7 @@ const selectBackend = document.getElementById("select-backend");
 const renderBody = document.getElementById("render-body");
 const canvas = document.getElementById("hipparchia-canvas");
 const ctx2d = canvas.getContext("2d");
+ctx2d.imageSmoothingEnabled = false;
 const renderOverlay = document.getElementById("render-overlay");
 const renderNotice = document.getElementById("render-notice");
 // Output pane
@@ -2439,8 +2440,10 @@ function presentFrame(frame) {
     if (canvas.width !== frame.width || canvas.height !== frame.height) {
         canvas.width = frame.width;
         canvas.height = frame.height;
+        ctx2d.imageSmoothingEnabled = false;
         applyCanvasSize();
     }
+    ctx2d.imageSmoothingEnabled = false;
     const copy = new Uint8ClampedArray(frame.rgba.length);
     copy.set(frame.rgba);
     ctx2d.putImageData(new ImageData(copy, frame.width, frame.height), 0, 0);
