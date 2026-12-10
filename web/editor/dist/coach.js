@@ -15,16 +15,18 @@ export const WEBLLM_VERSION = "0.2.89";
 export const WEBLLM_MODULE_URL = `https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@${WEBLLM_VERSION}/+esm`;
 export const WEBLLM_RUNTIME_CACHE = "hipparchia-coach-runtime-v1";
 /**
- * Base URL for Hipparchia's self-hosted WebLLM model bundles (weight folders
- * and compiled `.wasm` libraries), e.g. `"https://models.example.org/webllm"`
- * or `"https://huggingface.co/<org>"`.
+ * Base URL for Hipparchia's hosted WebLLM model bundles (weight folders and
+ * compiled `.wasm` libraries). Currently points to public Hugging Face repos
+ * under `FelixMartinez` and can be moved to an organization or static host
+ * (e.g. `"https://huggingface.co/<org>"` or `"https://models.example.org/webllm"`)
+ * by updating this constant.
  *
- * Leave empty (`""`) until hosting is configured: self-hosted model entries
- * stay hidden from the picker while unset (unless overridden on localhost via
- * `?coach_models_url=<url>` or `localStorage` key
- * `hipparchia.webEditor.v1.coachModelsUrl` during local testing).
+ * Setting this to `""` hides the self-hosted entries and falls back to the
+ * prebuilt WebLLM catalog. On localhost only, `?coach_models_url=<url>` (or
+ * `?coach_models_url=off`) and `localStorage` key
+ * `hipparchia.webEditor.v1.coachModelsUrl` override this value for local testing.
  */
-export const SELF_HOSTED_WEBLLM_BASE_URL = "";
+export const SELF_HOSTED_WEBLLM_BASE_URL = "https://huggingface.co/FelixMartinez";
 export const DEFAULT_COACH_CONTEXT_WINDOW = 4096;
 export const CHAT_FRAMING_OVERHEAD_TOKENS = 64;
 export const COACH_FREQUENCY_PENALTY = 0.05;
@@ -41,9 +43,9 @@ export const COACH_SHARED_INTRO = "You are Coach, a friendly helper inside the H
  * - Ministral 3 3B (GQA 8 KV heads, max 256K, 2864 MB @ 4K): keep 4K to stay within ~2.9 GB VRAM
  */
 export const COACH_WEB_MODELS = [
-    // Self-hosted Gemma 4 builds compiled for @mlc-ai/web-llm@0.2.89 with 8K context.
-    // Hidden automatically while SELF_HOSTED_WEBLLM_BASE_URL is unset; once hosted,
-    // Gemma 4 E4B becomes the default for new users and Gemma 4 E2B is listed next.
+    // Hosted Gemma 4 builds compiled for @mlc-ai/web-llm@0.2.89 with 8K context.
+    // Gemma 4 E4B is the default for new users and Gemma 4 E2B is listed next;
+    // both stay hidden if SELF_HOSTED_WEBLLM_BASE_URL is cleared.
     {
         id: "gemma-4-E4B-it-q4f16_1-MLC",
         label: "Gemma 4 E4B",
