@@ -2,18 +2,22 @@
 
 The Web Editor's local AI Coach uses [`@mlc-ai/web-llm@0.2.89`](https://www.npmjs.com/package/@mlc-ai/web-llm/v/0.2.89). Its prebuilt catalog caps Gemma 4 E2B at a 4,096-token context window and does not include Gemma 4 E4B. This document records the exact pinned toolchain, commands, and hosting layout used to build **Gemma 4 E4B (8K)** and **Gemma 4 E2B (8K)** for `@mlc-ai/web-llm@0.2.89`, so the models can be reproduced or rebuilt whenever WebLLM updates.
 
-## Enabling Hosted Models
+## Hosted Models Configuration
 
-Set the single hosting base URL constant in `web/editor/src/coach.ts`:
+The hosting base URL is configured in a single constant in `web/editor/src/coach.ts`:
 
 ```ts
-export const SELF_HOSTED_WEBLLM_BASE_URL = "https://your-host.example/webllm/v0_2_89";
+export const SELF_HOSTED_WEBLLM_BASE_URL = "https://huggingface.co/FelixMartinez";
 ```
 
-Then rebuild the TypeScript output (`npx tsc -p web/editor/tsconfig.json`).
+This currently resolves to the two public Hugging Face repositories:
 
-- While `SELF_HOSTED_WEBLLM_BASE_URL` is `""`, the Gemma 4 entries stay hidden and the prebuilt default remains active.
-- Once `SELF_HOSTED_WEBLLM_BASE_URL` is set, **Gemma 4 E4B** becomes the default for new users, **Gemma 4 E2B** is listed right after it, and users who already chose another model keep their saved selection.
+- `https://huggingface.co/FelixMartinez/gemma-4-E4B-it-q4f16_1-MLC` (default for new users)
+- `https://huggingface.co/FelixMartinez/gemma-4-E2B-it-q4f16_1-8k-MLC` (lighter 8K option, listed right after E4B)
+
+Users who already selected another model keep their saved selection.
+
+To move the models to an organization account or another static host (e.g. Cloudflare R2, S3, or Nginx), update `SELF_HOSTED_WEBLLM_BASE_URL` and rebuild the TypeScript output (`npx tsc -p web/editor/tsconfig.json`). Setting `SELF_HOSTED_WEBLLM_BASE_URL = ""` hides the hosted Gemma 4 entries and falls back to the prebuilt WebLLM default.
 
 ### Local Testing Override (localhost only)
 
