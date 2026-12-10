@@ -1,4 +1,4 @@
-name: Deploy docs to GitHub Pages
+name: Deploy docs and web editor to GitHub Pages
 
 on:
   push:
@@ -7,7 +7,13 @@ on:
       - "docs/**"
       - "examples/**"
       - "src/**"
+      - "web/**"
+      - "crates/hipparchia-core/**"
+      - "crates/hipparchia-sketch/**"
+      - "crates/hipparchia-wasm/**"
+      - "crates/hipparchia-editor/assets/fonts/**"
       - "Cargo.toml"
+      - "Cargo.lock"
       - ".github/workflows/deploy-docs.yml"
   workflow_dispatch:
 
@@ -24,12 +30,56 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: peaceiris/actions-hugo@v2
         with:
           hugo-version: "latest"
           extended: true
-      - name: Build site
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+
+      - name: Ensure zstd is installed
+        run: |
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zstd
+          fi
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: pages-web-editor
+          workspaces: |
+            . -> target
+            web/rustc-in-browser/linker -> web/rustc-in-browser/linker/target
+
+      - name: Cache pinned in-browser rustc downloads
+        uses: actions/cache@v4
+        with:
+          path: web/rustc-in-browser/cache
+          key: rustc-in-browser-downloads-${{ hashFiles('web/rustc-in-browser/scripts/build-artifacts.sh') }}
+
+      - name: Build Hugo docs
         run: hugo --source docs --minify
+
+      - name: Build and stage web editor
+        run: |
+          npx --yes --package=typescript tsc -p web/tsconfig.json
+          ./web/editor/build-pages.sh --out-dir docs/public
+
       - uses: actions/upload-pages-artifact@v3
         with:
           path: docs/public

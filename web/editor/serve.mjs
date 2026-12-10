@@ -40,6 +40,7 @@ const MIME = {
   ".mjs": "application/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".json": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
   ".wasm": "application/wasm",
   ".bundle": "application/octet-stream",
   ".png": "image/png",
@@ -55,6 +56,7 @@ const COMPRESSIBLE = new Set([
   ".html",
   ".css",
   ".json",
+  ".webmanifest",
 ]);
 
 const compressedCache = new Map();
@@ -72,6 +74,15 @@ function resolveRequestPath(urlPath) {
 
   if (clean === "/editor" || clean === "/editor/") {
     return path.join(EDITOR_DIR, "index.html");
+  }
+  if (clean.startsWith("/editor/rustc/dist/")) {
+    return safeJoin(RUSTC_DIST_DIR, clean.slice("/editor/rustc/dist/".length));
+  }
+  if (clean.startsWith("/editor/rustc/")) {
+    return safeJoin(RUSTC_PUBLIC_DIR, clean.slice("/editor/rustc/".length));
+  }
+  if (clean.startsWith("/editor/examples/img/")) {
+    return safeJoin(EXAMPLES_IMG_DIR, clean.slice("/editor/examples/img/".length));
   }
   if (clean.startsWith("/editor/")) {
     return safeJoin(EDITOR_DIR, clean.slice("/editor/".length));

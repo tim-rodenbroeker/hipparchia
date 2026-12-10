@@ -2,6 +2,7 @@ import { loadSketch, } from "../../pkg/dist/index.js";
 import { lineColToOffset, offsetToLineCol, parseRustcDiagnostics, } from "./diagnostics.js";
 import { renderHighlightedCodeHtml } from "./syntax.js";
 import { BUNDLED_TEMPLATES, DEFAULT_SKETCH_SOURCE, } from "./templates.js";
+import { ensureServiceWorkerReady } from "./pwa.js";
 const STORAGE_PREFIX = "hipparchia.web.editor.v1";
 const AUTO_COMPILE_DEBOUNCE_MS = 550;
 const LINE_HEIGHT_PX = 17;
@@ -1979,7 +1980,7 @@ function bindEvents() {
 }
 async function preloadDefaultImages() {
     try {
-        const resp = await fetch("../examples/img/hipparchia.png");
+        const resp = await fetch("./examples/img/hipparchia.png");
         if (resp.ok) {
             const bytes = new Uint8Array(await resp.arrayBuffer());
             // Register under both repo path and photo.png so the Image boilerplate works immediately.
@@ -1994,7 +1995,7 @@ async function preloadDefaultImages() {
     }
 }
 async function loadExamples() {
-    const resp = await fetch("../rustc/dist/examples.json");
+    const resp = await fetch("./rustc/dist/examples.json");
     if (!resp.ok) {
         throw new Error(`HTTP ${resp.status} loading examples.json`);
     }
@@ -2117,6 +2118,7 @@ async function boot() {
     updateStatusBar();
     renderOutputPane();
     await Promise.all([
+        ensureServiceWorkerReady(),
         preloadDefaultImages(),
         loadExamples().catch((err) => {
             buildStatusDetail = "Failed to load examples.";
@@ -2124,7 +2126,7 @@ async function boot() {
             renderOutputPane();
         }),
     ]);
-    worker = new Worker("../rustc/worker.js", { type: "module" });
+    worker = new Worker("./rustc/worker.js", { type: "module" });
     worker.onmessage = onWorkerMessage;
     worker.onerror = (ev) => {
         lastCompileStatusText = "WORKER FAILED";
