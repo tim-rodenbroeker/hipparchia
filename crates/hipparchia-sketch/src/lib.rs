@@ -239,7 +239,16 @@ mod host {
         h: f32,
     ) { unimplemented!("{MSG}") }
 
-    pub(crate) unsafe fn hp_random_seed() -> u64 { unimplemented!("{MSG}") }
+    pub(crate) unsafe fn hp_random_seed() -> u64 {
+        #[cfg(test)]
+        {
+            0x9E37_79B9_7F4A_7C15
+        }
+        #[cfg(not(test))]
+        {
+            unimplemented!("{MSG}")
+        }
+    }
     pub(crate) unsafe fn hp_set_sketch_name(ptr: *const u8, len: u32) { unimplemented!("{MSG}") }
     pub(crate) unsafe fn hp_panic(ptr: *const u8, len: u32) { unimplemented!("{MSG}") }
 }
@@ -271,6 +280,11 @@ pub fn random_unit() -> f32 {
     (next_u64() >> 40) as f32 / (1u64 << 24) as f32
 }
 
+/// Random value in `[0, high)` — Processing's `random(high)`.
+pub fn random(high: f32) -> f32 {
+    random_max(high)
+}
+
 /// Random value in `[0, high)`.
 pub fn random_max(high: f32) -> f32 {
     random_unit() * high
@@ -279,6 +293,273 @@ pub fn random_max(high: f32) -> f32 {
 /// Random value in `[low, high)`.
 pub fn random_range(low: f32, high: f32) -> f32 {
     low + random_unit() * (high - low)
+}
+
+/// Processing-style alias for [`Vec<T>`].
+pub type List<T> = Vec<T>;
+
+/// Processing-style convenience methods for [`List<T>`] (and any [`Vec<T>`]).
+pub trait ListExt<T> {
+    /// Append `item` to the end of the list (same as `Vec::push`).
+    fn add(&mut self, item: T);
+
+    /// Return the number of items in the list (same as `Vec::len`).
+    fn size(&self) -> usize;
+
+    /// Remove every item for which `predicate` returns `true`.
+    fn remove_where<F>(&mut self, predicate: F)
+    where
+        F: FnMut(&T) -> bool;
+
+    /// Borrow a uniformly chosen random item from the list, or `None` if empty.
+    fn random_item(&self) -> Option<&T>;
+}
+
+impl<T> ListExt<T> for Vec<T> {
+    fn add(&mut self, item: T) {
+        self.push(item);
+    }
+
+    fn size(&self) -> usize {
+        self.len()
+    }
+
+    fn remove_where<F>(&mut self, mut predicate: F)
+    where
+        F: FnMut(&T) -> bool,
+    {
+        self.retain(|item| !predicate(item));
+    }
+
+    fn random_item(&self) -> Option<&T> {
+        if self.is_empty() {
+            return None;
+        }
+        let idx = (random_unit() * self.len() as f32) as usize;
+        let idx = idx.min(self.len() - 1);
+        Some(&self[idx])
+    }
+}
+
+/// Create a [`List`] with the given items (alias of `vec!`).
+#[macro_export]
+macro_rules! list {
+    () => {
+        ::std::vec::Vec::new()
+    };
+    ($elem:expr; $n:expr) => {
+        ::std::vec![$elem; $n]
+    };
+    ($($x:expr),+ $(,)?) => {
+        ::std::vec![$($x),+]
+    };
+}
+
+// --- Plain-function drawing & query API (calls host imports directly) ---
+
+/// Canvas width in pixels (at most [`MAX_SIZE`]); also the GIF width.
+pub fn width() -> u32 {
+    unsafe { hp_width() }
+}
+
+/// Canvas height in pixels (at most [`MAX_SIZE`]); also the GIF height.
+pub fn height() -> u32 {
+    unsafe { hp_height() }
+}
+
+/// Current frame number; starts at 1 and increments every frame.
+pub fn frame_count() -> u64 {
+    unsafe { hp_frame_count() }
+}
+
+/// Mouse cursor X in canvas coordinates (`0..=width`).
+pub fn mouse_x() -> f32 {
+    unsafe { hp_mouse_x() }
+}
+
+/// Mouse cursor Y in canvas coordinates (`0..=height`).
+pub fn mouse_y() -> f32 {
+    unsafe { hp_mouse_y() }
+}
+
+/// Whether a mouse button is currently pressed in the preview window.
+pub fn mouse_pressed() -> bool {
+    unsafe { hp_mouse_pressed() != 0 }
+}
+
+/// Stop the sketch after the current frame.
+pub fn exit() {
+    unsafe { hp_exit() };
+}
+
+/// Print a message to the console (the Output pane in the Hipparchia Editor).
+pub fn log(msg: impl std::fmt::Display) {
+    let s = msg.to_string();
+    unsafe { hp_println(s.as_ptr(), s.len() as u32) };
+}
+
+/// Set the sketch length in frames. Call in `setup`.
+pub fn dur(frames: u64) {
+    unsafe { hp_dur(frames) };
+}
+
+/// Set the canvas size (clamped to [`MAX_SIZE`] x [`MAX_SIZE`]). Call in `setup`.
+pub fn size(w: u32, h: u32) {
+    unsafe { hp_size(w, h) };
+}
+
+/// Zoom the preview window by `factor` (call in `setup`). Does not change the
+/// canvas or exported GIF size.
+pub fn zoom(factor: f32) {
+    unsafe { hp_zoom(factor) };
+}
+
+/// Set the background/clear gray level (`0` = black, `127` = white).
+pub fn background(gray: u8) {
+    unsafe { hp_background(gray as u32) };
+}
+
+/// Set the fill gray level (`0` = black, `127` = white).
+pub fn fill(gray: u8) {
+    unsafe { hp_fill(gray as u32) };
+}
+
+/// Set the fill to a spot color (locked on the first call per sketch).
+pub fn highlight(color: HighlightColor) {
+    unsafe { hp_highlight(color as u32) };
+}
+
+/// Disable filling.
+pub fn no_fill() {
+    unsafe { hp_no_fill() };
+}
+
+/// Set the stroke gray level (`0` = black, `127` = white).
+pub fn stroke(gray: u8) {
+    unsafe { hp_stroke(gray as u32) };
+}
+
+/// Set the stroke width in canvas pixels (default `1.0`).
+pub fn stroke_weight(w: f32) {
+    unsafe { hp_stroke_weight(w) };
+}
+
+/// Set the stroke cap style for [`line`].
+pub fn stroke_cap(cap: StrokeCap) {
+    unsafe { hp_stroke_cap(cap as u32) };
+}
+
+/// Disable stroking.
+pub fn no_stroke() {
+    unsafe { hp_no_stroke() };
+}
+
+/// Draw a line from `(x1, y1)` to `(x2, y2)` with the current stroke weight.
+pub fn line(x1: f32, y1: f32, x2: f32, y2: f32) {
+    unsafe { hp_line(x1, y1, x2, y2) };
+}
+
+/// Draw a rectangle under the current [`RectMode`].
+pub fn rect(x: f32, y: f32, w: f32, h: f32) {
+    unsafe { hp_rect(x, y, w, h) };
+}
+
+/// Draw a square with side length `extent` under the current [`RectMode`].
+pub fn square(x: f32, y: f32, extent: f32) {
+    unsafe { hp_square(x, y, extent) };
+}
+
+/// Draw a circle with diameter `d` under the current [`EllipseMode`].
+pub fn circle(x: f32, y: f32, d: f32) {
+    unsafe { hp_circle(x, y, d) };
+}
+
+/// Draw an ellipse under the current [`EllipseMode`].
+pub fn ellipse(x: f32, y: f32, w: f32, h: f32) {
+    unsafe { hp_ellipse(x, y, w, h) };
+}
+
+/// Set how [`rect`] and [`square`] interpret their arguments.
+pub fn rect_mode(mode: RectMode) {
+    unsafe { hp_rect_mode(mode as u32) };
+}
+
+/// Set how [`ellipse`] and [`circle`] interpret their arguments.
+pub fn ellipse_mode(mode: EllipseMode) {
+    unsafe { hp_ellipse_mode(mode as u32) };
+}
+
+/// Push a copy of the current transformation matrix onto the stack.
+pub fn push() {
+    unsafe { hp_push() };
+}
+
+/// Pop the top transformation matrix from the stack.
+pub fn pop() {
+    unsafe { hp_pop() };
+}
+
+/// Translate the coordinate system by `(x, y)` pixels.
+pub fn translate(x: f32, y: f32) {
+    unsafe { hp_translate(x, y) };
+}
+
+/// Rotate the coordinate system by `angle` radians (positive = clockwise).
+pub fn rotate(angle: f32) {
+    unsafe { hp_rotate(angle) };
+}
+
+/// Scale the coordinate system by `(x, y)`.
+pub fn scale(x: f32, y: f32) {
+    unsafe { hp_scale(x, y) };
+}
+
+/// Scale the coordinate system uniformly by `s`.
+pub fn scale_uniform(s: f32) {
+    unsafe { hp_scale_uniform(s) };
+}
+
+/// Enable dithering to `colors` gray levels (`2..=16`) using `algorithm`.
+pub fn dither(algorithm: DitherAlgorithm, colors: u8) {
+    unsafe { hp_dither(algorithm as u32, colors as u32) };
+}
+
+/// Record the next `frames` frames as an animated GIF at `fps` frames per second.
+pub fn save_gif(fps: u16, frames: u64, mode: GifMode) {
+    unsafe { hp_save_gif(fps as u32, frames, mode as u32) };
+}
+
+/// Like [`save_gif`], but writes to an explicit file `path`.
+pub fn save_gif_to(path: &str, fps: u16, frames: u64, mode: GifMode) -> std::io::Result<()> {
+    let rc = unsafe {
+        hp_save_gif_to(
+            path.as_ptr(),
+            path.len() as u32,
+            fps as u32,
+            frames,
+            mode as u32,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("host save_gif_to failed"))
+    }
+}
+
+/// Whether a GIF recording is currently active.
+pub fn is_recording_gif() -> bool {
+    unsafe { hp_is_recording_gif() != 0 }
+}
+
+/// Draw the image file at `path` at `(x, y)` at its natural pixel size.
+pub fn image(path: &str, x: f32, y: f32) {
+    unsafe { hp_image(path.as_ptr(), path.len() as u32, x, y) };
+}
+
+/// Draw the image file at `path` at `(x, y)` scaled to `w` x `h` canvas pixels.
+pub fn image_size(path: &str, x: f32, y: f32, w: f32, h: f32) {
+    unsafe { hp_image_size(path.as_ptr(), path.len() as u32, x, y, w, h) };
 }
 
 /// Per-frame drawing context handed to [`Sketch::setup`] and [`Sketch::draw`].
@@ -466,11 +747,26 @@ pub trait Sketch {
     fn draw(&mut self, _ctx: &mut Context) {}
 }
 
+/// Generate `fn main()` that registers `Name::default()` as a Hipparchia sketch.
+#[macro_export]
+macro_rules! sketch {
+    ($name:ty) => {
+        fn main() {
+            $crate::run(<$name as ::std::default::Default>::default());
+        }
+    };
+}
+
 /// Convenience import for sketches: `use hipparchia::prelude::*;`
 pub mod prelude {
     pub use crate::{
-        cos, map, random_max, random_range, random_unit, sin, tan, Context, DitherAlgorithm,
-        EllipseMode, GifMode, HighlightColor, RectMode, Sketch, StrokeCap, GRAY_LEVELS, MAX_SIZE,
+        background, circle, cos, dither, dur, ellipse, ellipse_mode, exit, fill, frame_count,
+        height, highlight, image, image_size, is_recording_gif, line, list, log, map,
+        mouse_pressed, mouse_x, mouse_y, no_fill, no_stroke, pop, push, random, random_max,
+        random_range, random_unit, rect, rect_mode, rotate, save_gif, save_gif_to, scale,
+        scale_uniform, sin, size, sketch, square, stroke, stroke_cap, stroke_weight, tan,
+        translate, width, zoom, Context, DitherAlgorithm, EllipseMode, GifMode, HighlightColor,
+        List, ListExt, RectMode, Sketch, StrokeCap, GRAY_LEVELS, MAX_SIZE,
     };
 }
 
@@ -548,5 +844,24 @@ mod tests {
     fn sketch_name_converts_camel_case() {
         struct MyCoolSketch;
         assert!(sketch_name::<MyCoolSketch>().ends_with("my_cool_sketch") || sketch_name::<MyCoolSketch>() == "hipparchia_sketch");
+    }
+
+    #[test]
+    fn random_and_list_verbs_work() {
+        for _ in 0..100 {
+            let v = random(10.0);
+            assert!((0.0..10.0).contains(&v));
+        }
+
+        let mut items: List<i32> = list![1, 2, 3];
+        items.add(4);
+        assert_eq!(items.size(), 4);
+        items.remove_where(|x| x % 2 == 0);
+        assert_eq!(items, vec![1, 3]);
+
+        let empty: List<i32> = list![];
+        assert_eq!(empty.random_item(), None);
+        let picked = *items.random_item().expect("non-empty list");
+        assert!(items.contains(&picked));
     }
 }

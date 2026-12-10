@@ -1879,6 +1879,7 @@ name = "hipparchia"
 version = "0.1.0"
 dependencies = [
  "hipparchia-core",
+ "hipparchia-sketch",
  "image",
  "pollster",
  "wgpu 25.0.2",

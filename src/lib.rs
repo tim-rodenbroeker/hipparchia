@@ -44,10 +44,30 @@ mod app;
 mod blit;
 
 pub use hipparchia_core::{
-    cos, map, prelude, random_max, random_range, random_unit, run_headless, sin, tan, Context,
-    DitherAlgorithm, EllipseMode, GifMode, HighlightColor, RectMode, Sketch, StrokeCap,
-    GRAY_LEVELS, MAX_SIZE,
+    background, circle, cos, dither, dur, ellipse, ellipse_mode, exit, fill, frame_count, height,
+    highlight, image, image_size, is_recording_gif, line, list, log, map, mouse_pressed, mouse_x,
+    mouse_y, no_fill, no_stroke, pop, push, random, random_max, random_range, random_unit, rect,
+    rect_mode, rotate, run_headless, save_gif, save_gif_to, scale, scale_uniform, sin, size,
+    square, stroke, stroke_cap, stroke_weight, tan, translate, width, zoom, Context,
+    DitherAlgorithm, EllipseMode, GifMode, HighlightColor, List, ListExt, RectMode, Sketch,
+    StrokeCap, GRAY_LEVELS, MAX_SIZE,
 };
+
+/// Generate `fn main()` that runs `Name::default()` as a Hipparchia sketch.
+#[macro_export]
+macro_rules! sketch {
+    ($name:ty) => {
+        fn main() {
+            $crate::run(<$name as ::std::default::Default>::default());
+        }
+    };
+}
+
+/// Convenience import for sketches: `use hipparchia::prelude::*;`
+pub mod prelude {
+    pub use crate::sketch;
+    pub use hipparchia_core::prelude::*;
+}
 
 /// Run the sketch in a window (always). The window shows the canvas scaled by
 /// [`Context::zoom`]; if the sketch called [`Context::save_gif`] in `setup`,

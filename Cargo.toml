@@ -22,6 +22,9 @@ winit = { version = "=0.30.13", default-features = false, features = ["x11", "rw
 pollster = "1"
 image = "0.25"
 
+[dev-dependencies]
+hipparchia-sketch = { path = "crates/hipparchia-sketch" }
+
 [profile.release]
 lto = "thin"
 strip = "symbols"

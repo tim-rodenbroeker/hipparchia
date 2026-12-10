@@ -4,11 +4,13 @@
 //! ([`renderer`]), CPU post-process dithering ([`dither`]), image loading, and
 //! animated GIF recording — with no `winit` or windowing dependencies.
 
+mod api;
 mod color;
 mod context;
 pub mod dither;
 mod gif;
 pub mod image;
+mod list;
 mod math;
 mod modes;
 mod random;
@@ -16,22 +18,38 @@ pub mod renderer;
 mod shapes;
 mod transform;
 
+pub use api::{
+    background, circle, dither, dur, ellipse, ellipse_mode, exit, fill, frame_count, height,
+    highlight, image, image_size, is_recording_gif, line, log, mouse_pressed, mouse_x, mouse_y,
+    no_fill, no_stroke, pop, push, rect, rect_mode, rotate, save_gif, save_gif_to, scale,
+    scale_uniform, size, square, stroke, stroke_cap, stroke_weight, translate, width, with_context,
+    zoom,
+};
 pub use color::{HighlightColor, StrokeCap};
 pub use context::Context;
 pub use dither::DitherAlgorithm;
 pub use gif::{GifConfig, GifMode, MemoryGifEncoder};
+pub use list::{List, ListExt};
 pub use math::{cos, map, sin, tan};
 pub use modes::{EllipseMode, RectMode};
-pub use random::{next_seed, random_max, random_range, random_unit, seed_random};
+pub use random::{next_seed, random, random_max, random_range, random_unit, seed_random};
 
 /// Convenience import for sketches: `use hipparchia_core::prelude::*;`
 pub mod prelude {
+    pub use crate::api::{
+        background, circle, dither, dur, ellipse, ellipse_mode, exit, fill, frame_count, height,
+        highlight, image, image_size, is_recording_gif, line, log, mouse_pressed, mouse_x, mouse_y,
+        no_fill, no_stroke, pop, push, rect, rect_mode, rotate, save_gif, save_gif_to, scale,
+        scale_uniform, size, square, stroke, stroke_cap, stroke_weight, translate, width, zoom,
+    };
     pub use crate::color::{HighlightColor, StrokeCap};
     pub use crate::dither::DitherAlgorithm;
     pub use crate::gif::GifMode;
+    pub use crate::list;
+    pub use crate::list::{List, ListExt};
     pub use crate::math::{cos, map, sin, tan};
     pub use crate::modes::{EllipseMode, RectMode};
-    pub use crate::random::{random_max, random_range, random_unit};
+    pub use crate::random::{random, random_max, random_range, random_unit};
     pub use crate::{Context, Sketch, GRAY_LEVELS, MAX_SIZE};
 }
 
