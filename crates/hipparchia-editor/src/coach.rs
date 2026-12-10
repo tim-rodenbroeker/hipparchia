@@ -1903,23 +1903,22 @@ fn leading_spaces(line: &str) -> &str {
 }
 
 fn reindent_block_to_match(code: &str, target_indent: &str) -> String {
-    if target_indent.is_empty() {
-        return code.to_string();
-    }
     let lines: Vec<&str> = code.split('\n').collect();
-    let Some(first_non_empty) = lines.iter().find(|l| !l.trim().is_empty()) else {
+    let Some(min_indent) = lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| leading_spaces(l).len())
+        .min()
+    else {
         return code.to_string();
     };
-    if !leading_spaces(first_non_empty).is_empty() {
-        return code.to_string();
-    }
     lines
         .into_iter()
         .map(|l| {
             if l.trim().is_empty() {
                 l.to_string()
             } else {
-                format!("{target_indent}{l}")
+                format!("{target_indent}{}", &l[min_indent..])
             }
         })
         .collect::<Vec<_>>()
@@ -1978,6 +1977,196 @@ fn extract_replace_patches(markdown: &str) -> Vec<ReplacePatch> {
     patches
 }
 
+fn normalize_whitespace(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn split_top_level_statements(line: &str) -> Vec<&str> {
+    let mut stmts = Vec::new();
+    let mut start = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+
+    for (idx, ch) in line.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            ';' if paren_depth == 0 && brace_depth == 0 && bracket_depth == 0 => {
+                let end = idx + ch.len_utf8();
+                let part = line[start..end].trim();
+                if !part.is_empty() {
+                    stmts.push(part);
+                }
+                start = end;
+            }
+            _ => {}
+        }
+    }
+    let tail = line[start..].trim();
+    if !tail.is_empty() {
+        stmts.push(tail);
+    }
+    stmts
+}
+
+/// Drops leading or trailing lines/statements in a spliced snippet that
+/// duplicate the immediately adjacent unchanged lines in `orig_lines`
+/// (comparing with normalized whitespace).
+fn dedupe_adjacent_splice_snippet<S: AsRef<str>>(
+    snippet: &str,
+    orig_lines: &[S],
+    start_idx: usize,
+    end_idx: usize,
+) -> String {
+    let trimmed_snippet = snippet.strip_suffix('\n').unwrap_or(snippet);
+    let mut lines: Vec<String> = trimmed_snippet.split('\n').map(str::to_string).collect();
+    if lines.is_empty() {
+        return snippet.to_string();
+    }
+
+    let mut prev_non_empty: Vec<String> = Vec::new();
+    for line in orig_lines[..start_idx].iter().rev() {
+        let norm = normalize_whitespace(line.as_ref());
+        if !norm.is_empty() {
+            prev_non_empty.push(norm);
+            if prev_non_empty.len() >= 4 {
+                break;
+            }
+        }
+    }
+    prev_non_empty.reverse();
+
+    let mut next_non_empty: Vec<String> = Vec::new();
+    if end_idx + 1 < orig_lines.len() {
+        for line in &orig_lines[end_idx + 1..] {
+            let norm = normalize_whitespace(line.as_ref());
+            if !norm.is_empty() {
+                next_non_empty.push(norm);
+                if next_non_empty.len() >= 4 {
+                    break;
+                }
+            }
+        }
+    }
+
+    // 1. Drop leading whole lines matching preceding unchanged lines.
+    if !prev_non_empty.is_empty() && lines.len() > 1 {
+        let max_k = prev_non_empty.len().min(lines.len() - 1);
+        let mut drop_lead = 0usize;
+        for k in (1..=max_k).rev() {
+            let matches = (0..k).all(|j| {
+                normalize_whitespace(&lines[j]) == prev_non_empty[prev_non_empty.len() - k + j]
+            });
+            if matches {
+                drop_lead = k;
+                break;
+            }
+        }
+        if drop_lead > 0 {
+            lines.drain(0..drop_lead);
+        }
+    }
+
+    // 2. Drop leading statements on the first line matching preceding unchanged line(s).
+    if !prev_non_empty.is_empty() && !lines.is_empty() {
+        let first_line = lines[0].clone();
+        let stmts = split_top_level_statements(&first_line);
+        if stmts.len() > 1 {
+            let reserve = usize::from(lines.len() == 1);
+            let max_k = prev_non_empty.len().min(stmts.len().saturating_sub(reserve));
+            let mut drop_stmts = 0usize;
+            for k in (1..=max_k).rev() {
+                let matches = (0..k).all(|j| {
+                    normalize_whitespace(stmts[j]) == prev_non_empty[prev_non_empty.len() - k + j]
+                });
+                if matches {
+                    drop_stmts = k;
+                    break;
+                }
+            }
+            if drop_stmts > 0 {
+                let rest = stmts[drop_stmts..].join(" ");
+                if !rest.is_empty() {
+                    lines[0] = rest;
+                } else if lines.len() > 1 {
+                    lines.remove(0);
+                }
+            }
+        }
+    }
+
+    // 3. Drop trailing whole lines matching following unchanged lines.
+    if !next_non_empty.is_empty() && lines.len() > 1 {
+        let max_k = next_non_empty.len().min(lines.len() - 1);
+        let mut drop_trail = 0usize;
+        for k in (1..=max_k).rev() {
+            let start = lines.len() - k;
+            let matches = (0..k).all(|j| normalize_whitespace(&lines[start + j]) == next_non_empty[j]);
+            if matches {
+                drop_trail = k;
+                break;
+            }
+        }
+        if drop_trail > 0 {
+            lines.truncate(lines.len() - drop_trail);
+        }
+    }
+
+    // 4. Drop trailing statements on the last line matching following unchanged line(s).
+    if !next_non_empty.is_empty() && !lines.is_empty() {
+        let last_idx = lines.len() - 1;
+        let last_line = lines[last_idx].clone();
+        let stmts = split_top_level_statements(&last_line);
+        if stmts.len() > 1 {
+            let reserve = usize::from(lines.len() == 1);
+            let max_k = next_non_empty.len().min(stmts.len().saturating_sub(reserve));
+            let mut drop_stmts = 0usize;
+            for k in (1..=max_k).rev() {
+                let start = stmts.len() - k;
+                let matches =
+                    (0..k).all(|j| normalize_whitespace(stmts[start + j]) == next_non_empty[j]);
+                if matches {
+                    drop_stmts = k;
+                    break;
+                }
+            }
+            if drop_stmts > 0 {
+                let kept = stmts[..stmts.len() - drop_stmts].join(" ");
+                if !kept.is_empty() {
+                    lines[last_idx] = kept;
+                } else if lines.len() > 1 {
+                    lines.pop();
+                }
+            }
+        }
+    }
+
+    let out = lines.join("\n");
+    if out.trim().is_empty() {
+        snippet.to_string()
+    } else {
+        out
+    }
+}
+
 fn apply_replace_patches(original_source: &str, patches: &[ReplacePatch]) -> Option<String> {
     if patches.is_empty() {
         return None;
@@ -2001,7 +2190,13 @@ fn apply_replace_patches(original_source: &str, patches: &[ReplacePatch]) -> Opt
         }
         let target_indent = leading_spaces(&next_lines[p.start_line - 1]).to_string();
         let trimmed_code = p.code.strip_suffix('\n').unwrap_or(&p.code);
-        let indented = reindent_block_to_match(trimmed_code, &target_indent);
+        let deduped = dedupe_adjacent_splice_snippet(
+            trimmed_code,
+            &next_lines,
+            p.start_line - 1,
+            p.end_line - 1,
+        );
+        let indented = reindent_block_to_match(&deduped, &target_indent);
         let repl: Vec<String> = indented.split('\n').map(str::to_string).collect();
         next_lines.splice((p.start_line - 1)..p.end_line, repl);
         prev_start = p.start_line;
@@ -2096,7 +2291,13 @@ fn splice_statement_at_error_line(
         return None;
     }
     let target_indent = leading_spaces(orig_lines[error_line - 1]);
-    let indented = reindent_block_to_match(snippet.trim_end(), target_indent);
+    let deduped = dedupe_adjacent_splice_snippet(
+        snippet.trim_end(),
+        &orig_lines,
+        error_line - 1,
+        error_line - 1,
+    );
+    let indented = reindent_block_to_match(&deduped, target_indent);
     let mut next_lines: Vec<String> = orig_lines[..error_line - 1]
         .iter()
         .map(|s| (*s).to_string())
@@ -3252,5 +3453,53 @@ mod tests {
         let identical = format_code_diff_summary("Same", &original, &original, 2);
         assert!(identical.hunks.is_empty());
         assert_eq!(identical.diff_text, "(No lines changed.)");
+    }
+
+    #[test]
+    fn code_splice_drops_adjacent_duplicate_statements() {
+        let original = [
+            "use hipparchia::prelude::*;",
+            "fn draw() {",
+            "    push();",
+            "    fill(127);",
+            "    circle(x, 64.0, 40);",
+            "    pop();",
+            "}",
+            "sketch!(fn draw);",
+        ]
+        .join("\n");
+        let splice = CodeSpliceContext {
+            original_source: &original,
+            error_line: Some(5),
+        };
+
+        // Same-line leading duplicate (`fill(127);` is already on line 4)
+        let same_line_lead = "Fix line 5: `fill(127); circle(x, 64.0, 40.0);`.";
+        let cands1 = build_code_fix_candidates(same_line_lead, Some(&splice));
+        assert_eq!(cands1.len(), 1);
+        assert_eq!(
+            cands1[0].matches("fill(127);").count(),
+            1,
+            "fill(127) must not be duplicated"
+        );
+        let diff1 = format_code_diff_summary(same_line_lead, &original, &cands1[0], 1);
+        assert!(diff1.diff_text.contains("-    circle(x, 64.0, 40);"));
+        assert!(diff1.diff_text.contains("+    circle(x, 64.0, 40.0);"));
+        assert!(!diff1.diff_text.contains("+    fill(127);"));
+
+        // Multi-line leading & trailing duplicates with extra whitespace
+        let multi_line_overlap = "```rust\n  fill(127);  \n  circle(x, 64.0, 40.0);\n  pop();\n```";
+        let cands2 = build_code_fix_candidates(multi_line_overlap, Some(&splice));
+        assert_eq!(cands2[0].matches("fill(127);").count(), 1);
+        assert_eq!(cands2[0].matches("pop();").count(), 1);
+        assert!(cands2[0].contains("    circle(x, 64.0, 40.0);"));
+
+        // Same-line trailing duplicate (`pop();` already on line 6) via REPLACE 5..5
+        let replace_trail = "REPLACE 5..5\n```rust\ncircle(x, 64.0, 40.0);   pop();\n```";
+        let cands3 = build_code_fix_candidates(replace_trail, Some(&splice));
+        assert_eq!(cands3[0].matches("pop();").count(), 1);
+        let diff3 = format_code_diff_summary(replace_trail, &original, &cands3[0], 1);
+        assert!(diff3.diff_text.contains("-    circle(x, 64.0, 40);"));
+        assert!(diff3.diff_text.contains("+    circle(x, 64.0, 40.0);"));
     }
 }

@@ -1459,14 +1459,18 @@ function leadingSpaces(line) {
     return m ? m[1] : "";
 }
 function reindentBlockToMatch(code, targetIndent) {
-    if (!targetIndent)
-        return code;
     const lines = code.split("\n");
-    const firstNonEmpty = lines.find((l) => l.trim().length > 0);
-    if (!firstNonEmpty || leadingSpaces(firstNonEmpty).length > 0) {
+    const nonEmpty = lines.filter((l) => l.trim().length > 0);
+    if (nonEmpty.length === 0)
         return code;
-    }
-    return lines.map((l) => (l.trim().length > 0 ? `${targetIndent}${l}` : l)).join("\n");
+    const minIndent = Math.min(...nonEmpty.map((l) => leadingSpaces(l).length));
+    return lines
+        .map((l) => {
+        if (l.trim().length === 0)
+            return l;
+        return `${targetIndent}${l.slice(minIndent)}`;
+    })
+        .join("\n");
 }
 function extractReplacePatches(markdown) {
     const patches = [];
@@ -1515,6 +1519,188 @@ function extractReplacePatches(markdown) {
     }
     return patches;
 }
+function normalizeWhitespace(s) {
+    return s.trim().replace(/\s+/g, " ");
+}
+function splitTopLevelStatements(line) {
+    const stmts = [];
+    let start = 0;
+    let inString = false;
+    let escaped = false;
+    let parenDepth = 0;
+    let braceDepth = 0;
+    let bracketDepth = 0;
+    for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (inString) {
+            if (escaped) {
+                escaped = false;
+            }
+            else if (ch === "\\") {
+                escaped = true;
+            }
+            else if (ch === '"') {
+                inString = false;
+            }
+            continue;
+        }
+        if (ch === '"') {
+            inString = true;
+            continue;
+        }
+        if (ch === "(")
+            parenDepth += 1;
+        else if (ch === ")" && parenDepth > 0)
+            parenDepth -= 1;
+        else if (ch === "{")
+            braceDepth += 1;
+        else if (ch === "}" && braceDepth > 0)
+            braceDepth -= 1;
+        else if (ch === "[")
+            bracketDepth += 1;
+        else if (ch === "]" && bracketDepth > 0)
+            bracketDepth -= 1;
+        else if (ch === ";" && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+            const part = line.slice(start, i + 1).trim();
+            if (part.length > 0)
+                stmts.push(part);
+            start = i + 1;
+        }
+    }
+    const tail = line.slice(start).trim();
+    if (tail.length > 0)
+        stmts.push(tail);
+    return stmts;
+}
+/**
+ * Drops leading or trailing lines/statements in a spliced snippet that duplicate
+ * the immediately adjacent unchanged lines in `origLines` (comparing with
+ * normalized whitespace). Prevents e.g. `fill(127); circle(...);` spliced on
+ * line 32 from duplicating `fill(127);` already on line 31.
+ */
+function dedupeAdjacentSpliceSnippet(snippet, origLines, startIdx, endIdx) {
+    const rawLines = snippet.replace(/\n$/, "").split("\n");
+    if (rawLines.length === 0)
+        return snippet;
+    const prevNonEmpty = [];
+    for (let i = startIdx - 1; i >= 0 && prevNonEmpty.length < 4; i--) {
+        const norm = normalizeWhitespace(origLines[i]);
+        if (norm.length > 0)
+            prevNonEmpty.unshift(norm);
+    }
+    const nextNonEmpty = [];
+    for (let i = endIdx + 1; i < origLines.length && nextNonEmpty.length < 4; i++) {
+        const norm = normalizeWhitespace(origLines[i]);
+        if (norm.length > 0)
+            nextNonEmpty.push(norm);
+    }
+    let lines = [...rawLines];
+    // 1. Drop leading whole lines that match the immediately preceding unchanged lines.
+    if (prevNonEmpty.length > 0 && lines.length > 1) {
+        const maxK = Math.min(prevNonEmpty.length, lines.length - 1);
+        let dropLead = 0;
+        for (let k = maxK; k >= 1; k--) {
+            let ok = true;
+            for (let j = 0; j < k; j++) {
+                if (normalizeWhitespace(lines[j]) !== prevNonEmpty[prevNonEmpty.length - k + j]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                dropLead = k;
+                break;
+            }
+        }
+        if (dropLead > 0) {
+            lines = lines.slice(dropLead);
+        }
+    }
+    // 2. Drop leading statements on the first line that match preceding unchanged line(s).
+    if (prevNonEmpty.length > 0 && lines.length > 0) {
+        const stmts = splitTopLevelStatements(lines[0]);
+        if (stmts.length > 1) {
+            const maxK = Math.min(prevNonEmpty.length, stmts.length - (lines.length === 1 ? 1 : 0));
+            let dropStmts = 0;
+            for (let k = maxK; k >= 1; k--) {
+                let ok = true;
+                for (let j = 0; j < k; j++) {
+                    if (normalizeWhitespace(stmts[j]) !== prevNonEmpty[prevNonEmpty.length - k + j]) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    dropStmts = k;
+                    break;
+                }
+            }
+            if (dropStmts > 0) {
+                const rest = stmts.slice(dropStmts).join(" ");
+                if (rest.length > 0) {
+                    lines[0] = rest;
+                }
+                else if (lines.length > 1) {
+                    lines.shift();
+                }
+            }
+        }
+    }
+    // 3. Drop trailing whole lines that match the immediately following unchanged lines.
+    if (nextNonEmpty.length > 0 && lines.length > 1) {
+        const maxK = Math.min(nextNonEmpty.length, lines.length - 1);
+        let dropTrail = 0;
+        for (let k = maxK; k >= 1; k--) {
+            let ok = true;
+            for (let j = 0; j < k; j++) {
+                if (normalizeWhitespace(lines[lines.length - k + j]) !== nextNonEmpty[j]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                dropTrail = k;
+                break;
+            }
+        }
+        if (dropTrail > 0) {
+            lines = lines.slice(0, lines.length - dropTrail);
+        }
+    }
+    // 4. Drop trailing statements on the last line that match following unchanged line(s).
+    if (nextNonEmpty.length > 0 && lines.length > 0) {
+        const lastIdx = lines.length - 1;
+        const stmts = splitTopLevelStatements(lines[lastIdx]);
+        if (stmts.length > 1) {
+            const maxK = Math.min(nextNonEmpty.length, stmts.length - (lines.length === 1 ? 1 : 0));
+            let dropStmts = 0;
+            for (let k = maxK; k >= 1; k--) {
+                let ok = true;
+                for (let j = 0; j < k; j++) {
+                    if (normalizeWhitespace(stmts[stmts.length - k + j]) !== nextNonEmpty[j]) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    dropStmts = k;
+                    break;
+                }
+            }
+            if (dropStmts > 0) {
+                const kept = stmts.slice(0, stmts.length - dropStmts).join(" ");
+                if (kept.length > 0) {
+                    lines[lastIdx] = kept;
+                }
+                else if (lines.length > 1) {
+                    lines.pop();
+                }
+            }
+        }
+    }
+    const out = lines.join("\n");
+    return out.trim().length > 0 ? out : snippet;
+}
 function applyReplacePatches(originalSource, patches) {
     if (patches.length === 0)
         return null;
@@ -1534,7 +1720,8 @@ function applyReplacePatches(originalSource, patches) {
             return null;
         }
         const targetIndent = leadingSpaces(nextLines[p.startLine - 1] ?? "");
-        const indented = reindentBlockToMatch(p.code.replace(/\n$/, ""), targetIndent);
+        const deduped = dedupeAdjacentSpliceSnippet(p.code.replace(/\n$/, ""), nextLines, p.startLine - 1, p.endLine - 1);
+        const indented = reindentBlockToMatch(deduped, targetIndent);
         const replacementLines = indented.split("\n");
         nextLines.splice(p.startLine - 1, p.endLine - p.startLine + 1, ...replacementLines);
         prevStart = p.startLine;
@@ -1597,7 +1784,8 @@ function spliceStatementAtErrorLine(originalSource, snippet, errorLine) {
     if (errorLine < 1 || errorLine > origLines.length)
         return null;
     const targetIndent = leadingSpaces(origLines[errorLine - 1]);
-    const indented = reindentBlockToMatch(snippet.trimEnd(), targetIndent);
+    const deduped = dedupeAdjacentSpliceSnippet(snippet.trimEnd(), origLines, errorLine - 1, errorLine - 1);
+    const indented = reindentBlockToMatch(deduped, targetIndent);
     const nextLines = [
         ...origLines.slice(0, errorLine - 1),
         ...indented.split("\n"),
