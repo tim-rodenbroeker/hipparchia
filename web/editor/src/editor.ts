@@ -16,6 +16,7 @@ import {
   DEFAULT_SKETCH_SOURCE,
   type StarterTemplate,
 } from "./templates.js";
+import { ensureServiceWorkerReady } from "./pwa.js";
 
 interface ExampleEntry {
   id: string;
@@ -2267,7 +2268,7 @@ function bindEvents(): void {
 
 async function preloadDefaultImages(): Promise<void> {
   try {
-    const resp = await fetch("../examples/img/hipparchia.png");
+    const resp = await fetch("./examples/img/hipparchia.png");
     if (resp.ok) {
       const bytes = new Uint8Array(await resp.arrayBuffer());
       // Register under both repo path and photo.png so the Image boilerplate works immediately.
@@ -2282,7 +2283,7 @@ async function preloadDefaultImages(): Promise<void> {
 }
 
 async function loadExamples(): Promise<void> {
-  const resp = await fetch("../rustc/dist/examples.json");
+  const resp = await fetch("./rustc/dist/examples.json");
   if (!resp.ok) {
     throw new Error(`HTTP ${resp.status} loading examples.json`);
   }
@@ -2451,6 +2452,7 @@ async function boot(): Promise<void> {
   renderOutputPane();
 
   await Promise.all([
+    ensureServiceWorkerReady(),
     preloadDefaultImages(),
     loadExamples().catch((err) => {
       buildStatusDetail = "Failed to load examples.";
@@ -2459,7 +2461,7 @@ async function boot(): Promise<void> {
     }),
   ]);
 
-  worker = new Worker("../rustc/worker.js", { type: "module" });
+  worker = new Worker("./rustc/worker.js", { type: "module" });
   worker.onmessage = onWorkerMessage;
   worker.onerror = (ev) => {
     lastCompileStatusText = "WORKER FAILED";
