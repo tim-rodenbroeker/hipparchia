@@ -1,6 +1,6 @@
 # hipparchia-editor
 
-Desktop editor for [Hipparchia](https://github.com/Siroko/hipparchia) sketches: side-by-side code editor and live WebAssembly preview built in Rust with `eframe`/`egui`.
+Desktop editor for [Hipparchia](https://github.com/timrodenbroeker/hipparchia) sketches: side-by-side code editor and live WebAssembly preview built in Rust with `eframe`/`egui`.
 
 ## Prerequisites
 

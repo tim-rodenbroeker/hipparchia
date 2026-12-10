@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-pub const HIPPARCHIA_GIT_URL: &str = "https://github.com/Siroko/hipparchia.git";
+pub const HIPPARCHIA_GIT_URL: &str = "https://github.com/timrodenbroeker/hipparchia.git";
 pub const HIPPARCHIA_GIT_BRANCH: &str = "main";
 /// Optional environment variable pointing to a local `hipparchia-sketch` crate directory.
 pub const SKETCH_CRATE_DIR_ENV: &str = "HIPPARCHIA_SKETCH_CRATE_DIR";
@@ -17,8 +17,9 @@ const SKETCH_CRATE_NAME: &str = "hipparchia_user_sketch";
 /// Cargo projects.
 ///
 /// Defaults to the local workspace `crates/hipparchia-sketch` path when running
-/// from the Hipparchia workspace, falling back to the `Siroko/hipparchia` `main`
-/// git repository otherwise. Phase 3 installers can point this at bundled crate
+/// from the Hipparchia workspace (or when the build-time workspace still exists
+/// on disk), falling back to the `timrodenbroeker/hipparchia` `main` git
+/// repository otherwise. Packaged installers point this at bundled crate
 /// sources via [`SketchCrateSource::LocalPath`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SketchCrateSource {
@@ -30,22 +31,32 @@ impl SketchCrateSource {
     /// Resolves `hipparchia-sketch` in priority order:
     /// 1. `HIPPARCHIA_SKETCH_CRATE_DIR` environment variable, if set
     /// 2. Bundled app resources (`<resource_root>/crates/hipparchia-sketch`)
-    /// 3. Surrounding workspace `crates/hipparchia-sketch` when running from this repo
+    /// 3. Surrounding workspace `crates/hipparchia-sketch` (runtime `CARGO_MANIFEST_DIR`,
+    ///    current directory, executable directory, then compile-time `CARGO_MANIFEST_DIR`
+    ///    if that workspace still exists on disk)
     /// 4. Fallback to [`Self::git_default`]
     pub fn discover() -> Self {
-        if let Some(dir) = std::env::var_os(SKETCH_CRATE_DIR_ENV) {
-            let path = PathBuf::from(dir);
-            if is_hipparchia_sketch_crate(&path) {
-                return Self::LocalPath(normalize_local_path(&path));
-            }
-        }
-        if let Some(bundled) = discover_bundled_sketch_crate(&bundled_resource_dirs()) {
-            return Self::LocalPath(bundled);
-        }
-        if let Some(local) = discover_workspace_sketch_crate() {
-            return Self::LocalPath(local);
-        }
-        Self::git_default()
+        let env_dir = std::env::var_os(SKETCH_CRATE_DIR_ENV).map(PathBuf::from);
+        let bundled_dirs = bundled_resource_dirs();
+        let runtime_manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
+        let current_dir = std::env::current_dir().ok();
+        let current_exe = std::env::current_exe().ok();
+        let compile_time_manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+        resolve_sketch_crate_source(
+            env_dir.as_deref(),
+            &bundled_dirs,
+            runtime_manifest_dir.as_deref(),
+            current_dir.as_deref(),
+            current_exe.as_deref(),
+            Some(compile_time_manifest_dir),
+        )
+    }
+
+    /// Discovers a bundled `hipparchia-sketch` crate next to the running executable,
+    /// if present.
+    pub fn discover_bundled() -> Option<PathBuf> {
+        discover_bundled_sketch_crate(&bundled_resource_dirs())
     }
 
     pub fn git_default() -> Self {
@@ -394,6 +405,33 @@ fn prepare_project(project_dir: &Path, config: &CompilerConfig, source: &str) ->
     Ok(())
 }
 
+fn resolve_sketch_crate_source(
+    env_sketch_crate_dir: Option<&Path>,
+    bundled_resource_dirs: &[PathBuf],
+    runtime_manifest_dir: Option<&Path>,
+    current_dir: Option<&Path>,
+    current_exe: Option<&Path>,
+    compile_time_manifest_dir: Option<&Path>,
+) -> SketchCrateSource {
+    if let Some(dir) = env_sketch_crate_dir {
+        if is_hipparchia_sketch_crate(dir) {
+            return SketchCrateSource::LocalPath(normalize_local_path(dir));
+        }
+    }
+    if let Some(bundled) = discover_bundled_sketch_crate(bundled_resource_dirs) {
+        return SketchCrateSource::LocalPath(bundled);
+    }
+    if let Some(local) = discover_workspace_sketch_crate_from_candidates(
+        runtime_manifest_dir,
+        current_dir,
+        current_exe,
+        compile_time_manifest_dir,
+    ) {
+        return SketchCrateSource::LocalPath(local);
+    }
+    SketchCrateSource::git_default()
+}
+
 fn discover_bundled_sketch_crate(resource_roots: &[PathBuf]) -> Option<PathBuf> {
     for root in resource_roots {
         for candidate in [
@@ -408,16 +446,23 @@ fn discover_bundled_sketch_crate(resource_roots: &[PathBuf]) -> Option<PathBuf> 
     None
 }
 
-fn discover_workspace_sketch_crate() -> Option<PathBuf> {
-    let candidates = [
-        std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from),
-        std::env::current_dir().ok(),
-        std::env::current_exe().ok(),
-    ];
-
-    for start in candidates.into_iter().flatten() {
-        if let Some(found) = find_workspace_sketch_crate_from(&start) {
+fn discover_workspace_sketch_crate_from_candidates(
+    runtime_manifest_dir: Option<&Path>,
+    current_dir: Option<&Path>,
+    current_exe: Option<&Path>,
+    compile_time_manifest_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let runtime_candidates = [runtime_manifest_dir, current_dir, current_exe];
+    for start in runtime_candidates.into_iter().flatten() {
+        if let Some(found) = find_workspace_sketch_crate_from(start) {
             return Some(found);
+        }
+    }
+    if let Some(manifest_dir) = compile_time_manifest_dir {
+        if manifest_dir.exists() {
+            if let Some(found) = find_workspace_sketch_crate_from(manifest_dir) {
+                return Some(found);
+            }
         }
     }
     None
@@ -563,6 +608,10 @@ mod tests {
             sketch_source: SketchCrateSource::git_default(),
             ..CompilerConfig::default()
         };
+        assert_eq!(
+            HIPPARCHIA_GIT_URL,
+            "https://github.com/timrodenbroeker/hipparchia.git"
+        );
         let default_toml = generate_cargo_toml(&cfg, DEFAULT_SKETCH_SOURCE);
         assert!(default_toml.contains("hipparchia = { package = \"hipparchia-sketch\""));
         assert!(default_toml.contains(HIPPARCHIA_GIT_URL));
@@ -571,6 +620,122 @@ mod tests {
         let sketch_toml = generate_cargo_toml(&cfg, "use hipparchia_sketch::prelude::*;");
         assert!(sketch_toml.contains("hipparchia-sketch = {"));
         assert!(!sketch_toml.contains("hipparchia = {"));
+    }
+
+    fn write_fake_sketch_crate(dir: &Path) {
+        fs::create_dir_all(dir).expect("create fake hipparchia-sketch dir");
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"hipparchia-sketch\"\nversion = \"0.1.1\"\n",
+        )
+        .expect("write fake Cargo.toml");
+    }
+
+    #[test]
+    fn sketch_source_resolution_follows_priority_order() {
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        // 1. Explicit env override crate
+        let env_crate = temp.path().join("env_override/hipparchia-sketch");
+        write_fake_sketch_crate(&env_crate);
+
+        // 2. Bundled crate next to executable (macOS .app layout)
+        let bundled_exe = temp
+            .path()
+            .join("Hipparchia Editor.app/Contents/MacOS/hipparchia-editor");
+        let bundled_crate = temp
+            .path()
+            .join("Hipparchia Editor.app/Contents/Resources/crates/hipparchia-sketch");
+        write_fake_sketch_crate(&bundled_crate);
+        let bundled_roots = bundled_resource_dirs_from_exe(&bundled_exe);
+
+        // 3. Runtime CARGO_MANIFEST_DIR workspace
+        let runtime_manifest = temp.path().join("runtime_ws/crates/hipparchia-editor");
+        fs::create_dir_all(&runtime_manifest).expect("create runtime manifest dir");
+        let runtime_crate = temp.path().join("runtime_ws/crates/hipparchia-sketch");
+        write_fake_sketch_crate(&runtime_crate);
+
+        // 4. Compile-time CARGO_MANIFEST_DIR workspace
+        let compile_manifest = temp.path().join("compile_ws/crates/hipparchia-editor");
+        fs::create_dir_all(&compile_manifest).expect("create compile manifest dir");
+        let compile_crate = temp.path().join("compile_ws/crates/hipparchia-sketch");
+        write_fake_sketch_crate(&compile_crate);
+
+        // Outside directory / executable (no workspace, no bundled crate)
+        let outside_dir = temp.path().join("outside");
+        fs::create_dir_all(&outside_dir).expect("create outside dir");
+        let outside_exe = outside_dir.join("hipparchia-editor");
+        let invalid_env = temp.path().join("not_a_crate");
+        fs::create_dir_all(&invalid_env).expect("create invalid env dir");
+
+        // Priority 1: env var beats bundled, runtime manifest dir, and compile-time manifest dir
+        let resolved = resolve_sketch_crate_source(
+            Some(&env_crate),
+            &bundled_roots,
+            Some(&runtime_manifest),
+            Some(&outside_dir),
+            Some(&outside_exe),
+            Some(&compile_manifest),
+        );
+        assert_eq!(
+            resolved,
+            SketchCrateSource::LocalPath(normalize_local_path(&env_crate))
+        );
+
+        // Priority 2: bundled crate beats runtime and compile-time workspaces (also when env is invalid)
+        let resolved = resolve_sketch_crate_source(
+            Some(&invalid_env),
+            &bundled_roots,
+            Some(&runtime_manifest),
+            Some(&outside_dir),
+            Some(&outside_exe),
+            Some(&compile_manifest),
+        );
+        assert_eq!(
+            resolved,
+            SketchCrateSource::LocalPath(normalize_local_path(&bundled_crate))
+        );
+
+        // Priority 3: runtime CARGO_MANIFEST_DIR beats compile-time CARGO_MANIFEST_DIR
+        let resolved = resolve_sketch_crate_source(
+            None,
+            &[],
+            Some(&runtime_manifest),
+            Some(&outside_dir),
+            Some(&outside_exe),
+            Some(&compile_manifest),
+        );
+        assert_eq!(
+            resolved,
+            SketchCrateSource::LocalPath(normalize_local_path(&runtime_crate))
+        );
+
+        // Priority 4: compile-time CARGO_MANIFEST_DIR used when runtime manifest dir is absent
+        // and cwd/exe are outside any workspace (e.g. directly launched dev binary with shared target dir)
+        let resolved = resolve_sketch_crate_source(
+            None,
+            &[],
+            None,
+            Some(&outside_dir),
+            Some(&outside_exe),
+            Some(&compile_manifest),
+        );
+        assert_eq!(
+            resolved,
+            SketchCrateSource::LocalPath(normalize_local_path(&compile_crate))
+        );
+
+        // Priority 5: Git fallback when compile-time workspace no longer exists
+        fs::remove_dir_all(temp.path().join("compile_ws")).expect("remove compile_ws");
+        let resolved = resolve_sketch_crate_source(
+            None,
+            &[],
+            None,
+            Some(&outside_dir),
+            Some(&outside_exe),
+            Some(&compile_manifest),
+        );
+        assert_eq!(resolved, SketchCrateSource::git_default());
     }
 
     #[test]
