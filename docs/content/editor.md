@@ -103,23 +103,72 @@ Both the desktop and web editors include built-in Rust and WGSL autocomplete bac
 
 ## Local AI Coach (opt-in)
 
-Both the desktop and web editors include an optional **Coach** panel grounded in Hipparchia's prelude API card and reference docs. It is **off by default**, runs **locally only** (your sketch code is never sent to cloud services), and stays completely hidden and inert until you opt in via `[AI:OFF]` in the top bar (or `Ctrl/Cmd+K`).
+Both the desktop and web editors include an optional **Coach** panel grounded in Hipparchia's prelude API card and reference docs. It is **off by default**, runs **locally by default** (with optional opt-in support for your own remote OpenAI-compatible model server), and stays completely hidden and inert until you opt in via `[AI:OFF]` in the top bar (or `Ctrl/Cmd+K`).
 
 - **Modes**:
   - `[HINT]` *(default)* — gives a short nudge and a link to the relevant Hipparchia reference page without writing out the full answer.
   - `[EXPLAIN]` — explains what a compiler or shader error means and why it happens. While Coach is open, every row in `[PROBLEMS]` also offers an `[EXPLAIN]` button.
   - `[CODE]` — suggests a minimal fix and compiles it through the editor's own Rust compiler before `[APPLY]` appears. If the suggestion does not build, `[APPLY]` is not shown.
 - **Desktop setup (built-in engine by default)**: Prebuilt desktop releases bundle `llama-server` (from [llama.cpp](https://github.com/ggml-org/llama.cpp), MIT license) right inside the app — nothing extra to install or start. On first opt-in, choose a curated Q4_K_M GGUF model (`Qwen2.5-Coder 1.5B` default, `Qwen2.5-Coder 0.5B`, `Qwen3.5 2B`, `Ministral 3 3B`, `SmolLM2 1.7B`, or `Llama 3.2 1B`; an optional **Experimental models** toggle also reveals `Codestral 22B` under the Mistral AI Non-Production License with an explicit download confirmation), review its download size, license, and free disk space, and download it with SHA-256 verification into your local app data directory. The editor starts `llama-server` silently in the background on `127.0.0.1` (using Metal on Apple Silicon or Vulkan on Windows/Linux with automatic CPU fallback) only while Coach is open, and stops it when Coach is turned off, models are switched, or the editor exits. Delete downloaded weights anytime with `[REMOVE]`.
-- **Using your own local server (optional)**: In the opt-in dialog or the Coach `[CFG]` drawer (and automatically in source/dev builds without a bundled `llama-server`), you can switch the engine to **My own server** to connect strictly to a localhost OpenAI-compatible endpoint (`http://localhost:11434/v1` by default, listing available models via `GET /v1/models`). For example, with [Ollama](https://ollama.com):
+- **Using your own local server (optional)**: In the opt-in dialog or the Coach `[CFG]` drawer (and automatically in source/dev builds without a bundled `llama-server`), you can switch the engine to **My own server** to connect to a local OpenAI-compatible endpoint (`http://localhost:11434/v1` by default, listing available models via `GET /v1/models`). For example, with [Ollama](https://ollama.com):
 
 ```bash
 ollama serve
 ollama pull qwen2.5-coder:1.5b
 ```
 
-  You can also point `[CFG]` (or `ai_engine=external`, `ai_endpoint=`, `ai_model=` in `settings.txt`) at LM Studio (`http://localhost:1234/v1`) or your own `llama-server` (`http://localhost:8080/v1`).
-- **Web editor setup (in-browser WebGPU)**: On browsers with WebGPU support, enabling `[AI:OFF]` opens an opt-in dialog listing local models (including `Qwen2.5-Coder 1.5B` default, `Qwen2.5-Coder 0.5B`, `Qwen3.5 2B`, `SmolLM2 1.7B`, and `Llama 3.2 1B`), their download sizes, and a browser storage check. WebLLM is loaded lazily only after opt-in, weights are cached by the browser (never precached by the PWA), and `[REMOVE]` deletes the downloaded model. Without WebGPU, the Coach UI stays hidden.
+  You can also point `[CFG]` (or `ai_engine=external`, `ai_endpoint=`, `ai_model=` in `settings.txt`) at LM Studio (`http://localhost:1234/v1`), your own `llama-server` (`http://localhost:8080/v1`), or a remote server on your network or domain (see [Coach: using a remote server](#coach-using-a-remote-server) below).
+- **Web editor setup (in-browser WebGPU or remote server)**: Enabling `[AI:OFF]` opens an opt-in dialog where you can choose either **In-browser (WebGPU)** or **Remote server (OpenAI-compatible)**:
+  - **In-browser (WebGPU)** lists local models (including `Qwen2.5-Coder 1.5B` default, `Qwen2.5-Coder 0.5B`, `Qwen3.5 2B`, `SmolLM2 1.7B`, and `Llama 3.2 1B`), their download sizes, and a browser storage check. WebLLM is loaded lazily only after opt-in, weights are cached by the browser (never precached by the PWA), and `[REMOVE]` deletes the downloaded model.
+  - **Remote server (OpenAI-compatible)** connects directly to your own server without loading WebLLM at all, and works even in browsers without WebGPU.
 - **Teacher / workshop switch**: Pass `--no-ai` to the desktop editor, add `?ai=off` to the web editor URL, or add `ai=off` to `settings.txt` to hide the Coach completely while keeping static API/WGSL autocomplete and live shader checking active.
+
+### Coach: using a remote server
+
+Both the desktop editor (**My own server**) and the web editor (**Remote server (OpenAI-compatible)**) can connect to a model server running on another machine on your LAN or behind an `https://` domain (such as an Ollama, LM Studio, vLLM, or `llama-server` instance).
+
+- **One-time trust confirmation**: Loopback URLs (`localhost`, `127.0.0.1`, `[::1]`) on desktop connect directly with no notice. Any non-loopback server on desktop — and any remote server configured in the web editor — shows a one-time notice (*"Your sketch code and questions will be sent to `<host>`. Only use servers you trust."*) before sending any request. Confirmed hosts are remembered per host in `settings.txt` (`ai_trusted_hosts=`) on desktop and in browser `localStorage` on web.
+- **Models and context window**: Available models are fetched from `GET /v1/models` and chat requests use the standard OpenAI-compatible `POST /v1/chat/completions` streaming path (with the same prompts, rendering, history, no-thinking hints, and CODE compile gate as local engines). If the server reports a model's context length in `/v1/models`, Coach uses it for the prompt budget; otherwise it uses the default budget.
+- **HTTPS rule in the web editor**: When the web editor is served over `https://` (such as GitHub Pages), browsers block plain `http://` requests as **mixed content**, so only `https://` server URLs are allowed. Plain `http://` server URLs are permitted only when running the web editor locally from `http://localhost` / `http://127.0.0.1` during development.
+
+#### Configuring Ollama for LAN or web editor access
+
+By default Ollama binds only to `127.0.0.1` and rejects cross-origin browser requests. To reach Ollama from another machine or from the web editor, set `OLLAMA_HOST` and `OLLAMA_ORIGINS` before starting Ollama:
+
+```bash
+# Listen on all interfaces (needed for LAN access or a reverse proxy on another host)
+export OLLAMA_HOST=0.0.0.0:11434
+
+# Allow the hosted web editor (and local dev server if developing locally)
+export OLLAMA_ORIGINS="https://timrodenbroeker.github.io,http://127.0.0.1:4174,http://localhost:4174"
+
+ollama serve
+```
+
+Then enter your server's URL in Coach (for example `http://192.168.1.50:11434/v1` on desktop/local-dev, or `https://ollama.yourdomain.com/v1` behind an HTTPS reverse proxy). Bare origins like `https://ollama.yourdomain.com` are automatically normalized to `/v1`.
+
+#### Using a server behind Cloudflare Access
+
+If your remote server is protected by **Cloudflare Access**, you can authenticate in either of two ways:
+
+1. **IP allowlist**: Add your IP address to a Bypass policy on the Access application (no credentials needed in the editor).
+2. **Service token** *(useful when switching computers or networks)*:
+   - In **Cloudflare Zero Trust**, go to **Access → Service Auth → Service Tokens** and create a service token to get a **Client ID** and **Client Secret**.
+   - In your Access application's policies, add a **Service Auth** policy matching that service token.
+   - In the Hipparchia editor's remote server settings (desktop opt-in / `[CFG]` or web opt-in / `[MODEL]`), expand **Cloudflare Access service token (optional)** and enter the **Client ID** and **Client Secret**. The secret field is masked, stored locally (`settings.txt` on desktop; this browser's `localStorage` on web), and sent as `CF-Access-Client-Id` and `CF-Access-Client-Secret` **only** to that configured server host.
+   - **Web editor CORS preflight**: Because Ollama itself does not list `CF-Access-Client-Id` or `CF-Access-Client-Secret` in its CORS response headers, enable **CORS settings** on your Cloudflare Access application so Cloudflare answers browser preflight (`OPTIONS`) requests directly:
+     - **Allow origins**: `https://timrodenbroeker.github.io` *(plus your local dev origin if needed)*
+     - **Allow headers**: `CF-Access-Client-Id`, `CF-Access-Client-Secret`, `Content-Type`, `Authorization`
+     - **Allow methods**: `GET`, `POST`, `OPTIONS`
+
+     Ollama itself only needs `OLLAMA_ORIGINS` to include `https://timrodenbroeker.github.io`.
+
+#### Common remote server errors
+
+- **Blocked by CORS / unreachable in the web editor**: Browsers hide detailed CORS rejection reasons behind a generic network error (`Failed to fetch`). Coach displays *"Cannot reach the remote model server (unreachable host, TLS error, or blocked by CORS)"* — verify that `OLLAMA_ORIGINS` includes the editor's exact origin (and, when using Cloudflare Access service tokens, that the Access app's CORS settings allow `CF-Access-Client-Id` and `CF-Access-Client-Secret`).
+- **HTTP 401 / 403 or login redirect**: Coach reports *"The server refused the connection (HTTP 401/403). If it is behind Cloudflare Access, allow your IP or add a service token."*
+- **TLS / certificate error**: Desktop reports *"TLS connection to the model server failed"* when the server's HTTPS certificate is expired, untrusted, or does not match the hostname.
+- **Mixed content (web editor)**: Entering an `http://` URL while the editor is served over `https://` is rejected before sending a request with a message explaining that browsers block mixed content.
 
 ## Updates
 

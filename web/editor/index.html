@@ -159,8 +159,10 @@
 
           <div class="coach-meta-bar">
             <span id="coach-model-label" class="small coach-model-label"></span>
+            <select id="coach-remote-model-bar-select" class="mono-select small coach-remote-model-bar-select" hidden aria-label="Remote model"></select>
             <span class="coach-meta-actions">
               <span id="coach-status-label" class="small muted">LOCAL</span>
+              <button id="btn-coach-refresh" class="tbtn small muted-btn" type="button" hidden title="Reload models from GET /v1/models">[REFRESH]</button>
               <button id="btn-coach-clear" class="tbtn small muted-btn" type="button" hidden title="Clear conversation history for this sketch">[CLEAR]</button>
               <button id="btn-coach-remove" class="tbtn small muted-btn" type="button" title="Unload and delete downloaded model from browser storage">[REMOVE]</button>
             </span>
@@ -174,6 +176,13 @@
           </div>
 
           <div id="coach-body" class="coach-body">
+            <div id="coach-remote-confirm-banner" class="coach-remote-confirm-box small" hidden>
+              <div id="coach-remote-confirm-banner-text" class="coach-remote-confirm-text"></div>
+              <div class="coach-remote-confirm-actions">
+                <button id="btn-coach-banner-confirm" class="tbtn small coach-primary-btn" type="button">[CONFIRM &amp; CONNECT]</button>
+                <button id="btn-coach-banner-cancel" class="tbtn small muted-btn" type="button">[CANCEL]</button>
+              </div>
+            </div>
             <div id="coach-error-box" class="coach-error-box small" hidden></div>
             <div id="coach-intro" class="coach-intro small muted"></div>
             <div id="coach-thread" class="coach-thread" role="log" aria-live="polite" hidden></div>
@@ -277,27 +286,109 @@
       </div>
     </div>
 
-    <!-- Local AI Coach Opt-In overlay -->
+    <!-- AI Coach Opt-In / Engine Settings overlay -->
     <div id="coach-optin-backdrop" class="modal-backdrop" hidden>
-      <div id="coach-optin-modal" class="modal-window modal-coach" role="dialog" aria-modal="true" aria-label="Enable local AI Coach">
+      <div id="coach-optin-modal" class="modal-window modal-coach" role="dialog" aria-modal="true" aria-label="Configure AI Coach">
         <div class="modal-header">
-          <span>[LOCAL AI COACH -- OPT-IN]</span>
+          <span>[AI COACH -- OPT-IN]</span>
           <button id="btn-coach-optin-close" class="tbtn modal-close-btn small" type="button">[ESC: CLOSE]</button>
         </div>
         <div class="modal-body">
-          <p class="coach-optin-copy">
-            Runs 100% locally in your browser on WebGPU (via WebLLM). Your sketch code never leaves this device.
-            Model weights are downloaded on demand and stored in browser cache (never bundled with the editor).
-          </p>
-          <p class="coach-optin-copy small muted">
-            Modes: HINT (default, short nudge + reference link), EXPLAIN (what an error means), CODE (fix verified with rustc before [APPLY]).
-          </p>
+          <div class="coach-engine-tabs" role="radiogroup" aria-label="Coach engine">
+            <span class="small muted">ENGINE:</span>
+            <button id="btn-coach-engine-webllm" class="tbtn small" type="button">[In-browser (WebGPU)*]</button>
+            <button id="btn-coach-engine-remote" class="tbtn small muted-btn" type="button">[Remote server (OpenAI-compatible)]</button>
+          </div>
           <hr class="thin-hrule" />
-          <div class="small coach-optin-heading">CHOOSE LOCAL MODEL:</div>
-          <div id="coach-model-list" class="coach-model-list" role="radiogroup" aria-label="Local AI model"></div>
-          <hr class="thin-hrule" />
-          <div id="coach-storage-info" class="small muted">Checking browser storage...</div>
-          <div id="coach-storage-warn" class="small coach-storage-warn" hidden></div>
+
+          <div id="coach-optin-webllm-section">
+            <p class="coach-optin-copy">
+              Runs 100% locally in your browser on WebGPU (via WebLLM). Your sketch code never leaves this device.
+              Model weights are downloaded on demand and stored in browser cache (never bundled with the editor).
+            </p>
+            <p class="coach-optin-copy small muted">
+              Modes: HINT (default, short nudge + reference link), EXPLAIN (what an error means), CODE (fix verified with rustc before [APPLY]).
+            </p>
+            <div id="coach-webgpu-unavailable" class="small coach-storage-warn" hidden>
+              WebGPU is unavailable in this browser. Switch to "Remote server (OpenAI-compatible)" above to connect to your own server.
+            </div>
+            <hr class="thin-hrule" />
+            <div class="small coach-optin-heading">CHOOSE LOCAL MODEL:</div>
+            <div id="coach-model-list" class="coach-model-list" role="radiogroup" aria-label="Local AI model"></div>
+            <hr class="thin-hrule" />
+            <div id="coach-storage-info" class="small muted">Checking browser storage...</div>
+            <div id="coach-storage-warn" class="small coach-storage-warn" hidden></div>
+          </div>
+
+          <div id="coach-optin-remote-section" hidden>
+            <p class="coach-optin-copy">
+              Connect to your own OpenAI-compatible model server (Ollama, LM Studio, or llama-server). WebLLM is not loaded.
+            </p>
+            <p class="coach-optin-copy small muted">
+              The server must allow this editor's origin via CORS (for Ollama, set <code>OLLAMA_ORIGINS</code>). On HTTPS pages, only <code>https://</code> server URLs are allowed.
+            </p>
+            <div class="coach-remote-field">
+              <label class="small muted" for="coach-remote-url">Server URL:</label>
+              <div class="coach-remote-url-row">
+                <input
+                  id="coach-remote-url"
+                  class="coach-input"
+                  type="url"
+                  placeholder="https://ollama.example.com/v1"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <button id="btn-coach-remote-load-models" class="tbtn small" type="button">[LOAD MODELS]</button>
+              </div>
+            </div>
+            <div class="coach-remote-field">
+              <label class="small muted" for="coach-remote-model-input">Model:</label>
+              <div class="coach-remote-model-row">
+                <select id="coach-remote-model-select" class="mono-select small" hidden aria-label="Available server models"></select>
+                <input
+                  id="coach-remote-model-input"
+                  class="coach-input"
+                  type="text"
+                  placeholder="qwen2.5-coder:1.5b"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+              </div>
+            </div>
+            <details id="coach-remote-cf-details" class="coach-cf-details small">
+              <summary class="muted">Cloudflare Access service token (optional)</summary>
+              <div class="coach-cf-body">
+                <div class="coach-remote-field">
+                  <label class="small muted" for="coach-cf-client-id">Client ID (CF-Access-Client-Id):</label>
+                  <input
+                    id="coach-cf-client-id"
+                    class="coach-input"
+                    type="text"
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                </div>
+                <div class="coach-remote-field">
+                  <label class="small muted" for="coach-cf-client-secret">Client Secret (CF-Access-Client-Secret):</label>
+                  <input
+                    id="coach-cf-client-secret"
+                    class="coach-input"
+                    type="password"
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                </div>
+                <div class="small muted">
+                  Stored locally in this browser's localStorage. Sent only to this server host.
+                </div>
+              </div>
+            </details>
+            <div id="coach-remote-confirm-box" class="coach-remote-confirm-box small" hidden>
+              <div id="coach-remote-confirm-text" class="coach-remote-confirm-text"></div>
+            </div>
+            <div id="coach-remote-error" class="coach-error-box small" hidden></div>
+          </div>
+
           <hr class="thin-hrule" />
           <div class="coach-optin-footer">
             <button id="btn-coach-optin-cancel" class="tbtn" type="button">[CANCEL]</button>

@@ -1,18 +1,21 @@
-//! Monochrome `egui` UI for the opt-in local AI Coach panel and first-time opt-in dialog.
+//! Monochrome `egui` UI for the opt-in AI Coach panel and first-time opt-in dialog.
 //!
-//! Supports two local engines:
+//! Supports two engines:
 //! - **Built-in** (default when the bundled `llama-server` binary is present): downloads
 //!   verified GGUF models into the local app data directory and manages `llama-server`
 //!   automatically in the background on `127.0.0.1`.
-//! - **My own server**: connects strictly to a user-managed localhost OpenAI-compatible
-//!   endpoint (Ollama, LM Studio, or `llama-server`).
+//! - **My own server**: connects to a user-managed local or remote OpenAI-compatible
+//!   endpoint (Ollama, LM Studio, or `llama-server`), with a one-time per-host notice
+//!   for non-loopback servers and optional Cloudflare Access service-token headers.
 //!
 //! Hidden and inert when the Coach is turned off or disabled via `--no-ai` / `ai=off`.
 
 use crate::coach::{
-    format_coach_error, format_code_rationale_with_state, format_explain_response,
-    format_hint_response, CoachHistoryTurn, CoachMode, CodeDiffSummary, CodeVerifyResult,
-    DiffLineKind, DEFAULT_COACH_CONTEXT_WINDOW, DEFAULT_COACH_ENDPOINT, DEFAULT_COACH_MODEL,
+    check_server_endpoint_access, format_coach_error, format_code_rationale_with_state,
+    format_explain_response, format_hint_response, is_loopback_endpoint, remote_host_notice,
+    CfAccessAuth, CoachHistoryTurn, CoachMode, CodeDiffSummary, CodeVerifyResult, DiffLineKind,
+    EndpointAccessCheck, DEFAULT_COACH_CONTEXT_WINDOW, DEFAULT_COACH_ENDPOINT,
+    DEFAULT_COACH_MODEL,
 };
 use crate::coach_catalogue::CoachRefDoc;
 use crate::coach_format::{
@@ -74,11 +77,51 @@ impl EditorPlugin for CoachPlugin {
     }
 }
 
+/// Pending one-time confirmation before sending sketch code to a non-loopback host.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PendingRemoteConfirm {
+    pub host_key: String,
+    pub endpoint: String,
+    pub model: String,
+    pub cf_client_id: String,
+    pub cf_client_secret: String,
+    pub from_opt_in: bool,
+}
+
+impl std::fmt::Debug for PendingRemoteConfirm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingRemoteConfirm")
+            .field("host_key", &self.host_key)
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("cf_client_id", &"[REDACTED]")
+            .field("cf_client_secret", &"[REDACTED]")
+            .field("from_opt_in", &self.from_opt_in)
+            .finish()
+    }
+}
+
 /// Actions emitted by the Coach panel or opt-in dialog to [`crate::app::EditorApp`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum CoachAction {
-    ConfirmOptInBuiltIn { model_id: String },
-    ConfirmOptInExternal { endpoint: String, model: String },
+    ConfirmOptInBuiltIn {
+        model_id: String,
+    },
+    ConfirmOptInExternal {
+        endpoint: String,
+        model: String,
+        cf_client_id: String,
+        cf_client_secret: String,
+    },
+    ConfirmRemoteHost {
+        host_key: String,
+        endpoint: String,
+        model: String,
+        cf_client_id: String,
+        cf_client_secret: String,
+        from_opt_in: bool,
+    },
+    CancelRemoteHostConfirm,
     SwitchEngine(CoachEngine),
     SetExperimentalModels(bool),
     SelectBuiltinModel(String),
@@ -86,7 +129,12 @@ pub enum CoachAction {
     CancelDownload,
     RemoveBuiltinModel(String),
     RetryBuiltInSidecar,
-    SaveExternalConfig { endpoint: String, model: String },
+    SaveExternalConfig {
+        endpoint: String,
+        model: String,
+        cf_client_id: String,
+        cf_client_secret: String,
+    },
     SelectExternalModel(String),
     RefreshExternalModels,
     SwitchMode(CoachMode),
@@ -95,6 +143,68 @@ pub enum CoachAction {
     ClearHistory,
     ApplyVerifiedCode(String),
     CloseCoach,
+}
+
+impl std::fmt::Debug for CoachAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConfirmOptInBuiltIn { model_id } => f
+                .debug_struct("ConfirmOptInBuiltIn")
+                .field("model_id", model_id)
+                .finish(),
+            Self::ConfirmOptInExternal {
+                endpoint, model, ..
+            } => f
+                .debug_struct("ConfirmOptInExternal")
+                .field("endpoint", endpoint)
+                .field("model", model)
+                .field("cf_client_id", &"[REDACTED]")
+                .field("cf_client_secret", &"[REDACTED]")
+                .finish(),
+            Self::ConfirmRemoteHost {
+                host_key,
+                endpoint,
+                model,
+                from_opt_in,
+                ..
+            } => f
+                .debug_struct("ConfirmRemoteHost")
+                .field("host_key", host_key)
+                .field("endpoint", endpoint)
+                .field("model", model)
+                .field("from_opt_in", from_opt_in)
+                .finish(),
+            Self::CancelRemoteHostConfirm => write!(f, "CancelRemoteHostConfirm"),
+            Self::SwitchEngine(e) => f.debug_tuple("SwitchEngine").field(e).finish(),
+            Self::SetExperimentalModels(b) => {
+                f.debug_tuple("SetExperimentalModels").field(b).finish()
+            }
+            Self::SelectBuiltinModel(m) => f.debug_tuple("SelectBuiltinModel").field(m).finish(),
+            Self::DownloadBuiltinModel(m) => {
+                f.debug_tuple("DownloadBuiltinModel").field(m).finish()
+            }
+            Self::CancelDownload => write!(f, "CancelDownload"),
+            Self::RemoveBuiltinModel(m) => f.debug_tuple("RemoveBuiltinModel").field(m).finish(),
+            Self::RetryBuiltInSidecar => write!(f, "RetryBuiltInSidecar"),
+            Self::SaveExternalConfig {
+                endpoint, model, ..
+            } => f
+                .debug_struct("SaveExternalConfig")
+                .field("endpoint", endpoint)
+                .field("model", model)
+                .field("cf_client_id", &"[REDACTED]")
+                .field("cf_client_secret", &"[REDACTED]")
+                .finish(),
+            Self::SelectExternalModel(m) => f.debug_tuple("SelectExternalModel").field(m).finish(),
+            Self::RefreshExternalModels => write!(f, "RefreshExternalModels"),
+            Self::SwitchMode(m) => f.debug_tuple("SwitchMode").field(m).finish(),
+            Self::SubmitQuestion(q) => f.debug_tuple("SubmitQuestion").field(q).finish(),
+            Self::CancelRequest => write!(f, "CancelRequest"),
+            Self::ClearHistory => write!(f, "ClearHistory"),
+            Self::ApplyVerifiedCode(c) => f.debug_tuple("ApplyVerifiedCode").field(c).finish(),
+            Self::CloseCoach => write!(f, "CloseCoach"),
+        }
+    }
 }
 
 /// One user/assistant exchange in the Coach conversation thread.
@@ -188,7 +298,6 @@ impl CoachTurn {
 }
 
 /// UI and request state owned by the Coach panel.
-#[derive(Debug)]
 pub struct CoachPaneState {
     pub opted_in: bool,
     pub open: bool,
@@ -233,7 +342,16 @@ pub struct CoachPaneState {
     pub model: String,
     pub draft_endpoint: String,
     pub draft_model: String,
+    pub trusted_remote_hosts: HashSet<String>,
+    pub pending_remote_confirm: Option<PendingRemoteConfirm>,
+    pub opt_in_error: Option<String>,
+    pub cf_access_host: Option<String>,
+    pub cf_access_client_id: String,
+    pub cf_access_client_secret: String,
+    pub draft_cf_access_client_id: String,
+    pub draft_cf_access_client_secret: String,
     pub available_models: Vec<String>,
+    pub external_model_contexts: HashMap<String, usize>,
     pub models_loading: bool,
     pub server_error: Option<String>,
 
@@ -248,6 +366,22 @@ pub struct CoachPaneState {
     pub next_turn_id: u64,
     pub active_turn_id: Option<u64>,
     pub histories: HashMap<String, Vec<CoachTurn>>,
+}
+
+impl std::fmt::Debug for CoachPaneState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoachPaneState")
+            .field("opted_in", &self.opted_in)
+            .field("open", &self.open)
+            .field("engine", &self.engine)
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("trusted_remote_hosts", &self.trusted_remote_hosts)
+            .field("cf_access_host", &self.cf_access_host)
+            .field("cf_access_client_id", &"[REDACTED]")
+            .field("cf_access_client_secret", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for CoachPaneState {
@@ -289,7 +423,16 @@ impl Default for CoachPaneState {
             model: DEFAULT_COACH_MODEL.to_string(),
             draft_endpoint: DEFAULT_COACH_ENDPOINT.to_string(),
             draft_model: DEFAULT_COACH_MODEL.to_string(),
+            trusted_remote_hosts: HashSet::new(),
+            pending_remote_confirm: None,
+            opt_in_error: None,
+            cf_access_host: None,
+            cf_access_client_id: String::new(),
+            cf_access_client_secret: String::new(),
+            draft_cf_access_client_id: String::new(),
+            draft_cf_access_client_secret: String::new(),
             available_models: Vec::new(),
+            external_model_contexts: HashMap::new(),
             models_loading: false,
             server_error: None,
             question_input: String::new(),
@@ -378,7 +521,7 @@ impl CoachPaneState {
         }
     }
 
-    /// Returns the active OpenAI-compatible localhost base URL to send chat requests to.
+    /// Returns the active OpenAI-compatible base URL to send chat requests to.
     pub fn active_chat_endpoint(&self) -> Option<&str> {
         match self.engine {
             CoachEngine::BuiltIn => self.sidecar_endpoint.as_deref(),
@@ -394,13 +537,29 @@ impl CoachPaneState {
         }
     }
 
+    /// Returns the host-scoped Cloudflare Access credentials for the external server, if set.
+    pub fn active_cf_access_auth(&self) -> Option<CfAccessAuth> {
+        if self.engine != CoachEngine::External {
+            return None;
+        }
+        let host = self.cf_access_host.as_deref()?;
+        CfAccessAuth::new(host, &self.cf_access_client_id, &self.cf_access_client_secret)
+    }
+
     /// Returns the active context window size in tokens for the selected engine.
+    ///
+    /// For external servers, uses the context window reported by `/v1/models` if available,
+    /// falling back to [`DEFAULT_COACH_CONTEXT_WINDOW`].
     pub fn active_context_window(&self) -> usize {
         match self.engine {
             CoachEngine::BuiltIn => self
                 .sidecar_context_size
                 .unwrap_or(crate::coach_sidecar::DEFAULT_CONTEXT_SIZE as usize),
-            CoachEngine::External => DEFAULT_COACH_CONTEXT_WINDOW,
+            CoachEngine::External => self
+                .external_model_contexts
+                .get(&self.model)
+                .copied()
+                .unwrap_or(DEFAULT_COACH_CONTEXT_WINDOW),
         }
     }
 
@@ -412,7 +571,74 @@ impl CoachPaneState {
                     && !self.sidecar_starting
                     && self.downloading_model_id.is_none()
             }
-            CoachEngine::External => true,
+            CoachEngine::External => {
+                self.pending_remote_confirm.is_none()
+                    && matches!(
+                        check_server_endpoint_access(&self.endpoint, &self.trusted_remote_hosts),
+                        Ok(EndpointAccessCheck::Allowed(_))
+                    )
+            }
+        }
+    }
+
+    /// Evaluates a user-submitted external server URL + model:
+    /// - Returns `Ok(Some(action))` when loopback or already trusted (ready to connect immediately).
+    /// - Arms `pending_remote_confirm` and returns `Ok(None)` when a non-loopback host needs one-time confirmation.
+    /// - Returns `Err(msg)` when the URL is invalid.
+    pub fn request_external_connect(
+        &mut self,
+        raw_endpoint: &str,
+        raw_model: &str,
+        cf_client_id: &str,
+        cf_client_secret: &str,
+        from_opt_in: bool,
+    ) -> Result<Option<CoachAction>, String> {
+        let ep_input = if raw_endpoint.trim().is_empty() {
+            DEFAULT_COACH_ENDPOINT
+        } else {
+            raw_endpoint.trim()
+        };
+        let md = if raw_model.trim().is_empty() {
+            DEFAULT_COACH_MODEL.to_string()
+        } else {
+            raw_model.trim().to_string()
+        };
+        let cf_id = cf_client_id.trim().to_string();
+        let cf_secret = cf_client_secret.trim().to_string();
+
+        match check_server_endpoint_access(ep_input, &self.trusted_remote_hosts)? {
+            EndpointAccessCheck::Allowed(v) => {
+                self.pending_remote_confirm = None;
+                self.opt_in_error = None;
+                let act = if from_opt_in {
+                    CoachAction::ConfirmOptInExternal {
+                        endpoint: v.base_url,
+                        model: md,
+                        cf_client_id: cf_id,
+                        cf_client_secret: cf_secret,
+                    }
+                } else {
+                    CoachAction::SaveExternalConfig {
+                        endpoint: v.base_url,
+                        model: md,
+                        cf_client_id: cf_id,
+                        cf_client_secret: cf_secret,
+                    }
+                };
+                Ok(Some(act))
+            }
+            EndpointAccessCheck::NeedsConfirmation(v) => {
+                self.opt_in_error = None;
+                self.pending_remote_confirm = Some(PendingRemoteConfirm {
+                    host_key: v.host_key,
+                    endpoint: v.base_url,
+                    model: md,
+                    cf_client_id: cf_id,
+                    cf_client_secret: cf_secret,
+                    from_opt_in,
+                });
+                Ok(None)
+            }
         }
     }
 
@@ -543,12 +769,12 @@ pub fn show_coach_opt_in_dialog(
                 });
 
             ui.add_space(6.0);
-            ui.label(
-                RichText::new(
-                    "Hipparchia Coach runs 100% locally on your machine. Your sketch code never leaves this computer.",
-                )
-                .color(palette.fg),
-            );
+            let intro_copy = if state.draft_engine == CoachEngine::BuiltIn && has_bundled {
+                "Hipparchia Coach runs 100% locally on your machine. Your sketch code never leaves this computer."
+            } else {
+                "Connect to a local or remote OpenAI-compatible model server (Ollama, LM Studio, or llama-server). Remote servers require a one-time confirmation per host."
+            };
+            ui.label(RichText::new(intro_copy).color(palette.fg));
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
@@ -815,13 +1041,20 @@ pub fn show_coach_opt_in_dialog(
                     });
                 });
             } else {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Endpoint:").color(palette.muted).small());
-                    ui.add(
-                        TextEdit::singleline(&mut state.draft_endpoint)
-                            .desired_width(f32::INFINITY),
-                    );
-                });
+                let ep_changed = ui
+                    .horizontal(|ui| {
+                        ui.label(RichText::new("Endpoint:").color(palette.muted).small());
+                        ui.add(
+                            TextEdit::singleline(&mut state.draft_endpoint)
+                                .desired_width(f32::INFINITY),
+                        )
+                        .changed()
+                    })
+                    .inner;
+                if ep_changed {
+                    state.pending_remote_confirm = None;
+                    state.opt_in_error = None;
+                }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Model:   ").color(palette.muted).small());
@@ -831,41 +1064,135 @@ pub fn show_coach_opt_in_dialog(
                     );
                 });
                 ui.add_space(4.0);
+                egui::CollapsingHeader::new(
+                    RichText::new("Cloudflare Access service token (optional)")
+                        .color(palette.muted)
+                        .small(),
+                )
+                .id_salt("coach_optin_cf_access")
+                .default_open(
+                    !state.draft_cf_access_client_id.is_empty()
+                        || !state.draft_cf_access_client_secret.is_empty(),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Client ID:    ").color(palette.muted).small());
+                        ui.add(
+                            TextEdit::singleline(&mut state.draft_cf_access_client_id)
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Client Secret:").color(palette.muted).small());
+                        ui.add(
+                            TextEdit::singleline(&mut state.draft_cf_access_client_secret)
+                                .password(true)
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Sent only to this server host as CF-Access-Client-Id / CF-Access-Client-Secret (stored locally in settings.txt).",
+                        )
+                        .color(palette.muted)
+                        .small(),
+                    );
+                });
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!(
-                        "Localhost only (Ollama, LM Studio, or llama-server; listed via GET /v1/models). Quick start: ollama serve && ollama pull {DEFAULT_COACH_MODEL}"
+                        "Any http:// or https:// OpenAI-compatible server (listed via GET /v1/models). Local Ollama: {DEFAULT_COACH_ENDPOINT}"
                     ))
                     .color(palette.muted)
                     .small(),
                 );
 
+                if let Some(err) = &state.opt_in_error {
+                    ui.add_space(6.0);
+                    egui::Frame::NONE
+                        .fill(palette.surface)
+                        .stroke(palette.strong_rule())
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(err).color(palette.fg).small())
+                                    .wrap(),
+                            );
+                        });
+                }
+
+                let pending_optin = state
+                    .pending_remote_confirm
+                    .as_ref()
+                    .filter(|p| p.from_opt_in)
+                    .cloned();
+                if let Some(pending) = &pending_optin {
+                    ui.add_space(6.0);
+                    egui::Frame::NONE
+                        .fill(palette.surface)
+                        .stroke(palette.strong_rule())
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(remote_host_notice(&pending.host_key))
+                                        .color(palette.fg)
+                                        .strong()
+                                        .small(),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
+
                 ui.add_space(8.0);
                 thin_hrule(ui, palette);
                 ui.add_space(6.0);
 
+                let primary_lbl = if pending_optin.is_some() {
+                    "[CONFIRM & ENABLE]"
+                } else {
+                    "[ENABLE COACH]"
+                };
+
                 ui.horizontal(|ui| {
                     if ui.button("[CANCEL]").clicked() {
+                        state.pending_remote_confirm = None;
+                        state.opt_in_error = None;
                         close_clicked = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .button(RichText::new("[ENABLE LOCAL COACH]").strong())
+                            .button(RichText::new(primary_lbl).strong())
                             .clicked()
                         {
-                            let ep = state.draft_endpoint.trim().to_string();
-                            let md = state.draft_model.trim().to_string();
-                            action = Some(CoachAction::ConfirmOptInExternal {
-                                endpoint: if ep.is_empty() {
-                                    DEFAULT_COACH_ENDPOINT.to_string()
-                                } else {
-                                    ep
-                                },
-                                model: if md.is_empty() {
-                                    DEFAULT_COACH_MODEL.to_string()
-                                } else {
-                                    md
-                                },
-                            });
+                            if let Some(pending) = pending_optin {
+                                state.pending_remote_confirm = None;
+                                action = Some(CoachAction::ConfirmRemoteHost {
+                                    host_key: pending.host_key,
+                                    endpoint: pending.endpoint,
+                                    model: pending.model,
+                                    cf_client_id: state.draft_cf_access_client_id.trim().to_string(),
+                                    cf_client_secret: state
+                                        .draft_cf_access_client_secret
+                                        .trim()
+                                        .to_string(),
+                                    from_opt_in: true,
+                                });
+                            } else {
+                                let ep = state.draft_endpoint.clone();
+                                let md = state.draft_model.clone();
+                                let cf_id = state.draft_cf_access_client_id.clone();
+                                let cf_sec = state.draft_cf_access_client_secret.clone();
+                                match state.request_external_connect(
+                                    &ep, &md, &cf_id, &cf_sec, true,
+                                ) {
+                                    Ok(Some(act)) => action = Some(act),
+                                    Ok(None) => {}
+                                    Err(msg) => state.opt_in_error = Some(msg),
+                                }
+                            }
                         }
                     });
                 });
@@ -928,7 +1255,7 @@ pub fn show_coach_panel(
                 let cfg_lbl = if state.config_open { "[CFG*]" } else { "[CFG]" };
                 if ui
                     .add(egui::Button::new(RichText::new(cfg_lbl).color(fg).small()).frame(false))
-                    .on_hover_text("Configure engine, models, and localhost server")
+                    .on_hover_text("Configure engine, models, and local/remote server")
                     .clicked()
                 {
                     state.config_open = !state.config_open;
@@ -936,6 +1263,8 @@ pub fn show_coach_panel(
                         state.draft_engine = state.engine;
                         state.draft_endpoint = state.endpoint.clone();
                         state.draft_model = state.model.clone();
+                        state.draft_cf_access_client_id = state.cf_access_client_id.clone();
+                        state.draft_cf_access_client_secret = state.cf_access_client_secret.clone();
                         state.draft_builtin_model_id = state.builtin_model_id.clone();
                         state.refresh_downloaded_models();
                         state.refresh_disk_space_check(&state.builtin_model_id.clone());
@@ -1102,10 +1431,16 @@ pub fn show_coach_panel(
                                             "VERIFYING..."
                                         } else if state.models_loading {
                                             "CONNECTING..."
+                                        } else if state.pending_remote_confirm.is_some()
+                                            || !state.is_chat_ready()
+                                        {
+                                            "CONFIRM"
                                         } else if state.server_error.is_some() {
                                             "OFFLINE"
-                                        } else {
+                                        } else if is_loopback_endpoint(&state.endpoint) {
                                             "LOCAL"
+                                        } else {
+                                            "REMOTE"
                                         };
                                         ui.label(
                                             RichText::new(status).color(palette.muted).small(),
@@ -1325,16 +1660,74 @@ pub fn show_coach_panel(
                                     );
                                 });
                                 ui.add_space(3.0);
+                                egui::CollapsingHeader::new(
+                                    RichText::new("Cloudflare Access token (optional)")
+                                        .color(palette.muted)
+                                        .small(),
+                                )
+                                .id_salt("coach_cfg_cf_access")
+                                .default_open(
+                                    !state.draft_cf_access_client_id.is_empty()
+                                        || !state.draft_cf_access_client_secret.is_empty(),
+                                )
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("id:   ").color(palette.muted).small(),
+                                        );
+                                        ui.add(
+                                            TextEdit::singleline(
+                                                &mut state.draft_cf_access_client_id,
+                                            )
+                                            .desired_width(f32::INFINITY),
+                                        );
+                                    });
+                                    ui.add_space(2.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("sec:  ").color(palette.muted).small(),
+                                        );
+                                        ui.add(
+                                            TextEdit::singleline(
+                                                &mut state.draft_cf_access_client_secret,
+                                            )
+                                            .password(true)
+                                            .desired_width(f32::INFINITY),
+                                        );
+                                    });
+                                    ui.label(
+                                        RichText::new(
+                                            "Sent only to this server host (stored in settings.txt).",
+                                        )
+                                        .color(palette.muted)
+                                        .small(),
+                                    );
+                                });
+                                ui.add_space(3.0);
                                 ui.horizontal(|ui| {
                                     if ui.small_button("[SAVE & CONNECT]").clicked() {
-                                        action = Some(CoachAction::SaveExternalConfig {
-                                            endpoint: state.draft_endpoint.trim().to_string(),
-                                            model: state.draft_model.trim().to_string(),
-                                        });
-                                        state.config_open = false;
+                                        let ep = state.draft_endpoint.clone();
+                                        let md = state.draft_model.clone();
+                                        let cf_id = state.draft_cf_access_client_id.clone();
+                                        let cf_sec = state.draft_cf_access_client_secret.clone();
+                                        match state.request_external_connect(
+                                            &ep, &md, &cf_id, &cf_sec, false,
+                                        ) {
+                                            Ok(Some(act)) => {
+                                                state.server_error = None;
+                                                state.config_open = false;
+                                                action = Some(act);
+                                            }
+                                            Ok(None) => {
+                                                state.server_error = None;
+                                            }
+                                            Err(msg) => {
+                                                state.server_error = Some(msg);
+                                            }
+                                        }
                                     }
                                     ui.label(
-                                        RichText::new("localhost only")
+                                        RichText::new("http(s):// OpenAI-compatible")
                                             .color(palette.muted)
                                             .small(),
                                     );
@@ -1552,6 +1945,53 @@ pub fn show_coach_panel(
                                 }
                             }
 
+                            if state.engine == CoachEngine::External {
+                                if let Some(pending) = state
+                                    .pending_remote_confirm
+                                    .as_ref()
+                                    .filter(|p| !p.from_opt_in)
+                                    .cloned()
+                                {
+                                    egui::Frame::NONE
+                                        .fill(palette.surface)
+                                        .stroke(palette.strong_rule())
+                                        .inner_margin(Margin::same(6))
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(remote_host_notice(
+                                                        &pending.host_key,
+                                                    ))
+                                                    .color(palette.fg)
+                                                    .strong()
+                                                    .small(),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                if ui.small_button("[CONFIRM & CONNECT]").clicked() {
+                                                    state.pending_remote_confirm = None;
+                                                    state.config_open = false;
+                                                    action = Some(CoachAction::ConfirmRemoteHost {
+                                                        host_key: pending.host_key,
+                                                        endpoint: pending.endpoint,
+                                                        model: pending.model,
+                                                        cf_client_id: pending.cf_client_id,
+                                                        cf_client_secret: pending.cf_client_secret,
+                                                        from_opt_in: false,
+                                                    });
+                                                }
+                                                if ui.small_button("[CANCEL]").clicked() {
+                                                    action =
+                                                        Some(CoachAction::CancelRemoteHostConfirm);
+                                                }
+                                            });
+                                        });
+                                    ui.add_space(6.0);
+                                }
+                            }
+
                             if let Some(err) = &state.server_error {
                                 let formatted = format_coach_error(err);
                                 egui::Frame::NONE
@@ -1602,6 +2042,10 @@ pub fn show_coach_panel(
                                                 state.config_open = true;
                                                 state.draft_endpoint = state.endpoint.clone();
                                                 state.draft_model = state.model.clone();
+                                                state.draft_cf_access_client_id =
+                                                    state.cf_access_client_id.clone();
+                                                state.draft_cf_access_client_secret =
+                                                    state.cf_access_client_secret.clone();
                                             }
                                         });
                                     });
@@ -1658,14 +2102,17 @@ pub fn show_coach_panel(
                     ui.horizontal(|ui| {
                         let avail = (ui.available_width() - 62.0).max(100.0);
                         let ready = state.is_chat_ready();
+                        let hint = if ready {
+                            "Ask about your sketch..."
+                        } else if state.engine == CoachEngine::External {
+                            "Confirm remote server above first..."
+                        } else {
+                            "Waiting for local engine..."
+                        };
                         let resp = ui.add_enabled(
                             ready || state.streaming,
                             TextEdit::singleline(&mut state.question_input)
-                                .hint_text(if ready {
-                                    "Ask about your sketch..."
-                                } else {
-                                    "Waiting for local engine..."
-                                })
+                                .hint_text(hint)
                                 .desired_width(avail),
                         );
                         let enter_pressed = ready
@@ -2515,5 +2962,88 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn remote_server_confirmation_gating_per_host_memory_and_context_window() {
+        use crate::theme::{apply_theme, install_embedded_font};
+
+        let mut state = CoachPaneState {
+            open: true,
+            opted_in: true,
+            engine: CoachEngine::External,
+            ..CoachPaneState::default()
+        };
+
+        // 1. Loopback connects immediately without any notice
+        let local_act = state
+            .request_external_connect("http://localhost:11434/v1", "qwen2.5-coder:1.5b", "", "", false)
+            .expect("valid loopback");
+        assert!(matches!(local_act, Some(CoachAction::SaveExternalConfig { .. })));
+        assert!(state.pending_remote_confirm.is_none());
+        assert!(state.is_chat_ready());
+
+        // 2. Non-loopback host arms confirmation and blocks chat until confirmed
+        let remote_act = state
+            .request_external_connect("https://ollama.example.com", "qwen4:32b", "id1", "sec1", false)
+            .expect("valid remote");
+        assert!(remote_act.is_none(), "must not emit connect action before confirmation");
+        let pending = state
+            .pending_remote_confirm
+            .as_ref()
+            .expect("must arm pending remote confirm");
+        assert_eq!(pending.host_key, "ollama.example.com");
+        assert_eq!(pending.endpoint, "https://ollama.example.com/v1");
+        assert!(!state.is_chat_ready());
+
+        // Verify headless egui renders the one-time notice and confirm button without leaking secret
+        let ctx = egui::Context::default();
+        install_embedded_font(&ctx);
+        let palette = apply_theme(&ctx, true);
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(900.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut full_output = ctx.run_ui(raw_input, |ui| {
+            let _ = show_coach_panel(ui, &mut state, false, true, palette);
+        });
+        let rendered = collect_rendered_text(&full_output.shapes);
+        full_output.textures_delta.clear();
+        assert!(rendered.contains("Your sketch code and questions will be sent to ollama.example.com. Only use servers you trust."));
+        assert!(rendered.contains("[CONFIRM & CONNECT]"));
+        assert!(!rendered.contains("sec1"), "secret must never be rendered in plain text");
+
+        // 3. Trusting host remembers it and unlocks direct connect + chat readiness
+        state
+            .trusted_remote_hosts
+            .insert("ollama.example.com".to_string());
+        state.endpoint = "https://ollama.example.com/v1".to_string();
+        state.model = "qwen4:32b".to_string();
+        let trusted_act = state
+            .request_external_connect("https://ollama.example.com/v1", "qwen4:32b", "", "", false)
+            .expect("trusted remote");
+        assert!(matches!(
+            trusted_act,
+            Some(CoachAction::SaveExternalConfig { .. })
+        ));
+        assert!(state.pending_remote_confirm.is_none());
+        assert!(state.is_chat_ready());
+
+        // 4. Context window uses server-reported context if available, else default
+        assert_eq!(state.active_context_window(), DEFAULT_COACH_CONTEXT_WINDOW);
+        state
+            .external_model_contexts
+            .insert("qwen4:32b".to_string(), 16_384);
+        assert_eq!(state.active_context_window(), 16_384);
+        state.model = "unreported-model".to_string();
+        assert_eq!(state.active_context_window(), DEFAULT_COACH_CONTEXT_WINDOW);
+
+        // 5. Debug representation of CoachPaneState never leaks CF secret
+        state.cf_access_client_secret = "super-secret-value".to_string();
+        let dbg = format!("{state:?}");
+        assert!(!dbg.contains("super-secret-value"));
     }
 }

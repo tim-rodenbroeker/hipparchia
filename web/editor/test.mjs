@@ -18,6 +18,7 @@ import {
 } from "../../scripts/generate-completions.mjs";
 import {
   assembleCoachPrompt,
+  buildCfAccessHeadersForHost,
   buildCodeFixCandidates,
   COACH_WEB_MODELS,
   computeLineDiff,
@@ -33,22 +34,28 @@ import {
   formatHintResponse,
   formatHistoryUserText,
   formatUserTurnLabel,
+  isLoopbackHostname,
   isThinkingCapableModel,
   isWebLlmRuntimeLoaded,
   modeSystemInstruction,
   parseAiPolicy,
   parseCoachMarkdown,
+  parseTrustedRemoteHosts,
   promptTokenBudget,
+  RemoteCoachBackend,
+  remoteHostNoticeMessage,
   renderCoachMarkdownToHtml,
   reservedOutputTokens,
   resetWebLlmRuntimeStateForTest,
   resolveTargetContextWindow,
   retrieveReferenceDocs,
+  serializeTrustedRemoteHosts,
   setCoachWorkerFactoryForTest,
   setWebLlmImporterForTest,
   splitThinkingOutput,
   stripCodeBlocksForExplain,
   stripLongCodeBlocksForHint,
+  validateWebRemoteEndpoint,
   verifyCodeFixWith,
   WebLlmCoachBackend,
 } from "./dist/coach.js";
@@ -2023,4 +2030,290 @@ test("HINT mode forbids and strips multi-line code blocks while allowing at most
   // Code-only reply gets a clean fallback note once finished
   const codeOnly = "```rust\nfn draw() {\n    circle(64.0, 64.0, 40.0);\n}\n```";
   assert.match(formatHintResponse(codeOnly, true), /full code block instead of a short hint/i);
+});
+
+test("web remote endpoint validation enforces HTTPS-only on HTTPS pages and allows HTTP on localhost dev", () => {
+  // Loopback hostname checks
+  assert.equal(isLoopbackHostname("localhost"), true);
+  assert.equal(isLoopbackHostname("127.0.0.1"), true);
+  assert.equal(isLoopbackHostname("127.0.1.5"), true);
+  assert.equal(isLoopbackHostname("::1"), true);
+  assert.equal(isLoopbackHostname("[::1]"), true);
+  assert.equal(isLoopbackHostname("192.168.1.50"), false);
+  assert.equal(isLoopbackHostname("ollama.example.com"), false);
+
+  const httpsPage = { protocol: "https:", hostname: "timrodenbroeker.github.io" };
+  const okHttps = validateWebRemoteEndpoint("https://Ollama.Example.com", httpsPage);
+  assert.equal(okHttps.ok, true);
+  if (okHttps.ok) {
+    assert.equal(okHttps.baseUrl, "https://ollama.example.com/v1");
+    assert.equal(okHttps.hostKey, "ollama.example.com");
+    assert.equal(okHttps.isLoopback, false);
+  }
+
+  // Plain http:// blocked on HTTPS editor with mixed-content explanation
+  const blockedHttp = validateWebRemoteEndpoint("http://ollama.example.com/v1", httpsPage);
+  assert.equal(blockedHttp.ok, false);
+  if (!blockedHttp.ok) {
+    assert.match(blockedHttp.error, /mixed content/i);
+    assert.match(blockedHttp.error, /https:\/\//i);
+  }
+  const blockedLocalHttp = validateWebRemoteEndpoint("http://127.0.0.1:11434/v1", httpsPage);
+  assert.equal(blockedLocalHttp.ok, false);
+  if (!blockedLocalHttp.ok) {
+    assert.match(blockedLocalHttp.error, /mixed content/i);
+  }
+
+  // Plain http:// allowed when served from localhost for development
+  const devPage = { protocol: "http:", hostname: "127.0.0.1" };
+  const okDevHttp = validateWebRemoteEndpoint("http://192.168.1.50:11434", devPage);
+  assert.equal(okDevHttp.ok, true);
+  if (okDevHttp.ok) {
+    assert.equal(okDevHttp.baseUrl, "http://192.168.1.50:11434/v1");
+    assert.equal(okDevHttp.hostKey, "192.168.1.50:11434");
+  }
+  const okDevLocal = validateWebRemoteEndpoint("http://localhost:11434/v1/", devPage);
+  assert.equal(okDevLocal.ok, true);
+  if (okDevLocal.ok) {
+    assert.equal(okDevLocal.baseUrl, "http://localhost:11434/v1");
+    assert.equal(okDevLocal.isLoopback, true);
+  }
+
+  // Non-localhost HTTP page rejects http:// remote server
+  const lanEditor = { protocol: "http:", hostname: "192.168.1.10" };
+  assert.equal(validateWebRemoteEndpoint("http://192.168.1.50:11434/v1", lanEditor).ok, false);
+  assert.equal(validateWebRemoteEndpoint("https://ollama.example.com/v1", lanEditor).ok, true);
+
+  // Invalid inputs rejected
+  assert.equal(validateWebRemoteEndpoint("", devPage).ok, false);
+  assert.equal(validateWebRemoteEndpoint("ftp://ollama.example.com/v1", devPage).ok, false);
+  assert.equal(validateWebRemoteEndpoint("https://user:pass@ollama.example.com/v1", httpsPage).ok, false);
+  assert.equal(validateWebRemoteEndpoint("https://ollama.example.com/v1?x=1", httpsPage).ok, false);
+  assert.equal(validateWebRemoteEndpoint("https://ollama.example.com/v1#h", httpsPage).ok, false);
+});
+
+test("RemoteCoachBackend enforces per-host confirmation before any fetch, never loads WebLLM, and parses server context", async () => {
+  resetWebLlmRuntimeStateForTest();
+  let webLlmImportCalls = 0;
+  setWebLlmImporterForTest(async () => {
+    webLlmImportCalls += 1;
+    throw new Error("Remote engine must NEVER load WebLLM");
+  });
+
+  // Per-host storage round-trip
+  const stored = serializeTrustedRemoteHosts(new Set(["Ollama.Example.com", "192.168.1.50:11434"]));
+  const parsedHosts = parseTrustedRemoteHosts(stored);
+  assert.equal(parsedHosts.has("ollama.example.com"), true);
+  assert.equal(parsedHosts.has("192.168.1.50:11434"), true);
+  assert.equal(parsedHosts.has("other.example.com"), false);
+  assert.equal(
+    remoteHostNoticeMessage("ollama.example.com"),
+    "Your sketch code and questions will be sent to ollama.example.com. Only use servers you trust.",
+  );
+
+  const seenRequests = [];
+  const fakeFetch = async (input, init) => {
+    const url = String(input);
+    seenRequests.push({ url, init });
+    if (url.endsWith("/models")) {
+      return new Response(
+        JSON.stringify({
+          object: "list",
+          data: [
+            { id: "qwen4:32b", max_model_len: 16384 },
+            { id: "plain-model" },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    const sse = [
+      'data: {"choices":[{"delta":{"content":"Use floats: "}}]}',
+      'data: {"choices":[{"delta":{"content":"`rect(10.0, 20.0, 30.0, 40.0)`."}}]}',
+      "data: [DONE]",
+      "",
+    ].join("\n\n");
+    return new Response(sse, {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  };
+
+  try {
+    const backend = new RemoteCoachBackend({
+      endpoint: "https://ollama.example.com/v1",
+      trustedHosts: new Set(),
+      pageLocation: { protocol: "https:", hostname: "timrodenbroeker.github.io" },
+      fetchFn: fakeFetch,
+    });
+
+    const prompt = assembleCoachPrompt({
+      mode: "hint",
+      question: "Why does rect fail?",
+      sketchSource: "fn draw() { rect(10, 20, 30, 40); }",
+      diagnostics: [],
+      focusedDiagnostic: null,
+      contextWindow: 16384,
+      history: [{ user: "First?", assistant: "First answer." }],
+    });
+
+    // 1. Before confirmation: ZERO network calls for fetchModels, loadModel, or streamChat
+    await assert.rejects(() => backend.fetchModels(), /Confirmation required/i);
+    await assert.rejects(() => backend.loadModel("qwen4:32b", () => {}), /Confirmation required/i);
+    await assert.rejects(
+      () =>
+        backend.streamChat({
+          modelId: "qwen4:32b",
+          prompt,
+          signal: new AbortController().signal,
+          onDelta: () => {},
+        }),
+      /Confirmation required/i,
+    );
+    assert.equal(seenRequests.length, 0, "no fetch may run before host confirmation");
+
+    // 2. Confirm host -> fetchModels and streamChat work, other host still blocked
+    backend.trustHost("ollama.example.com");
+    await assert.rejects(
+      () => backend.fetchModels("https://other.example.com/v1"),
+      /Confirmation required/i,
+    );
+    assert.equal(seenRequests.length, 0);
+
+    await backend.loadModel("qwen4:32b", () => {});
+    const modelsRes = await backend.fetchModels();
+    assert.deepEqual(modelsRes.models, ["plain-model", "qwen4:32b"]);
+    assert.equal(backend.activeContextWindow("qwen4:32b"), 16384);
+    assert.equal(backend.activeContextWindow("plain-model"), 4096);
+
+    const chunks = [];
+    const reply = await backend.streamChat({
+      modelId: "qwen4:32b",
+      prompt,
+      signal: new AbortController().signal,
+      onDelta: (c) => chunks.push(c),
+    });
+    assert.equal(reply, "Use floats: `rect(10.0, 20.0, 30.0, 40.0)`.");
+    assert.equal(chunks.length, 2);
+
+    // Check thinking hints and history in POST body
+    const chatBody = JSON.parse(String(seenRequests[1].init?.body ?? "{}"));
+    assert.equal(chatBody.model, "qwen4:32b");
+    assert.equal(chatBody.options?.num_ctx, 16384);
+    assert.equal(chatBody.chat_template_kwargs?.enable_thinking, false);
+    assert.equal(chatBody.reasoning_effort, "none");
+    assert.ok(chatBody.messages.some((m) => m.role === "assistant" && m.content === "First answer."));
+
+    // WebLLM must NEVER have been loaded
+    assert.equal(webLlmImportCalls, 0);
+    assert.equal(isWebLlmRuntimeLoaded(), false);
+  } finally {
+    resetWebLlmRuntimeStateForTest();
+  }
+});
+
+test("web Cloudflare Access headers are host-scoped, absent when empty, never leaked, and errors map cleanly", async () => {
+  // Pure header builder checks
+  assert.deepEqual(
+    buildCfAccessHeadersForHost(
+      { hostKey: "ai.example.com", clientId: "id-abc", clientSecret: "sec-xyz" },
+      "ai.example.com",
+    ),
+    {
+      "CF-Access-Client-Id": "id-abc",
+      "CF-Access-Client-Secret": "sec-xyz",
+    },
+  );
+  assert.deepEqual(
+    buildCfAccessHeadersForHost(
+      { hostKey: "ai.example.com", clientId: "id-abc", clientSecret: "sec-xyz" },
+      "other.example.com",
+    ),
+    {},
+  );
+  assert.deepEqual(
+    buildCfAccessHeadersForHost(
+      { hostKey: "ai.example.com", clientId: "", clientSecret: "" },
+      "ai.example.com",
+    ),
+    {},
+  );
+  assert.deepEqual(buildCfAccessHeadersForHost(null, "ai.example.com"), {});
+
+  const captured = [];
+  const fakeFetch = async (input, init) => {
+    captured.push({ url: String(input), init });
+    if (String(input).includes("blocked.example.com")) {
+      return new Response("Forbidden", { status: 403 });
+    }
+    if (String(input).includes("corsfail.example.com")) {
+      throw new TypeError("Failed to fetch");
+    }
+    return new Response(JSON.stringify({ data: [{ id: "qwen4:32b" }] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  const trusted = new Set([
+    "ai.example.com",
+    "other.example.com",
+    "blocked.example.com",
+    "corsfail.example.com",
+  ]);
+  const backend = new RemoteCoachBackend({
+    endpoint: "https://ai.example.com/v1",
+    trustedHosts: trusted,
+    cfAccess: {
+      hostKey: "ai.example.com",
+      clientId: "cf-id-secret-val",
+      clientSecret: "cf-secret-token-val",
+    },
+    pageLocation: { protocol: "https:", hostname: "timrodenbroeker.github.io" },
+    fetchFn: fakeFetch,
+  });
+
+  // 1. Matching host -> headers attached and redirect set to manual
+  await backend.fetchModels("https://ai.example.com/v1");
+  const h0 = captured[0].init?.headers;
+  assert.equal(h0["CF-Access-Client-Id"], "cf-id-secret-val");
+  assert.equal(h0["CF-Access-Client-Secret"], "cf-secret-token-val");
+  assert.equal(captured[0].init?.redirect, "manual");
+
+  // 2. Different host -> headers MUST NOT be sent
+  await backend.fetchModels("https://other.example.com/v1");
+  const h1 = captured[1].init?.headers;
+  assert.equal(h1["CF-Access-Client-Id"], undefined);
+  assert.equal(h1["CF-Access-Client-Secret"], undefined);
+
+  // 3. 403 maps to Cloudflare Access message (IP allowlist or service token) and never leaks secret
+  await assert.rejects(
+    async () => {
+      try {
+        await backend.fetchModels("https://blocked.example.com/v1");
+      } catch (err) {
+        const display = formatCoachError(err);
+        assert.match(display.summary, /Cloudflare Access/i);
+        assert.match(display.summary, /allow your IP or add a service token/i);
+        assert.ok(!display.details.includes("cf-secret-token-val"));
+        throw err;
+      }
+    },
+    /HTTP 403/,
+  );
+
+  // 4. Network / CORS failure on remote server maps to CORS / OLLAMA_ORIGINS message
+  await assert.rejects(
+    async () => {
+      try {
+        await backend.fetchModels("https://corsfail.example.com/v1");
+      } catch (err) {
+        const display = formatCoachError(err);
+        assert.match(display.summary, /CORS/i);
+        assert.match(display.summary, /OLLAMA_ORIGINS/);
+        throw err;
+      }
+    },
+    /Remote server request failed/,
+  );
 });
