@@ -32,7 +32,7 @@ pub struct CodeEditorResult {
 /// - Line-number gutter and `[E]` / `[W]` text markers (hover for full diagnostic)
 /// - Vim-style `~` markers on empty lines below end-of-buffer
 /// - Crisp 1px vertical separator rule
-/// - Nine-color Rust syntax highlighting (dark & light themes) and inline span underlines
+/// - Nine-color or grayscale Rust syntax highlighting (dark & light themes) and inline span underlines
 /// - Jump-to-line cursor placement & centering
 #[allow(clippy::too_many_arguments)]
 pub fn show_code_editor(
