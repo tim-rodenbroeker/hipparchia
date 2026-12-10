@@ -11,6 +11,7 @@ use crate::context::Context;
 use crate::dither::DitherAlgorithm;
 use crate::gif::GifMode;
 use crate::modes::{EllipseMode, RectMode};
+use crate::shader::PixelShader;
 
 thread_local! {
     static CURRENT_CTX: RefCell<Option<Context>> = const { RefCell::new(None) };
@@ -85,6 +86,17 @@ pub fn mouse_y() -> f32 {
 /// Whether a mouse button is currently pressed in the preview window.
 pub fn mouse_pressed() -> bool {
     with_current_ctx(|ctx| ctx.mouse_pressed)
+}
+
+/// Elapsed sketch time in seconds (same value passed to pixel shaders as `u.time`).
+pub fn time() -> f32 {
+    with_current_ctx(|ctx| ctx.time())
+}
+
+/// Normalized loop progress in `[0.0, 1.0)` over the frames set with [`dur`],
+/// or `0.0` when no duration is set (same value passed to pixel shaders as `u.progress`).
+pub fn progress() -> f32 {
+    with_current_ctx(|ctx| ctx.progress())
 }
 
 // --- Lifecycle & canvas configuration ---
@@ -238,6 +250,14 @@ pub fn scale_uniform(s: f32) {
 /// Enable dithering to `colors` gray levels (`2..=16`) using `algorithm`.
 pub fn dither(algorithm: DitherAlgorithm, colors: u8) {
     with_current_ctx(|ctx| ctx.dither(algorithm, colors));
+}
+
+/// Apply `shader` to everything drawn so far in the current frame.
+///
+/// Anything drawn afterwards lands on top untouched, and multiple calls chain
+/// in order.
+pub fn draw_shader(shader: &PixelShader) {
+    with_current_ctx(|ctx| ctx.draw_shader(shader));
 }
 
 // --- GIF export ---

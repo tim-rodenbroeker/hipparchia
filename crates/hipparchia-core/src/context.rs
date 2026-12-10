@@ -7,16 +7,30 @@
 //! the sketch coordinate space and the GIF export size; [`Context::zoom`]
 //! only scales the preview **window** (`window_size`), never the canvas/GIF.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use crate::dither::DitherAlgorithm;
 use crate::gif::{GifConfig, GifRecording};
 use crate::modes::{EllipseMode, RectMode};
-use crate::renderer;
+use crate::renderer::{self, FrameCommands, RenderStep};
+use crate::shader::{PixelShader, ShaderCacheKey, ShaderDraw};
 use crate::transform::{Mat3, IDENTITY};
 use crate::MAX_SIZE;
 
 const MAX_CAPTURED_LOGS: usize = 1024;
+
+/// Unresolved per-frame render step recorded in draw order (flushed whenever
+/// `draw_shader` or a mid-frame `background` splits the current geometry batch).
+pub(crate) enum PendingRenderStep {
+    Clear(wgpu::Color),
+    Geometry {
+        fills: Vec<renderer::Vertex>,
+        strokes: Vec<renderer::Vertex>,
+        images: Vec<crate::image::ImageDraw>,
+    },
+    Shader(ShaderDraw),
+}
 
 /// Per-frame drawing context handed to [`Sketch::setup`](crate::Sketch::setup)
 /// and [`Sketch::draw`](crate::Sketch::draw): canvas size, frame counter,
@@ -106,6 +120,16 @@ pub struct Context {
     pub(crate) image_dims: std::collections::HashMap<String, Option<(u32, u32)>>,
     /// GPU device/queue, set by the runner once available (for texture upload).
     pub(crate) gpu: Option<(wgpu::Device, wgpu::Queue)>,
+    /// Ordered render steps flushed before/between `draw_shader` calls.
+    pub(crate) render_steps: Vec<PendingRenderStep>,
+    /// Host-managed shaders created via wasm host imports (1-based handle IDs).
+    pub(crate) host_shaders: Vec<PixelShader>,
+    /// Shader errors already reported on this context (prevents per-frame spam).
+    pub(crate) reported_shader_errors: HashSet<ShaderCacheKey>,
+    /// Whether the CPU-fallback shader skip notice was already reported.
+    pub(crate) cpu_shader_notice_emitted: bool,
+    /// Optional explicit elapsed time override in seconds (live window runner).
+    pub(crate) time_override: Option<f32>,
 }
 
 impl Context {
@@ -151,6 +175,11 @@ impl Context {
             image_paths: std::collections::HashMap::new(),
             image_dims: std::collections::HashMap::new(),
             gpu: None,
+            render_steps: Vec::new(),
+            host_shaders: Vec::new(),
+            reported_shader_errors: HashSet::new(),
+            cpu_shader_notice_emitted: false,
+            time_override: None,
         }
     }
 
@@ -195,6 +224,11 @@ impl Context {
             image_paths: std::collections::HashMap::new(),
             image_dims: std::collections::HashMap::new(),
             gpu: None,
+            render_steps: Vec::new(),
+            host_shaders: Vec::new(),
+            reported_shader_errors: HashSet::new(),
+            cpu_shader_notice_emitted: false,
+            time_override: None,
         }
     }
 
@@ -268,6 +302,42 @@ impl Context {
     /// Configured sketch duration in frames (set via [`Context::dur`]), if any.
     pub fn duration(&self) -> Option<u64> {
         self.duration
+    }
+
+    /// Effective frame rate used for deterministic time progression (`u.time`).
+    pub(crate) fn effective_fps(&self) -> u16 {
+        self.gif
+            .as_ref()
+            .map(|g| g.fps)
+            .or_else(|| self.requested_gif.map(|g| g.fps))
+            .unwrap_or(60)
+            .max(1)
+    }
+
+    /// Elapsed sketch time in seconds (passed to pixel shaders as `u.time`).
+    /// Deterministic (`(frame_count - 1) / fps`) during headless/GIF runs and
+    /// host execution; windowed live preview may override with wall-clock time.
+    pub fn time(&self) -> f32 {
+        if let Some(t) = self.time_override {
+            return t;
+        }
+        self.frame_count.saturating_sub(1) as f32 / self.effective_fps() as f32
+    }
+
+    /// Override the elapsed time reported by [`Context::time`] (and `u.time` in
+    /// pixel shaders). Pass a non-finite value to clear the override.
+    pub fn set_time(&mut self, seconds: f32) {
+        self.time_override = seconds.is_finite().then_some(seconds.max(0.0));
+    }
+
+    /// Normalized loop progress in `[0.0, 1.0)` over the frame count configured
+    /// with [`Context::dur`] (passed to pixel shaders as `u.progress`). Returns
+    /// `0.0` when no duration is set.
+    pub fn progress(&self) -> f32 {
+        match self.duration {
+            Some(n) if n > 0 => (self.frame_count.saturating_sub(1) % n) as f32 / n as f32,
+            _ => 0.0,
+        }
     }
 
     /// Configured dithering algorithm and color count (set via [`Context::dither`]), if any.
@@ -352,6 +422,49 @@ impl Context {
         &self.images
     }
 
+    /// Flush any currently accumulated geometry into `render_steps`.
+    pub(crate) fn flush_geometry_step(&mut self) {
+        if !self.fills.is_empty() || !self.strokes.is_empty() || !self.image_draws.is_empty() {
+            let fills = std::mem::take(&mut self.fills);
+            let strokes = std::mem::take(&mut self.strokes);
+            let images = std::mem::take(&mut self.image_draws);
+            self.render_steps.push(PendingRenderStep::Geometry {
+                fills,
+                strokes,
+                images,
+            });
+        }
+    }
+
+    /// Hand the ordered frame commands (geometry batches + pixel shader passes)
+    /// to the renderer and reset for the next frame.
+    pub fn take_frame_commands(&mut self) -> FrameCommands {
+        let clear = self.clear;
+        self.clear = wgpu::Color::WHITE;
+        self.flush_geometry_step();
+        let pending = std::mem::take(&mut self.render_steps);
+        let mut steps = Vec::with_capacity(pending.len());
+        for step in pending {
+            match step {
+                PendingRenderStep::Clear(c) => steps.push(RenderStep::Clear(c)),
+                PendingRenderStep::Geometry {
+                    fills,
+                    strokes,
+                    images,
+                } => {
+                    let resolved = self.resolve_image_draws_vec(images);
+                    steps.push(RenderStep::Geometry {
+                        fills,
+                        strokes,
+                        images: resolved,
+                    });
+                }
+                PendingRenderStep::Shader(draw) => steps.push(RenderStep::Shader(draw)),
+            }
+        }
+        FrameCommands { clear, steps }
+    }
+
     /// Hand the recorded geometry to the renderer and reset for the next frame.
     /// Image draws are resolved to loaded textures here (lazy upload, needs the
     /// GPU device set by the runner).
@@ -365,6 +478,7 @@ impl Context {
     ) {
         let clear = self.clear;
         self.clear = wgpu::Color::WHITE;
+        self.render_steps.clear();
         let draws = self.resolve_image_draws();
         (
             clear,

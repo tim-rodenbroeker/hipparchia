@@ -45,6 +45,8 @@ macro_rules! check_prelude_api {
                 let _: fn() -> f32 = mouse_x;
                 let _: fn() -> f32 = mouse_y;
                 let _: fn() -> bool = mouse_pressed;
+                let _: fn() -> f32 = time;
+                let _: fn() -> f32 = progress;
 
                 // Lifecycle & canvas config
                 let _: fn() = exit;
@@ -85,6 +87,11 @@ macro_rules! check_prelude_api {
 
                 // Post-processing & GIF
                 let _: fn(DitherAlgorithm, u8) = dither;
+                let _: fn(&PixelShader) = draw_shader;
+                let _ = UniformValue::from(1.0_f32);
+                let _ = UniformValue::from([1.0_f32, 2.0]);
+                let _ = UniformValue::from([1.0_f32, 2.0, 3.0, 4.0]);
+                let _ = PixelShader::default();
                 let _: fn(u16, u64, GifMode) = save_gif;
                 let _: fn(&str, u16, u64, GifMode) -> std::io::Result<()> = save_gif_to;
                 let _: fn() -> bool = is_recording_gif;

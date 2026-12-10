@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use hipparchia_core::renderer::{create_device, Offscreen, Renderer};
 use hipparchia_core::{
     dither, Context, DitherAlgorithm, EllipseMode, GifConfig, GifMode, HighlightColor, RectMode,
-    StrokeCap, MAX_SIZE,
+    StrokeCap, UniformValue, MAX_SIZE,
 };
 use wasmtime::{Caller, Config, Engine, Extern, Instance, Linker, Module, Store, Trap};
 
@@ -159,6 +159,7 @@ impl SketchRunner {
         call_export_void(&mut self.store, &self.instance, "hp_setup", self.fuel_limit)?;
         let ctx = &mut self.store.data_mut().ctx;
         ctx.apply_pending_size();
+        ctx.report_pending_shader_errors();
         let (cw, ch) = ctx.canvas();
         if (cw, ch) != (self.frame_width, self.frame_height) {
             self.frame_width = cw;
@@ -206,12 +207,12 @@ impl SketchRunner {
         }
         call_export_void(&mut self.store, &self.instance, "hp_draw", self.fuel_limit)?;
 
-        let (cw, ch, dither_cfg, clear, fills, strokes, image_draws) = {
+        let (cw, ch, dither_cfg, frame_cmds) = {
             let ctx = &mut self.store.data_mut().ctx;
             let (cw, ch) = ctx.canvas();
             let dither_cfg = ctx.dither_config();
-            let (clear, fills, strokes, image_draws) = ctx.take_commands();
-            (cw, ch, dither_cfg, clear, fills, strokes, image_draws)
+            let frame_cmds = ctx.take_frame_commands();
+            (cw, ch, dither_cfg, frame_cmds)
         };
 
         let needs_new_offscreen = self
@@ -230,16 +231,14 @@ impl SketchRunner {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("hipparchia-host-encoder"),
                 });
-            self.renderer.render(
+            self.renderer.render_frame(
                 &self.device,
                 &self.queue,
                 &mut encoder,
+                &offscreen.texture,
                 &offscreen.view,
                 (cw, ch),
-                clear,
-                &fills,
-                &strokes,
-                &image_draws,
+                &frame_cmds,
                 self.store.data().ctx.images(),
             );
             offscreen.encode_copy(&mut encoder);
@@ -349,11 +348,11 @@ impl SketchRunner {
             }
             call_export_void(&mut store, &instance, "hp_draw", self.fuel_limit)?;
 
-            let (dither_cfg, clear, fills, strokes, image_draws) = {
+            let (dither_cfg, frame_cmds) = {
                 let ctx = &mut store.data_mut().ctx;
                 let dither_cfg = ctx.dither_config();
-                let (clear, fills, strokes, image_draws) = ctx.take_commands();
-                (dither_cfg, clear, fills, strokes, image_draws)
+                let frame_cmds = ctx.take_frame_commands();
+                (dither_cfg, frame_cmds)
             };
 
             let mut encoder = self
@@ -361,16 +360,14 @@ impl SketchRunner {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("hipparchia-export-encoder"),
                 });
-            self.renderer.render(
+            self.renderer.render_frame(
                 &self.device,
                 &self.queue,
                 &mut encoder,
+                &offscreen.texture,
                 &offscreen.view,
                 (cw, ch),
-                clear,
-                &fills,
-                &strokes,
-                &image_draws,
+                &frame_cmds,
                 store.data().ctx.images(),
             );
             offscreen.encode_copy(&mut encoder);
@@ -797,6 +794,67 @@ fn link_hipparchia_imports(linker: &mut Linker<HostState>) -> Result<(), wasmtim
             let path = read_guest_str(&mut c, path_ptr, path_len, MAX_GUEST_PATH_LEN)?;
             c.data_mut().ctx.image_size(&path, x, y, w, h);
             Ok(())
+        },
+    )?;
+
+    // Time, progress & pixel shaders
+    linker.func_wrap(M, "hp_time", |c: Caller<'_, HostState>| c.data().ctx.time())?;
+    linker.func_wrap(M, "hp_progress", |c: Caller<'_, HostState>| {
+        c.data().ctx.progress()
+    })?;
+    linker.func_wrap(
+        M,
+        "hp_shader_new",
+        |mut c: Caller<'_, HostState>, ptr: u32, len: u32| -> Result<u32, wasmtime::Error> {
+            let src = read_guest_str(&mut c, ptr, len, MAX_GUEST_STR_LEN)?;
+            Ok(c.data_mut().ctx.shader_new(&src))
+        },
+    )?;
+    linker.func_wrap(
+        M,
+        "hp_shader_uniform",
+        |mut c: Caller<'_, HostState>,
+         id: u32,
+         name_ptr: u32,
+         name_len: u32,
+         kind: u32,
+         x: f32,
+         y: f32,
+         z: f32,
+         w: f32|
+         -> Result<(), wasmtime::Error> {
+            let name = read_guest_str(&mut c, name_ptr, name_len, MAX_GUEST_PATH_LEN)?;
+            if let Some(val) = UniformValue::from_raw(kind, x, y, z, w) {
+                c.data_mut().ctx.shader_uniform(id, &name, val);
+            }
+            Ok(())
+        },
+    )?;
+    linker.func_wrap(
+        M,
+        "hp_shader_set",
+        |mut c: Caller<'_, HostState>,
+         id: u32,
+         name_ptr: u32,
+         name_len: u32,
+         kind: u32,
+         x: f32,
+         y: f32,
+         z: f32,
+         w: f32|
+         -> Result<(), wasmtime::Error> {
+            let name = read_guest_str(&mut c, name_ptr, name_len, MAX_GUEST_PATH_LEN)?;
+            if let Some(val) = UniformValue::from_raw(kind, x, y, z, w) {
+                c.data_mut().ctx.shader_set(id, &name, val);
+            }
+            Ok(())
+        },
+    )?;
+    linker.func_wrap(
+        M,
+        "hp_draw_shader",
+        |mut c: Caller<'_, HostState>, id: u32| {
+            c.data_mut().ctx.draw_shader_id(id);
         },
     )?;
 

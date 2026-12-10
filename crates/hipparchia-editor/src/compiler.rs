@@ -893,4 +893,66 @@ sketch!(Mixed);
             (64, 64)
         );
     }
+
+    #[test]
+    fn compiles_and_runs_pixel_shader_sketch_through_editor_path() {
+        let toolchain = match ToolchainResolver::default().resolve() {
+            ToolchainStatus::Ready(toolchain) => toolchain,
+            other => panic!("expected wasm32-unknown-unknown toolchain, got: {other:?}"),
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let sketch_file = temp.path().join("shader_demo.rs");
+        let shader_sketch = r##"
+use hipparchia::prelude::*;
+
+#[derive(Default)]
+struct EditorShaderDemo {
+    shader: PixelShader,
+}
+
+impl Sketch for EditorShaderDemo {
+    fn setup(&mut self) {
+        size(32, 32);
+        dur(10);
+        self.shader = PixelShader::new(r#"
+            fn shade(uv: vec2f, color: vec4f) -> vec4f {
+                let n = 0.5 + 0.5 * simplex_loop2d(uv * 3.0, u.progress, 0.5);
+                return vec4f(vec3f(1.0 - color.r) * u.mix_amt + vec3f(n) * (1.0 - u.mix_amt), 1.0);
+            }
+        "#)
+        .uniform("mix_amt", 1.0);
+    }
+
+    fn draw(&mut self) {
+        background(0);
+        draw_shader(&self.shader);
+    }
+}
+
+sketch!(EditorShaderDemo);
+"##;
+        fs::write(&sketch_file, shader_sketch).expect("write shader sketch");
+
+        let config = CompilerConfig {
+            cache_root: temp.path().join("cache"),
+            ..CompilerConfig::default()
+        };
+        let build = compile_sketch(&toolchain, &config, &sketch_file)
+            .expect("editor compiler must build pixel shader sketch");
+        assert!(build.wasm_bytes.starts_with(b"\0asm"));
+
+        let mut runner = SketchRunner::new(&build.wasm_bytes, temp.path())
+            .expect("host should instantiate shader wasm");
+        runner.setup().expect("setup shader");
+        assert!(
+            runner.take_logs().is_empty(),
+            "valid shader sketch should not log errors"
+        );
+        runner.step().expect("step shader");
+        let frame = runner.frame();
+        assert_eq!((frame.width, frame.height), (32, 32));
+        // Black background inverted by shader with mix_amt = 1.0 -> white (255)
+        assert_eq!(&frame.rgba[0..4], &[255, 255, 255, 255]);
+    }
 }

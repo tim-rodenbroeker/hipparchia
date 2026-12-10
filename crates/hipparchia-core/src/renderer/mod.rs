@@ -9,11 +9,11 @@ mod pipeline;
 mod readback;
 pub mod software;
 
-pub use pipeline::{ImageVertex, Renderer, Vertex};
+pub use pipeline::{FrameCommands, ImageVertex, RenderStep, Renderer, Vertex};
 #[cfg(not(target_arch = "wasm32"))]
-pub use readback::render_to_rgba;
-pub use readback::{render_to_rgba_async, Offscreen};
-pub use software::render_to_rgba_cpu;
+pub use readback::{render_frame_to_rgba, render_to_rgba};
+pub use readback::{render_frame_to_rgba_async, render_to_rgba_async, Offscreen};
+pub use software::{render_frame_to_rgba_cpu, render_to_rgba_cpu};
 
 /// Check whether `navigator.gpu` is accessible in the current JS global scope
 /// without panicking in non-browser environments (e.g. Node.js) or browsers

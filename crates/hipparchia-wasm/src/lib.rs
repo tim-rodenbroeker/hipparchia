@@ -12,9 +12,11 @@
 //! import namespace.
 
 use hipparchia_core::renderer::{
-    create_device_async, render_to_rgba_cpu, Offscreen, Renderer,
+    create_device_async, render_frame_to_rgba_cpu, Offscreen, Renderer,
 };
-use hipparchia_core::{dither, Context, MemoryGifEncoder, GRAY_LEVELS, MAX_SIZE};
+use hipparchia_core::{
+    dither, Context, MemoryGifEncoder, UniformValue, GRAY_LEVELS, MAX_SIZE,
+};
 use wasm_bindgen::prelude::*;
 
 /// Maximum canvas width and height in pixels (`128`).
@@ -556,6 +558,60 @@ impl HipparchiaCore {
         self.ctx.image_size(path, x, y, w, h);
     }
 
+    // --- Time, progress & pixel shaders ---
+
+    pub fn time(&self) -> f32 {
+        self.ctx.time()
+    }
+
+    pub fn progress(&self) -> f32 {
+        self.ctx.progress()
+    }
+
+    pub fn shader_new(&mut self, source: &str) -> u32 {
+        self.ctx.shader_new(source)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn shader_uniform_raw(
+        &mut self,
+        id: u32,
+        name: &str,
+        kind: u32,
+        x: f32,
+        y: f32,
+        z: f32,
+        w: f32,
+    ) {
+        if let Some(val) = UniformValue::from_raw(kind, x, y, z, w) {
+            self.ctx.shader_uniform(id, name, val);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn shader_set_raw(
+        &mut self,
+        id: u32,
+        name: &str,
+        kind: u32,
+        x: f32,
+        y: f32,
+        z: f32,
+        w: f32,
+    ) {
+        if let Some(val) = UniformValue::from_raw(kind, x, y, z, w) {
+            self.ctx.shader_set(id, name, val);
+        }
+    }
+
+    pub fn draw_shader_id(&mut self, id: u32) {
+        self.ctx.draw_shader_id(id);
+    }
+
+    pub fn report_pending_shader_errors(&mut self) {
+        self.ctx.report_pending_shader_errors();
+    }
+
     // --- Frame progression & rendering ---
 
     /// Advance the frame counter (`frame_count += 1`) and check `dur()`.
@@ -571,7 +627,7 @@ impl HipparchiaCore {
     pub async fn render_frame(&mut self) -> Result<Vec<u8>, JsValue> {
         let (cw, ch) = self.ctx.canvas();
         let dither_cfg = self.ctx.dither_config();
-        let (clear, fills, strokes, image_draws) = self.ctx.take_commands();
+        let frame_cmds = self.ctx.take_frame_commands();
 
         let mut rgba = if let Some(gpu) = &mut self.gpu {
             let needs_new = gpu
@@ -588,16 +644,14 @@ impl HipparchiaCore {
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("hipparchia-wasm-encoder"),
                     });
-            gpu.renderer.render(
+            gpu.renderer.render_frame(
                 &gpu.device,
                 &gpu.queue,
                 &mut encoder,
+                &offscreen.texture,
                 &offscreen.view,
                 (cw, ch),
-                clear,
-                &fills,
-                &strokes,
-                &image_draws,
+                &frame_cmds,
                 self.ctx.images(),
             );
             offscreen.encode_copy(&mut encoder);
@@ -607,14 +661,12 @@ impl HipparchiaCore {
                 .await
                 .map_err(|e| JsValue::from_str(&e))?
         } else {
-            render_to_rgba_cpu(
-                (cw, ch),
-                clear,
-                &fills,
-                &strokes,
-                &image_draws,
-                self.ctx.images(),
-            )
+            let (pixels, skipped_shaders) =
+                render_frame_to_rgba_cpu((cw, ch), &frame_cmds, self.ctx.images());
+            if skipped_shaders {
+                self.ctx.report_cpu_shader_fallback_once();
+            }
+            pixels
         };
 
         if let Some((algo, colors)) = dither_cfg {
@@ -632,16 +684,13 @@ impl HipparchiaCore {
     pub fn render_frame_cpu(&mut self) -> Vec<u8> {
         let (cw, ch) = self.ctx.canvas();
         let dither_cfg = self.ctx.dither_config();
-        let (clear, fills, strokes, image_draws) = self.ctx.take_commands();
+        let frame_cmds = self.ctx.take_frame_commands();
 
-        let mut rgba = render_to_rgba_cpu(
-            (cw, ch),
-            clear,
-            &fills,
-            &strokes,
-            &image_draws,
-            self.ctx.images(),
-        );
+        let (mut rgba, skipped_shaders) =
+            render_frame_to_rgba_cpu((cw, ch), &frame_cmds, self.ctx.images());
+        if skipped_shaders {
+            self.ctx.report_cpu_shader_fallback_once();
+        }
         if let Some((algo, colors)) = dither_cfg {
             dither::apply(&mut rgba, cw, ch, algo, colors);
         }
@@ -724,5 +773,36 @@ mod tests {
         assert_eq!(core.requested_gif_frames(), Some(30));
         assert_eq!(core.requested_gif_mode(), Some(GifMode::EveryFrame));
         assert!(!core.is_recording_gif());
+    }
+
+    #[test]
+    fn cpu_core_skips_pixel_shader_with_single_notice_and_reports_invalid_wgsl() {
+        let mut core = HipparchiaCore::new(16, 16);
+        let id = core.shader_new(
+            "fn shade(uv: vec2f, color: vec4f) -> vec4f { return vec4f(1.0 - color.rgb, 1.0); }",
+        );
+        assert!(id > 0);
+        core.report_pending_shader_errors();
+        assert!(core.take_logs().is_empty());
+
+        for _ in 0..3 {
+            core.begin_frame();
+            core.background(0);
+            core.draw_shader_id(id);
+            let rgba = core.render_frame_cpu();
+            // CPU fallback leaves canvas unchanged (still black, not inverted)
+            assert_eq!(&rgba[0..4], &[0, 0, 0, 255]);
+        }
+        let logs = core.take_logs();
+        assert_eq!(logs.len(), 1, "CPU fallback notice must fire once, got: {logs:?}");
+
+        // Invalid WGSL surfaces once with user-relative line number
+        let bad = core.shader_new("fn shade(uv: vec2f, color: vec4f) -> vec4f {\n    return nope;\n}\n");
+        core.report_pending_shader_errors();
+        let err_logs = core.take_logs();
+        assert_eq!(err_logs.len(), 1);
+        assert!(err_logs[0].contains("line 2"), "got: {}", err_logs[0]);
+        core.draw_shader_id(bad);
+        assert!(core.take_logs().is_empty());
     }
 }

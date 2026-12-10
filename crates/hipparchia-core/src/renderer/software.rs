@@ -6,7 +6,7 @@
 //! browsers without `navigator.gpu` or headless environments) and verified
 //! against native WebGPU output in unit tests.
 
-use super::pipeline::Vertex;
+use super::pipeline::{FrameCommands, RenderStep, Vertex};
 use crate::image::{Image, ResolvedImageDraw};
 
 const SUBPIXEL_SCALE: f32 = 256.0;
@@ -282,6 +282,83 @@ fn rasterize_image_triangle(
     }
 }
 
+fn fill_clear(buf: &mut [u8], clear: wgpu::Color) {
+    let clear_rgba = [
+        float_to_unorm8(clear.r as f32),
+        float_to_unorm8(clear.g as f32),
+        float_to_unorm8(clear.b as f32),
+        float_to_unorm8(clear.a as f32),
+    ];
+    for px in buf.as_chunks_mut::<4>().0 {
+        *px = clear_rgba;
+    }
+}
+
+fn rasterize_geometry_batch(
+    buf: &mut [u8],
+    size: (u32, u32),
+    fills: &[Vertex],
+    strokes: &[Vertex],
+    images: &[ResolvedImageDraw],
+    image_assets: &[Image],
+) {
+    let (width, height) = size;
+    rasterize_solid_triangles(buf, width, height, fills);
+
+    for draw in images {
+        let Some(img) = image_assets.get(draw.image) else {
+            continue;
+        };
+        let c = draw.corners;
+        rasterize_image_triangle(
+            buf,
+            (width, height),
+            [c[0], c[1], c[2]],
+            [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]],
+            img,
+        );
+        rasterize_image_triangle(
+            buf,
+            (width, height),
+            [c[0], c[2], c[3]],
+            [[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            img,
+        );
+    }
+
+    rasterize_solid_triangles(buf, width, height, strokes);
+}
+
+/// Render an ordered [`FrameCommands`] on the CPU. Pixel shader steps cannot
+/// run in the CPU software fallback, so they leave the canvas unchanged; the
+/// returned boolean is `true` if any shader step was skipped.
+pub fn render_frame_to_rgba_cpu(
+    size: (u32, u32),
+    frame: &FrameCommands,
+    image_assets: &[Image],
+) -> (Vec<u8>, bool) {
+    let (width, height) = size;
+    let pixel_count = (width as usize).saturating_mul(height as usize);
+    let mut buf = vec![0u8; pixel_count * 4];
+    fill_clear(&mut buf, frame.clear);
+
+    let mut skipped_shaders = false;
+    for step in &frame.steps {
+        match step {
+            RenderStep::Clear(color) => fill_clear(&mut buf, *color),
+            RenderStep::Geometry {
+                fills,
+                strokes,
+                images,
+            } => rasterize_geometry_batch(&mut buf, size, fills, strokes, images, image_assets),
+            RenderStep::Shader(_) => {
+                skipped_shaders = true;
+            }
+        }
+    }
+    (buf, skipped_shaders)
+}
+
 /// Render one frame into a tightly packed RGBA8 buffer on the CPU, matching
 /// [`super::render_to_rgba`] (clear -> fills -> images -> strokes).
 pub fn render_to_rgba_cpu(
@@ -294,41 +371,9 @@ pub fn render_to_rgba_cpu(
 ) -> Vec<u8> {
     let (width, height) = size;
     let pixel_count = (width as usize).saturating_mul(height as usize);
-    let clear_rgba = [
-        float_to_unorm8(clear.r as f32),
-        float_to_unorm8(clear.g as f32),
-        float_to_unorm8(clear.b as f32),
-        float_to_unorm8(clear.a as f32),
-    ];
     let mut buf = vec![0u8; pixel_count * 4];
-    for px in buf.as_chunks_mut::<4>().0 {
-        *px = clear_rgba;
-    }
-
-    rasterize_solid_triangles(&mut buf, width, height, fills);
-
-    for draw in images {
-        let Some(img) = image_assets.get(draw.image) else {
-            continue;
-        };
-        let c = draw.corners;
-        rasterize_image_triangle(
-            &mut buf,
-            (width, height),
-            [c[0], c[1], c[2]],
-            [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]],
-            img,
-        );
-        rasterize_image_triangle(
-            &mut buf,
-            (width, height),
-            [c[0], c[2], c[3]],
-            [[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
-            img,
-        );
-    }
-
-    rasterize_solid_triangles(&mut buf, width, height, strokes);
+    fill_clear(&mut buf, clear);
+    rasterize_geometry_batch(&mut buf, size, fills, strokes, images, image_assets);
     buf
 }
 

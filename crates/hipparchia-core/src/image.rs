@@ -303,6 +303,10 @@ impl Context {
     /// first use) and hand them to the renderer together with the geometry.
     pub(crate) fn resolve_image_draws(&mut self) -> Vec<ResolvedImageDraw> {
         let draws = std::mem::take(&mut self.image_draws);
+        self.resolve_image_draws_vec(draws)
+    }
+
+    pub(crate) fn resolve_image_draws_vec(&mut self, draws: Vec<ImageDraw>) -> Vec<ResolvedImageDraw> {
         let mut out = Vec::with_capacity(draws.len());
         for d in draws {
             if let Some(i) = self.ensure_image(&d.path) {
