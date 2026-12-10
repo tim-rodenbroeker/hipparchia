@@ -56,6 +56,12 @@ pub struct EditorSettings {
     pub ai_endpoint: Option<String>,
     /// Optional configured local model name for "My own server" (default `qwen2.5-coder:1.5b`).
     pub ai_model: Option<String>,
+    /// Off switch (`update_check=off`) disabling automatic update checks on launch.
+    pub update_check_disabled: bool,
+    /// Unix timestamp (seconds) of the last completed GitHub release update check.
+    pub update_last_check: Option<u64>,
+    /// Semver version string (without leading `v`) that the user chose to skip.
+    pub update_skipped_version: Option<String>,
 }
 
 impl EditorSettings {
@@ -145,6 +151,20 @@ impl EditorSettings {
                 "ai_model" if !value.is_empty() => {
                     settings.ai_model = Some(value.to_string());
                 }
+                "update_check" => match value.to_ascii_lowercase().as_str() {
+                    "off" | "disabled" | "false" | "0" => settings.update_check_disabled = true,
+                    "on" | "enabled" | "true" | "1" => settings.update_check_disabled = false,
+                    _ => {}
+                },
+                "update_last_check" => {
+                    if let Ok(ts) = value.parse::<u64>() {
+                        settings.update_last_check = Some(ts);
+                    }
+                }
+                "update_skipped_version" if !value.is_empty() => {
+                    settings.update_skipped_version =
+                        Some(value.trim_start_matches(['v', 'V']).to_string());
+                }
                 _ => {}
             }
         }
@@ -186,6 +206,18 @@ impl EditorSettings {
                 out.push_str(&format!("ai_model={}\n", model.trim()));
             }
         }
+        if self.update_check_disabled {
+            out.push_str("update_check=off\n");
+        }
+        if let Some(ts) = self.update_last_check {
+            out.push_str(&format!("update_last_check={ts}\n"));
+        }
+        if let Some(ver) = &self.update_skipped_version {
+            let clean = ver.trim().trim_start_matches(['v', 'V']);
+            if !clean.is_empty() {
+                out.push_str(&format!("update_skipped_version={clean}\n"));
+            }
+        }
         out
     }
 }
@@ -211,6 +243,9 @@ mod tests {
             ai_experimental_models: true,
             ai_endpoint: Some("http://localhost:8080/v1".to_string()),
             ai_model: Some("llama3.2:1b".to_string()),
+            update_check_disabled: true,
+            update_last_check: Some(1_700_000_123),
+            update_skipped_version: Some("0.2.0".to_string()),
         };
         original.save_to(&file).expect("save settings");
 
@@ -223,6 +258,9 @@ mod tests {
         assert!(raw.contains("ai_experimental_models=true"));
         assert!(raw.contains("ai_endpoint=http://localhost:8080/v1"));
         assert!(raw.contains("ai_model=llama3.2:1b"));
+        assert!(raw.contains("update_check=off"));
+        assert!(raw.contains("update_last_check=1700000123"));
+        assert!(raw.contains("update_skipped_version=0.2.0"));
 
         let loaded = EditorSettings::load_from(&file);
         assert_eq!(loaded, original);

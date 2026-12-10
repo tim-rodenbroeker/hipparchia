@@ -23,7 +23,11 @@ xattr -cr "/Applications/Hipparchia Editor.app"
 
 ### Windows
 
-Download `Hipparchia-Editor-<version>-windows-x86_64.zip`, extract it, and run `hipparchia-editor.exe`. Keep the `toolchain`, `crates`, and `llama` directories alongside `hipparchia-editor.exe`.
+Download and run the per-user installer `Hipparchia-Editor-<version>-windows-x86_64-setup.exe`. It installs into `%LOCALAPPDATA%\Programs\Hipparchia Editor` with no administrator prompt, creates a Start Menu shortcut (and an optional Desktop shortcut), registers an uninstaller in Windows Apps & Features, and keeps your settings and downloaded AI models on uninstall unless you opt in to remove them.
+
+The Windows installer is not yet Authenticode-signed, so Windows SmartScreen may show a warning on first run (click **More info → Run anyway**).
+
+A self-contained portable archive (`Hipparchia-Editor-<version>-windows-x86_64-portable.zip`) is also published on each release if you prefer to extract and run `hipparchia-editor.exe` directly — keep the `toolchain`, `crates`, and `llama` directories alongside `hipparchia-editor.exe`.
 
 ### Linux
 
@@ -116,6 +120,21 @@ ollama pull qwen2.5-coder:1.5b
   You can also point `[CFG]` (or `ai_engine=external`, `ai_endpoint=`, `ai_model=` in `settings.txt`) at LM Studio (`http://localhost:1234/v1`) or your own `llama-server` (`http://localhost:8080/v1`).
 - **Web editor setup (in-browser WebGPU)**: On browsers with WebGPU support, enabling `[AI:OFF]` opens an opt-in dialog listing local models (including `Qwen2.5-Coder 1.5B` default, `Qwen2.5-Coder 0.5B`, `Qwen3.5 2B`, `SmolLM2 1.7B`, and `Llama 3.2 1B`), their download sizes, and a browser storage check. WebLLM is loaded lazily only after opt-in, weights are cached by the browser (never precached by the PWA), and `[REMOVE]` deletes the downloaded model. Without WebGPU, the Coach UI stays hidden.
 - **Teacher / workshop switch**: Pass `--no-ai` to the desktop editor, add `?ai=off` to the web editor URL, or add `ai=off` to `settings.txt` to hide the Coach completely while keeping static API/WGSL autocomplete and live shader checking active.
+
+## Updates
+
+The desktop editor checks GitHub Releases (`timrodenbroeker/hipparchia`) in the background at most once per day on launch for newer stable releases (drafts and prereleases are ignored, and offline or API errors fail silently).
+
+When a signed update is available, an `[UPDATE vX.Y.Z]` chip appears in the top bar. Clicking it opens the release notes with three choices:
+
+- **`[INSTALL & RESTART]`** — downloads the release package for your platform, verifies both its SHA-256 checksum and its minisign signature against the editor's embedded public key (there is no unsigned fallback), replaces the editor together with its bundled Rust toolchain and `llama-server`, and restarts automatically. Your settings (`settings.txt`), sketches, and downloaded AI Coach models stay untouched.
+  - **macOS**: downloads the `.dmg`, preserves the bundle signature, clears `com.apple.quarantine`, atomically swaps `Hipparchia Editor.app` (keeping a temporary backup until the updated app launches), and relaunches.
+  - **Windows**: runs the signed per-user installer silently for your account and relaunches (portable `.zip` installs perform a staged folder swap after exit).
+  - **Linux**: swaps the installation directory in place when writable (such as `~/.local/opt/hipparchia-editor`), or offers `[OPEN RELEASE PAGE]` if installed in a read-only system directory.
+- **`[LATER]`** — closes the dialog and hides the chip for the current session.
+- **`[SKIP THIS VERSION]`** — remembers the skipped version in `settings.txt` so you will not be prompted again until a newer release is published.
+
+To turn off automatic update checks completely (for classrooms or offline machines), launch with `--no-update-check` or add `update_check=off` to `settings.txt`.
 
 ## Themes and syntax colors
 

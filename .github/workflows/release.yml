@@ -121,7 +121,7 @@ jobs:
       - name: Build release binary
         run: cargo build --release -p hipparchia-editor --target x86_64-pc-windows-msvc
 
-      - name: Package and verify Windows ZIP
+      - name: Package and verify Windows installer & portable ZIP
         shell: pwsh
         run: |
           ./crates/hipparchia-editor/packaging/windows/package_windows.ps1 `
@@ -129,11 +129,13 @@ jobs:
             -BinPath "target\x86_64-pc-windows-msvc\release\hipparchia-editor.exe" `
             -OutDir dist
 
-      - name: Upload Windows ZIP artifact
+      - name: Upload Windows installer & portable ZIP artifacts
         uses: actions/upload-artifact@v4
         with:
           name: hipparchia-editor-windows-x86_64
-          path: dist/*.zip
+          path: |
+            dist/*-setup.exe
+            dist/*-portable.zip
           if-no-files-found: error
 
   build-linux:
@@ -212,7 +214,12 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA-256 checksums and job summary
+      - name: Generate SHA-256 checksums, signed update manifest, and job summary
+        env:
+          HIPPARCHIA_UPDATE_SIGNING_KEY: ${{ secrets.HIPPARCHIA_UPDATE_SIGNING_KEY }}
+          HIPPARCHIA_UPDATE_SIGNING_PASSWORD: ${{ secrets.HIPPARCHIA_UPDATE_SIGNING_PASSWORD }}
+          TAG: ${{ needs.resolve-version.outputs.tag }}
+          VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
           (
             cd release-assets
@@ -220,7 +227,7 @@ jobs:
             cat SHA256SUMS.txt
           )
           {
-            echo "## Hipparchia Editor ${{ needs.resolve-version.outputs.tag }} Release Artifacts"
+            echo "## Hipparchia Editor ${TAG} Release Artifacts"
             echo ""
             echo "| Artifact | Size | SHA-256 |"
             echo "| --- | ---: | --- |"
@@ -232,6 +239,24 @@ jobs:
               echo "| \`$name\` | $mib | \`$hash\` |"
             done
           } >> "$GITHUB_STEP_SUMMARY"
+
+          RUST_VER="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("crates/hipparchia-editor/packaging/toolchain-manifest.toml").read_text())["rust_version"])')"
+          LLAMA_TAG="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("crates/hipparchia-editor/packaging/llama-manifest.toml").read_text())["llama_tag"])')"
+          NOTES="Draft release of Hipparchia Editor ${TAG}.
+
+          Each platform archive bundles a self-contained minimal Rust ${RUST_VER} toolchain (\`rustc\`, \`cargo\`, and \`rust-std\` for \`wasm32-unknown-unknown\`) plus \`hipparchia-sketch\`, and a bundled \`llama.cpp\` \`${LLAMA_TAG}\` \`llama-server\` (MIT license) for the optional local AI Coach — no local Rust, Xcode, Visual Studio, system linker, or Ollama setup is required."
+
+          if [[ -n "${HIPPARCHIA_UPDATE_SIGNING_KEY:-}" ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends minisign
+          fi
+
+          python3 crates/hipparchia-editor/packaging/generate_update_manifest.py \
+            --assets-dir release-assets \
+            --version "${VERSION}" \
+            --tag "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --notes "$NOTES"
 
       - name: Create or update draft GitHub Release
         env:

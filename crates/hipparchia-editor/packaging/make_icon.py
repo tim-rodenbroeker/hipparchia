@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate Hipparchia Editor application icons (.png and macOS .icns) with stdlib only.
+"""Generate Hipparchia Editor application icons (.png, Windows .ico, and macOS .icns) with stdlib only.
 
 Renders a crisp monochrome + spot-accent icon inspired by Hipparchia's 128x128
 dithered creative-coding aesthetic without requiring Pillow or ImageMagick.
@@ -109,15 +109,31 @@ def write_png(dest: Path, size: int) -> None:
     dest.write_bytes(encode_png(size, render_icon_rgba(size)))
 
 
+def write_ico(dest: Path) -> None:
+    # Multi-resolution PNG-in-ICO supported by Windows Vista+ and Inno Setup.
+    sizes = [16, 32, 48, 64, 128, 256]
+    pngs = [encode_png(sz, render_icon_rgba(sz)) for sz in sizes]
+    header = struct.pack("<HHH", 0, 1, len(sizes))
+    offset = 6 + 16 * len(sizes)
+    directory = bytearray()
+    for sz, png in zip(sizes, pngs):
+        dim = 0 if sz >= 256 else sz
+        directory.extend(struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(png), offset))
+        offset += len(png)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(header + bytes(directory) + b"".join(pngs))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--icns", type=Path, help="Output macOS .icns path")
     parser.add_argument("--png", type=Path, help="Output PNG icon path")
+    parser.add_argument("--ico", type=Path, help="Output Windows .ico path")
     parser.add_argument("--png-size", type=int, default=256, help="PNG width/height in px")
     args = parser.parse_args()
 
-    if not args.icns and not args.png:
-        parser.error("Provide --icns and/or --png")
+    if not args.icns and not args.png and not args.ico:
+        parser.error("Provide --icns, --png, and/or --ico")
 
     if args.icns:
         write_icns(args.icns)
@@ -125,6 +141,9 @@ def main() -> int:
     if args.png:
         write_png(args.png, args.png_size)
         print(f"[icon] wrote {args.png}")
+    if args.ico:
+        write_ico(args.ico)
+        print(f"[icon] wrote {args.ico}")
     return 0
 
 

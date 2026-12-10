@@ -1,18 +1,42 @@
 use hipparchia_editor::app::{EditorApp, LaunchOptions};
 use hipparchia_editor::compiler::{compile_sketch, CompilerConfig, SketchCrateSource};
 use hipparchia_editor::runner::SketchRunner;
+use hipparchia_editor::settings::EditorSettings;
 use hipparchia_editor::starter::DEFAULT_SKETCH_SOURCE;
 use hipparchia_editor::toolchain::{ToolchainResolver, ToolchainSource, ToolchainStatus};
+use hipparchia_editor::updater::{
+    check_for_update_now, cleanup_update_backup, download_and_verify_asset, install_verified_asset,
+    parse_public_key, UpdateConfig, CURRENT_APP_VERSION,
+};
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 fn main() -> ExitCode {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
 
+    if args.iter().any(|arg| arg == "--version" || arg == "-V") {
+        println!("hipparchia-editor {CURRENT_APP_VERSION}");
+        return ExitCode::SUCCESS;
+    }
+
     if args.iter().any(|arg| arg == "--verify-sketch") {
         return run_verify_sketch(&args);
+    }
+
+    if args.iter().any(|arg| arg == "--check-update") {
+        return run_check_update();
+    }
+
+    if args.iter().any(|arg| arg == "--apply-update") {
+        let relaunch = !args.iter().any(|arg| arg == "--no-relaunch");
+        return run_apply_update(relaunch);
+    }
+
+    if args.iter().any(|arg| arg == "--cleanup-update-backup") {
+        return run_cleanup_update_backup();
     }
 
     let options = LaunchOptions::from_args(std::env::args_os());
@@ -36,6 +60,115 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Headless update check mode (never opens the GUI).
+///
+/// Usage: `hipparchia-editor --check-update`
+fn run_check_update() -> ExitCode {
+    let config = UpdateConfig::runtime();
+    let settings = EditorSettings::load();
+    match check_for_update_now(&config, &settings) {
+        Ok(Some(update)) => {
+            println!(
+                "update-available: current={} new={} platform={} asset={} size={}",
+                config.current_version,
+                update.version,
+                update.platform_key,
+                update.asset.filename,
+                update.asset.size
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(None) => {
+            println!("up-to-date: current={}", config.current_version);
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("check-update: FAILED: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Headless check + verified download + in-place install mode (never opens the GUI).
+///
+/// Usage: `hipparchia-editor --apply-update [--no-relaunch]`
+fn run_apply_update(relaunch: bool) -> ExitCode {
+    let config = UpdateConfig::runtime();
+    let settings = EditorSettings::load();
+    let pubkey = match parse_public_key(&config.public_key_b64) {
+        Ok(pk) => pk,
+        Err(err) => {
+            eprintln!("apply-update: FAILED: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let update = match check_for_update_now(&config, &settings) {
+        Ok(Some(u)) => u,
+        Ok(None) => {
+            println!("up-to-date: current={}", config.current_version);
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => {
+            eprintln!("apply-update: check FAILED: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!(
+        "apply-update: downloading v{} ({})...",
+        update.version, update.asset.filename
+    );
+    let cancel = AtomicBool::new(false);
+    let verified_path = match download_and_verify_asset(
+        &config.updates_dir,
+        &update.asset,
+        &pubkey,
+        config.allow_local_http,
+        &cancel,
+        |_, _| {},
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("apply-update: download/verify FAILED: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!(
+        "apply-update: verified SHA-256 + minisign signature for {}",
+        verified_path.display()
+    );
+    match install_verified_asset(
+        &verified_path,
+        &config.install_target,
+        &config.updates_dir,
+        relaunch,
+    ) {
+        Ok(msg) => {
+            let _ = fs::remove_file(&config.cache_path);
+            println!("apply-update: OK: {msg}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("apply-update: install FAILED: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Headless backup cleanup matching the startup cleanup run after an in-place swap.
+fn run_cleanup_update_backup() -> ExitCode {
+    let config = UpdateConfig::runtime();
+    if let Some(dir) = config.install_target.swappable_dir() {
+        let removed = cleanup_update_backup(dir);
+        println!("cleanup-update-backup: target={} removed={removed}", dir.display());
+    } else {
+        println!("cleanup-update-backup: no swappable install target");
+    }
+    ExitCode::SUCCESS
 }
 
 /// Headless end-to-end verification mode used by packaging scripts and CI to prove
