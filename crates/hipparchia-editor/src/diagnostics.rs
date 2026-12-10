@@ -248,14 +248,19 @@ pub fn has_missing_main_error(diagnostics: &[CompilerDiagnostic]) -> bool {
 /// Inspects Rust sketch source when compilation fails with `E0601` (missing `main`)
 /// and returns the exact `sketch!(...);` line to append if unambiguous.
 ///
-/// Returns `Some("sketch!(Name);")` when the file has exactly one top-level
-/// `impl Sketch for Name`. Returns `None` if there are zero or multiple `impl Sketch`
-/// blocks.
+/// - Returns `Some("sketch!(Name);")` when the file has exactly one top-level
+///   `impl Sketch for Name`.
+/// - Returns `Some("sketch!(fn draw);")` when the file has no `impl Sketch`
+///   and defines a free top-level `fn draw()`.
+/// - Returns `None` otherwise (zero matches or ambiguous multiple `impl Sketch` blocks).
 pub fn detect_missing_sketch_macro(source: &str) -> Option<String> {
     let tokens = tokenize_top_level(source);
     let sketch_types = find_top_level_sketch_impls(&tokens);
     if sketch_types.len() == 1 {
         return Some(format!("sketch!({});", sketch_types[0]));
+    }
+    if sketch_types.is_empty() && has_top_level_free_draw_fn(&tokens) {
+        return Some("sketch!(fn draw);".to_string());
     }
     None
 }
@@ -473,6 +478,19 @@ pub(crate) fn find_top_level_sketch_impls(tokens: &[SimpleToken]) -> Vec<String>
     found
 }
 
+pub(crate) fn has_top_level_free_draw_fn(tokens: &[SimpleToken]) -> bool {
+    for i in 0..tokens.len() {
+        if matches!(&tokens[i], SimpleToken::Ident(w) if w == "fn")
+            && matches!(tokens.get(i + 1), Some(SimpleToken::Ident(name)) if name == "draw")
+            && matches!(tokens.get(i + 2), Some(SimpleToken::LParen))
+            && matches!(tokens.get(i + 3), Some(SimpleToken::RParen))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,6 +583,25 @@ impl Sketch for B {}
 
         let none = "struct Helper { x: f32 }\n";
         assert_eq!(detect_missing_sketch_macro(none), None);
+
+        let draw_only = r#"
+use hipparchia::prelude::*;
+
+fn draw() {
+    background(0);
+    circle(64.0, 64.0, 40.0);
+}
+"#;
+        assert_eq!(
+            detect_missing_sketch_macro(draw_only),
+            Some("sketch!(fn draw);".to_string())
+        );
+
+        let draw_with_args = "fn draw(x: f32) {}\n";
+        assert_eq!(detect_missing_sketch_macro(draw_with_args), None);
+
+        let draw_in_comment = "// fn draw() {}\n";
+        assert_eq!(detect_missing_sketch_macro(draw_in_comment), None);
     }
 
     #[test]

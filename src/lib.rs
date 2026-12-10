@@ -47,14 +47,28 @@ pub use hipparchia_core::{
     highlight, image, image_size, is_recording_gif, line, list, log, map, mouse_pressed, mouse_x,
     mouse_y, no_fill, no_stroke, pop, push, random, random_max, random_range, random_unit, rect,
     rect_mode, rotate, run_headless, save_gif, save_gif_to, scale, scale_uniform, sin, size,
-    square, stroke, stroke_cap, stroke_weight, tan, translate, width, zoom, DitherAlgorithm,
-    EllipseMode, GifMode, HighlightColor, List, ListExt, RectMode, Sketch, StrokeCap, GRAY_LEVELS,
-    MAX_SIZE,
+    square, stroke, stroke_cap, stroke_weight, tan, translate, update_and_draw, width, zoom,
+    DitherAlgorithm, EllipseMode, GifMode, HighlightColor, List, ListExt, RectMode, Sketch,
+    StrokeCap, Thing, ThingListExt, GRAY_LEVELS, MAX_SIZE,
 };
 
-/// Generate `fn main()` that runs `Name::default()` as a Hipparchia sketch.
+/// Generate `fn main()` for a Hipparchia sketch.
+///
+/// - `sketch!(Name);` runs `Name::default()` where `Name: Sketch + Default`.
+/// - `sketch!(fn draw);` wraps a free `fn draw()` function in a stateless sketch.
 #[macro_export]
 macro_rules! sketch {
+    (fn $draw:ident) => {
+        fn main() {
+            struct __HipparchiaDrawOnly;
+            impl $crate::Sketch for __HipparchiaDrawOnly {
+                fn draw(&mut self) {
+                    $draw();
+                }
+            }
+            $crate::run(__HipparchiaDrawOnly);
+        }
+    };
     ($name:ty) => {
         fn main() {
             $crate::run(<$name as ::std::default::Default>::default());

@@ -29,7 +29,7 @@ pub use color::{HighlightColor, StrokeCap};
 pub use context::Context;
 pub use dither::DitherAlgorithm;
 pub use gif::{GifConfig, GifMode, MemoryGifEncoder};
-pub use list::{List, ListExt};
+pub use list::{update_and_draw, List, ListExt, Thing, ThingListExt};
 pub use math::{cos, map, sin, tan};
 pub use modes::{EllipseMode, RectMode};
 pub use random::{next_seed, random, random_max, random_range, random_unit, seed_random};
@@ -46,7 +46,7 @@ pub mod prelude {
     pub use crate::dither::DitherAlgorithm;
     pub use crate::gif::GifMode;
     pub use crate::list;
-    pub use crate::list::{List, ListExt};
+    pub use crate::list::{update_and_draw, List, ListExt, Thing, ThingListExt};
     pub use crate::math::{cos, map, sin, tan};
     pub use crate::modes::{EllipseMode, RectMode};
     pub use crate::random::{random, random_max, random_range, random_unit};

@@ -354,6 +354,40 @@ macro_rules! list {
     };
 }
 
+/// A drawable, optionally updatable object that can be stored in a mixed
+/// `List<Box<dyn Thing>>`.
+pub trait Thing {
+    /// Update this object's state for the next frame. Defaults to doing nothing.
+    fn update(&mut self) {}
+
+    /// Draw this object onto the canvas.
+    fn draw(&self);
+}
+
+/// Convenience method for adding any [`Thing`] to a `List<Box<dyn Thing>>`
+/// without writing `Box::new(...)`.
+pub trait ThingListExt {
+    /// Box `thing` and append it to the list.
+    fn add_thing<T: Thing + 'static>(&mut self, thing: T);
+}
+
+impl ThingListExt for List<Box<dyn Thing>> {
+    fn add_thing<T: Thing + 'static>(&mut self, thing: T) {
+        self.push(Box::new(thing));
+    }
+}
+
+/// Call [`Thing::update`] on every item in `things`, then [`Thing::draw`] on
+/// every item.
+pub fn update_and_draw(things: &mut List<Box<dyn Thing>>) {
+    for thing in things.iter_mut() {
+        thing.update();
+    }
+    for thing in things.iter() {
+        thing.draw();
+    }
+}
+
 // --- Plain-function drawing & query API (calls host imports directly) ---
 
 /// Canvas width in pixels (at most [`MAX_SIZE`]); also the GIF width.
@@ -567,9 +601,23 @@ pub trait Sketch {
     fn draw(&mut self) {}
 }
 
-/// Generate `fn main()` that registers `Name::default()` as a Hipparchia sketch.
+/// Generate `fn main()` for a Hipparchia sketch.
+///
+/// - `sketch!(Name);` registers `Name::default()` where `Name: Sketch + Default`.
+/// - `sketch!(fn draw);` wraps a free `fn draw()` function in a stateless sketch.
 #[macro_export]
 macro_rules! sketch {
+    (fn $draw:ident) => {
+        fn main() {
+            struct __HipparchiaDrawOnly;
+            impl $crate::Sketch for __HipparchiaDrawOnly {
+                fn draw(&mut self) {
+                    $draw();
+                }
+            }
+            $crate::run(__HipparchiaDrawOnly);
+        }
+    };
     ($name:ty) => {
         fn main() {
             $crate::run(<$name as ::std::default::Default>::default());
@@ -585,8 +633,9 @@ pub mod prelude {
         mouse_pressed, mouse_x, mouse_y, no_fill, no_stroke, pop, push, random, random_max,
         random_range, random_unit, rect, rect_mode, rotate, save_gif, save_gif_to, scale,
         scale_uniform, sin, size, sketch, square, stroke, stroke_cap, stroke_weight, tan,
-        translate, width, zoom, DitherAlgorithm, EllipseMode, GifMode, HighlightColor, List,
-        ListExt, RectMode, Sketch, StrokeCap, GRAY_LEVELS, MAX_SIZE,
+        translate, update_and_draw, width, zoom, DitherAlgorithm, EllipseMode, GifMode,
+        HighlightColor, List, ListExt, RectMode, Sketch, StrokeCap, Thing, ThingListExt,
+        GRAY_LEVELS, MAX_SIZE,
     };
 }
 
@@ -681,5 +730,47 @@ mod tests {
         assert_eq!(empty.random_item(), None);
         let picked = *items.random_item().expect("non-empty list");
         assert!(items.contains(&picked));
+    }
+
+    #[test]
+    fn thing_add_thing_and_update_and_draw_work() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct Counter {
+            updates: Rc<Cell<u32>>,
+            draws: Rc<Cell<u32>>,
+        }
+        impl Thing for Counter {
+            fn update(&mut self) {
+                self.updates.set(self.updates.get() + 1);
+            }
+            fn draw(&self) {
+                self.draws.set(self.draws.get() + 1);
+            }
+        }
+
+        struct StaticOnly {
+            draws: Rc<Cell<u32>>,
+        }
+        impl Thing for StaticOnly {
+            fn draw(&self) {
+                self.draws.set(self.draws.get() + 1);
+            }
+        }
+
+        let updates = Rc::new(Cell::new(0));
+        let draws = Rc::new(Cell::new(0));
+        let mut things: List<Box<dyn Thing>> = list![];
+        things.add_thing(Counter {
+            updates: Rc::clone(&updates),
+            draws: Rc::clone(&draws),
+        });
+        things.add_thing(StaticOnly {
+            draws: Rc::clone(&draws),
+        });
+        update_and_draw(&mut things);
+        assert_eq!(updates.get(), 1);
+        assert_eq!(draws.get(), 2);
     }
 }

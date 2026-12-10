@@ -816,5 +816,81 @@ impl Sketch for NoMain {
         let fixed_build = compile_sketch(&toolchain, &config, &no_main_file)
             .expect("fixed sketch should compile");
         assert!(fixed_build.wasm_bytes.starts_with(b"\0asm"));
+
+        // 4. Draw-only sketch missing `sketch!(fn draw);` fails with E0601,
+        //    and applying the quick fix compiles and renders cleanly.
+        let draw_only_no_main = r#"use hipparchia::prelude::*;
+
+fn draw() {
+    background(20);
+    fill(120);
+    circle(64.0, 64.0, 30.0);
+}
+"#;
+        let draw_only_file = temp.path().join("draw_only.rs");
+        fs::write(&draw_only_file, draw_only_no_main).expect("write draw_only.rs");
+        let draw_err = compile_sketch(&toolchain, &config, &draw_only_file)
+            .expect_err("draw-only sketch missing macro must fail with E0601");
+        assert!(crate::diagnostics::has_missing_main_error(&draw_err.diagnostics));
+        let draw_fix = crate::diagnostics::detect_missing_sketch_macro(draw_only_no_main)
+            .expect("should suggest sketch!(fn draw);");
+        assert_eq!(draw_fix, "sketch!(fn draw);");
+        fs::write(
+            &draw_only_file,
+            crate::diagnostics::append_sketch_macro(draw_only_no_main, &draw_fix),
+        )
+        .expect("write fixed draw_only.rs");
+        let draw_build = compile_sketch(&toolchain, &config, &draw_only_file)
+            .expect("fixed draw-only sketch should compile");
+        let mut draw_runner =
+            SketchRunner::new(&draw_build.wasm_bytes, temp.path()).expect("load draw_only");
+        draw_runner.setup().expect("draw_only setup");
+        draw_runner.step().expect("draw_only step");
+
+        // 5. Mixed Thing list sketch using add_thing and update_and_draw
+        let things_src = r#"use hipparchia::prelude::*;
+
+struct Drop { x: f32, y: f32 }
+impl Thing for Drop {
+    fn update(&mut self) { self.y += 2.0; }
+    fn draw(&self) { rect(self.x, self.y, 2.0, 8.0); }
+}
+
+struct Dot { x: f32, y: f32 }
+impl Thing for Dot {
+    fn draw(&self) { circle(self.x, self.y, 10.0); }
+}
+
+#[derive(Default)]
+struct Mixed { things: List<Box<dyn Thing>> }
+
+impl Sketch for Mixed {
+    fn setup(&mut self) {
+        size(64, 64);
+        self.things.add_thing(Drop { x: 10.0, y: 0.0 });
+        self.things.add_thing(Dot { x: 32.0, y: 32.0 });
+    }
+    fn draw(&mut self) {
+        background(0);
+        no_stroke();
+        fill(127);
+        update_and_draw(&mut self.things);
+    }
+}
+
+sketch!(Mixed);
+"#;
+        let things_file = temp.path().join("mixed_things.rs");
+        fs::write(&things_file, things_src).expect("write mixed_things.rs");
+        let things_build = compile_sketch(&toolchain, &config, &things_file)
+            .expect("mixed Thing sketch should compile");
+        let mut things_runner =
+            SketchRunner::new(&things_build.wasm_bytes, temp.path()).expect("load mixed");
+        things_runner.setup().expect("mixed setup");
+        things_runner.step().expect("mixed step");
+        assert_eq!(
+            (things_runner.frame().width, things_runner.frame().height),
+            (64, 64)
+        );
     }
 }

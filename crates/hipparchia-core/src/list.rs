@@ -61,6 +61,40 @@ macro_rules! list {
     };
 }
 
+/// A drawable, optionally updatable object that can be stored in a mixed
+/// `List<Box<dyn Thing>>`.
+pub trait Thing {
+    /// Update this object's state for the next frame. Defaults to doing nothing.
+    fn update(&mut self) {}
+
+    /// Draw this object onto the canvas.
+    fn draw(&self);
+}
+
+/// Convenience method for adding any [`Thing`] to a `List<Box<dyn Thing>>`
+/// without writing `Box::new(...)`.
+pub trait ThingListExt {
+    /// Box `thing` and append it to the list.
+    fn add_thing<T: Thing + 'static>(&mut self, thing: T);
+}
+
+impl ThingListExt for List<Box<dyn Thing>> {
+    fn add_thing<T: Thing + 'static>(&mut self, thing: T) {
+        self.push(Box::new(thing));
+    }
+}
+
+/// Call [`Thing::update`] on every item in `things`, then [`Thing::draw`] on
+/// every item.
+pub fn update_and_draw(things: &mut List<Box<dyn Thing>>) {
+    for thing in things.iter_mut() {
+        thing.update();
+    }
+    for thing in things.iter() {
+        thing.draw();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,5 +141,48 @@ mod tests {
         assert_eq!(list![1, 2, 3], vec![1, 2, 3]);
         assert_eq!(list![1, 2, 3,], vec![1, 2, 3]);
         assert_eq!(list![7; 4], vec![7, 7, 7, 7]);
+    }
+
+    #[test]
+    fn thing_mixed_list_add_thing_and_update_and_draw_work() {
+        struct MovingDrop {
+            x: f32,
+            y: f32,
+        }
+        impl Thing for MovingDrop {
+            fn update(&mut self) {
+                self.y += 2.0;
+            }
+            fn draw(&self) {
+                crate::rect(self.x, self.y, 1.0, 5.0);
+            }
+        }
+
+        struct StaticDot {
+            x: f32,
+            y: f32,
+        }
+        impl Thing for StaticDot {
+            // uses default no-op update()
+            fn draw(&self) {
+                crate::square(self.x, self.y, 4.0);
+            }
+        }
+
+        let mut things: List<Box<dyn Thing>> = list![];
+        things.add_thing(MovingDrop { x: 10.0, y: 1.0 });
+        things.add_thing(StaticDot { x: 20.0, y: 30.0 });
+        assert_eq!(things.size(), 2);
+
+        let mut ctx = crate::Context::new(64, 64);
+        crate::with_context(&mut ctx, || {
+            crate::no_stroke();
+            update_and_draw(&mut things);
+        });
+        let (_, fills, _, _) = ctx.take_commands();
+        // Two filled quads = 12 vertices; drop moved from y=1.0 to y=3.0
+        assert_eq!(fills.len(), 12);
+        assert_eq!(fills[0].pos, [10.0, 3.0]);
+        assert_eq!(fills[6].pos, [20.0, 30.0]);
     }
 }

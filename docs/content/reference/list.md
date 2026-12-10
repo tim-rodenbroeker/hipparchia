@@ -27,4 +27,4 @@ if let Some(pick) = drops.random_item() {
 }
 ```
 
-See also [`list!`](/reference/list_macro/).
+See also [`list!`](/reference/list_macro/) and [`Thing`](/reference/thing/) (for mixed lists with `add_thing` and `update_and_draw`).

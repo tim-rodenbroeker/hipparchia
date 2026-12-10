@@ -109,6 +109,15 @@ macro_rules! check_prelude_api {
                 let _: usize = items.size();
                 items.remove_where(|x| *x == 2);
                 let _: Option<&i32> = items.random_item();
+
+                // Mixed Thing list
+                struct DummyThing;
+                impl Thing for DummyThing {
+                    fn draw(&self) {}
+                }
+                let mut things: List<Box<dyn Thing>> = list![];
+                things.add_thing(DummyThing);
+                let _: fn(&mut List<Box<dyn Thing>>) = update_and_draw;
             }
 
             #[derive(Default)]
@@ -118,6 +127,12 @@ macro_rules! check_prelude_api {
             mod macro_check {
                 use super::*;
                 sketch!(ParitySketch);
+            }
+
+            mod draw_only_macro_check {
+                use super::*;
+                fn draw() {}
+                sketch!(fn draw);
             }
         }
     };

@@ -64,7 +64,7 @@ Press `Ctrl/Cmd+S` (or click `[SAVE]`) to save the file and recompile it to `was
 
 The bottom Output pane is open by default. Toggle it with `Ctrl/Cmd+J` or `[OUTPUT]`, and focus it with `Ctrl/Cmd+4`. Click the tab labels or press `Tab` while the Output pane is focused to switch between its two tabs:
 
-- `Problems` (`[PROBLEMS]`) — structured list of compiler errors and warnings with `line:col`, plus runtime and GIF export errors. Click any row, press `Enter`, or press `F8` / `Shift+F8` from anywhere to jump straight to that line in the code pane. When a sketch is missing `sketch!(Name);` (`E0601`), Problems offers a one-click `[ADD sketch!(...);]` button that appends it to your file.
+- `Problems` (`[PROBLEMS]`) — structured list of compiler errors and warnings with `line:col`, plus runtime and GIF export errors. Click any row, press `Enter`, or press `F8` / `Shift+F8` from anywhere to jump straight to that line in the code pane. When a sketch is missing `sketch!(Name);` or `sketch!(fn draw);` (`E0601`), Problems offers a one-click `[ADD sketch!(...);]` button that appends it to your file.
 - `Raw` (`[RAW]`) — full raw compiler output, runtime and GIF export errors, and `log(...)` output from your sketch under `[SKETCH LOG]` (keeping up to the 200 most recent lines, cleared when the sketch restarts).
 
 ## Playback, loop, and restart
