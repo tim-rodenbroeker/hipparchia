@@ -6,6 +6,7 @@
 //   /rustc/dist/*    -> web/rustc-in-browser/dist/*
 //   /rustc/*         -> web/rustc-in-browser/public/*
 //   /examples/img/*  -> examples/img/*
+//   /fonts/*         -> crates/hipparchia-editor/assets/fonts/*
 //   /demo/*          -> web/demo/*
 //   /                -> 302 redirect to /editor/
 //
@@ -28,6 +29,7 @@ const DEMO_DIR = path.join(WEB_DIR, "demo");
 const RUSTC_PUBLIC_DIR = path.join(WEB_DIR, "rustc-in-browser", "public");
 const RUSTC_DIST_DIR = path.join(WEB_DIR, "rustc-in-browser", "dist");
 const EXAMPLES_IMG_DIR = path.join(REPO_ROOT, "examples", "img");
+const FONTS_DIR = path.join(REPO_ROOT, "crates", "hipparchia-editor", "assets", "fonts");
 
 const PORT = Number(process.env.PORT || 4174);
 const HOST = process.env.HOST || "127.0.0.1";
@@ -42,6 +44,7 @@ const MIME = {
   ".bundle": "application/octet-stream",
   ".png": "image/png",
   ".svg": "image/svg+xml",
+  ".ttf": "font/ttf",
 };
 
 const COMPRESSIBLE = new Set([
@@ -84,6 +87,9 @@ function resolveRequestPath(urlPath) {
   }
   if (clean.startsWith("/examples/img/")) {
     return safeJoin(EXAMPLES_IMG_DIR, clean.slice("/examples/img/".length));
+  }
+  if (clean.startsWith("/fonts/")) {
+    return safeJoin(FONTS_DIR, clean.slice("/fonts/".length));
   }
   if (clean === "/demo" || clean === "/demo/") {
     return path.join(DEMO_DIR, "index.html");

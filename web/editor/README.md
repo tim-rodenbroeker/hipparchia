@@ -20,8 +20,8 @@ Optional environment variables and flags:
 ## Features
 
 - **In-browser Rust compilation + live reload:** Reuses `web/rustc-in-browser/public/worker.js` (`rustc.wasm` + `riwl_wasm.wasm` + `sysroot.bundle`) and `web/pkg` (`loadSketch` / `WebSketchRunner`, WebGPU with CPU fallback).
-- **Save & auto-compile:** Press `Cmd/Ctrl+S` (or `Cmd/Ctrl+Enter` / `[SAVE]`) to compile immediately, or pause typing (~550 ms) with `[AUTO:ON]` to trigger live reload automatically.
-- **Fault-tolerant preview:** On a compile or runtime error, the last working sketch keeps running uninterrupted while `rustc` diagnostics with `file:line:col` appear in `[3: OUTPUT]` (click to jump) and mark the affected lines in `[1: CODE]` (`[E]` / `[W]`).
-- **Playback:** `[LOOP:ON]` by default, with `[PLAY]`/`[PAUSE]`, `[RESTART]`, `[STEP]`, canvas zoom, and `AUTO`/`CPU` backend selector. Stops the animation loop when paused or backgrounded.
-- **Examples & local persistence:** Starts from `examples.json` generated from the repo's `examples/`; edits are stored locally in `localStorage` with `[RESET]` to restore the original example.
-- **Shortcuts:** `Cmd/Ctrl+S` compile, `Cmd/Ctrl+P` play/pause, `Cmd/Ctrl+L` loop toggle, `Cmd/Ctrl+J` toggle output pane, `Cmd/Ctrl+I` invert dark/light monochrome palette.
+- **Desktop-aligned layout & syntax highlighting:** Monochrome chrome (dark & light via `[THEME:DARK]`/`[THEME:LIGHT]` or `Ctrl/Cmd+I`), nine-color Rust syntax palette toggleable to greyscale styling (`Ctrl/Cmd+Shift+H`), resizable panes, and the desktop status bar.
+- **Files, templates & explorer:** `[OPEN]` local `.rs` files, `[NEW]` starter sketch, `[SAVE]` to persist locally and download `.rs`, `[AUTO:ON]` compile on pause, and a filterable `[EXPLORER]` sidebar (`Ctrl/Cmd+B`, hidden by default) with `MY SKETCHES` (persisted in `localStorage`), `TEMPLATES (5)`, and `EXAMPLES`.
+- **Playback & GIF export:** `[PAUSE]`/`[PLAY]`, `[RESTART]`, `[STEP]`, `[LOOP:ON]`, and `[EXPORT GIF]` (`Ctrl/Cmd+E` / `Alt+E`) using the runtime's `GifRecorder`, downloading the `.gif` and opening the 128 KB budget preview overlay.
+- **Output pane:** `[PROBLEMS (n)]` and `[RAW]` tabs (including `[SKETCH PRINTLN]` output) with clickable diagnostic jumps (`F8` / `Shift+F8`) and fault-tolerant live reload.
+- **Help overlay:** Press `F1` or `Ctrl/Cmd+/` (or click `[HELP:F1]`) to view all keyboard shortcuts, including browser-safe alternatives where browsers reserve keys (`Alt+N`, `Alt+O`, `Alt+R`, `Alt+1..4`).

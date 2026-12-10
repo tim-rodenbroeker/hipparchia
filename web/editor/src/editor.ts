@@ -10,12 +10,43 @@ import {
   parseRustcDiagnostics,
   type CompilerDiagnostic,
 } from "./diagnostics.js";
+import { renderHighlightedCodeHtml } from "./syntax.js";
+import {
+  BUNDLED_TEMPLATES,
+  DEFAULT_SKETCH_SOURCE,
+  type StarterTemplate,
+} from "./templates.js";
 
 interface ExampleEntry {
   id: string;
   label: string;
   filename: string;
   source: string;
+}
+
+interface UserSketchEntry {
+  id: string;
+  filename: string;
+  source: string;
+}
+
+type ActiveDocument =
+  | { kind: "example"; example: ExampleEntry }
+  | { kind: "user"; sketch: UserSketchEntry };
+
+type FocusedPane = "explorer" | "code" | "render" | "output";
+type OutputTab = "problems" | "raw";
+type SyntaxMode = "color" | "mono";
+
+interface ExportedGifPreview {
+  url: string;
+  bytes: Uint8Array;
+  filename: string;
+  fileSize: number;
+  width: number;
+  height: number;
+  fps: number;
+  frames: number;
 }
 
 interface WorkerProgressMsg {
@@ -71,72 +102,147 @@ type WorkerMsg =
 
 const STORAGE_PREFIX = "hipparchia.web.editor.v1";
 const AUTO_COMPILE_DEBOUNCE_MS = 550;
-const LINE_HEIGHT_PX = 20;
-const MAX_SKETCH_LOGS = 120;
+const LINE_HEIGHT_PX = 17;
+const MAX_SKETCH_LOGS = 200;
+const GIF_BUDGET_BYTES = 128 * 1024;
+const DEFAULT_EXPORT_FPS = 15;
+const DEFAULT_EXPORT_FRAMES = 60;
 
+// Top bar
+const btnOpen = document.getElementById("btn-open") as HTMLButtonElement;
+const btnNew = document.getElementById("btn-new") as HTMLButtonElement;
+const btnSave = document.getElementById("btn-save") as HTMLButtonElement;
 const exampleSelect = document.getElementById("example-select") as HTMLSelectElement;
 const btnReset = document.getElementById("btn-reset") as HTMLButtonElement;
-const btnCompile = document.getElementById("btn-compile") as HTMLButtonElement;
+const btnExplorer = document.getElementById("btn-explorer") as HTMLButtonElement;
 const btnAuto = document.getElementById("btn-auto") as HTMLButtonElement;
 const btnOutput = document.getElementById("btn-output") as HTMLButtonElement;
 const btnTheme = document.getElementById("btn-theme") as HTMLButtonElement;
+const btnHelp = document.getElementById("btn-help") as HTMLButtonElement;
+const fileOpenInput = document.getElementById("file-open-input") as HTMLInputElement;
 
+// Panes & splitters
+const mainSplit = document.getElementById("main-split") as HTMLElement;
+const paneExplorer = document.getElementById("pane-explorer") as HTMLElement;
+const splitExplorerCode = document.getElementById("split-explorer-code") as HTMLElement;
 const paneCode = document.getElementById("pane-code") as HTMLElement;
+const splitCodeRender = document.getElementById("split-code-render") as HTMLElement;
 const paneRender = document.getElementById("pane-render") as HTMLElement;
+const splitOutput = document.getElementById("split-output") as HTMLElement;
 const paneOutput = document.getElementById("pane-output") as HTMLElement;
 
-const codePaneTitle = document.getElementById("code-pane-title") as HTMLElement;
+// Explorer
+const explorerFilterInput = document.getElementById("explorer-filter") as HTMLInputElement;
+const btnExplorerNew = document.getElementById("btn-explorer-new") as HTMLButtonElement;
+const btnExplorerOpen = document.getElementById("btn-explorer-open") as HTMLButtonElement;
+const explorerTreeEl = document.getElementById("explorer-tree") as HTMLElement;
+
+// Code editor
 const codeGutter = document.getElementById("code-gutter") as HTMLElement;
-const codeHighlights = document.getElementById("code-highlights") as HTMLElement;
+const codeSyntax = document.getElementById("code-syntax") as HTMLElement;
+const codeSyntaxInner = document.getElementById("code-syntax-inner") as HTMLElement;
 const codeEl = document.getElementById("code") as HTMLTextAreaElement;
 
-const renderPaneMeta = document.getElementById("render-pane-meta") as HTMLElement;
+// Render pane
 const btnPlay = document.getElementById("btn-play") as HTMLButtonElement;
 const btnRestart = document.getElementById("btn-restart") as HTMLButtonElement;
 const btnStep = document.getElementById("btn-step") as HTMLButtonElement;
 const btnLoop = document.getElementById("btn-loop") as HTMLButtonElement;
+const btnExportGif = document.getElementById("btn-export-gif") as HTMLButtonElement;
+const gifExportStatus = document.getElementById("gif-export-status") as HTMLElement;
+const gifFixedInfo = document.getElementById("gif-fixed-info") as HTMLElement;
+const gifCustomControls = document.getElementById("gif-custom-controls") as HTMLElement;
+const inputGifFps = document.getElementById("input-gif-fps") as HTMLInputElement;
+const inputGifFrames = document.getElementById("input-gif-frames") as HTMLInputElement;
+const btnGifPill = document.getElementById("btn-gif-pill") as HTMLButtonElement;
 const selectZoom = document.getElementById("select-zoom") as HTMLSelectElement;
 const selectBackend = document.getElementById("select-backend") as HTMLSelectElement;
+const renderBody = document.getElementById("render-body") as HTMLElement;
 const canvas = document.getElementById("hipparchia-canvas") as HTMLCanvasElement;
 const ctx2d = canvas.getContext("2d")!;
 const renderOverlay = document.getElementById("render-overlay") as HTMLElement;
 const renderNotice = document.getElementById("render-notice") as HTMLElement;
 
-const outputSummary = document.getElementById("output-summary") as HTMLElement;
-const btnClearOutput = document.getElementById("btn-clear-output") as HTMLButtonElement;
+// Output pane
+const outputToolbar = document.getElementById("output-toolbar") as HTMLElement;
+const tabProblems = document.getElementById("tab-problems") as HTMLButtonElement;
+const tabRaw = document.getElementById("tab-raw") as HTMLButtonElement;
+const outputToolchainEl = document.getElementById("output-toolchain") as HTMLElement;
+const outputScrollEl = document.getElementById("output-scroll") as HTMLElement;
+const outputProblemsView = document.getElementById("output-problems-view") as HTMLElement;
+const outputRawView = document.getElementById("output-raw-view") as HTMLElement;
+const problemsRuntimeErr = document.getElementById("problems-runtime-err") as HTMLElement;
+const problemsGifErr = document.getElementById("problems-gif-err") as HTMLElement;
+const problemsEmpty = document.getElementById("problems-empty") as HTMLElement;
 const diagListEl = document.getElementById("diag-list") as HTMLUListElement;
+const btnClearOutput = document.getElementById("btn-clear-output") as HTMLButtonElement;
 const outputRawEl = document.getElementById("output-raw") as HTMLPreElement;
 
-const statusBuild = document.getElementById("status-build") as HTMLElement;
-const statusPlayback = document.getElementById("status-playback") as HTMLElement;
-const statusCursor = document.getElementById("status-cursor") as HTMLElement;
-const statusFrame = document.getElementById("status-frame") as HTMLElement;
-const statusCanvas = document.getElementById("status-canvas") as HTMLElement;
-const statusBackend = document.getElementById("status-backend") as HTMLElement;
+// Status bar
+const statusLeft = document.getElementById("status-left") as HTMLElement;
+const statusRight = document.getElementById("status-right") as HTMLElement;
+const btnStatusHelp = document.getElementById("btn-status-help") as HTMLButtonElement;
 
+// Modals
+const helpBackdrop = document.getElementById("help-backdrop") as HTMLElement;
+const btnHelpClose = document.getElementById("btn-help-close") as HTMLButtonElement;
+const helpBody = document.getElementById("help-body") as HTMLElement;
+
+const gifBackdrop = document.getElementById("gif-backdrop") as HTMLElement;
+const btnGifClose = document.getElementById("btn-gif-close") as HTMLButtonElement;
+const gifSizeLabel = document.getElementById("gif-size-label") as HTMLElement;
+const gifBudgetFill = document.getElementById("gif-budget-fill") as HTMLElement;
+const gifMetaLine = document.getElementById("gif-meta-line") as HTMLElement;
+const gifFilenameLine = document.getElementById("gif-filename-line") as HTMLElement;
+const gifPreviewImg = document.getElementById("gif-preview-img") as HTMLImageElement;
+const btnGifDownload = document.getElementById("btn-gif-download") as HTMLButtonElement;
+const gifFrameSummary = document.getElementById("gif-frame-summary") as HTMLElement;
+
+// Editor state
 let worker: Worker | null = null;
 let toolchainReady = false;
+let rustcVersion = "1.96.0-dev";
 let compiling = false;
 let pendingCompile = false;
 let nextJobId = 1;
 let activeJobId = 0;
 let autoCompile = true;
 let debounceTimer: number | null = null;
+
+let focusedPane: FocusedPane = "code";
+let explorerOpen = false;
 let outputOpen = true;
+let outputTab: OutputTab = "problems";
+let selectedDiagIdx = 0;
+let helpOpen = false;
+let gifPreviewOpen = false;
+let syntaxMode: SyntaxMode = "color";
 
 let examples: ExampleEntry[] = [];
-let activeExample: ExampleEntry | null = null;
+let userSketches: UserSketchEntry[] = [];
+let activeDoc: ActiveDocument | null = null;
+
+// Explorer tree state
+let explorerMyOpen = true;
+let explorerTemplatesOpen = true;
+let explorerExamplesOpen = true;
+let explorerCursor = 0;
+
 let lastSubmittedSource: string | null = null;
 let lastGoodWasmBytes: Uint8Array | null = null;
 let lastGoodCompileMs = 0;
 let lastCompileOk: boolean | null = null;
 let lastCompileStatusText = "LOADING TOOLCHAIN...";
+let buildStatusDetail = "Initializing in-browser Rust compiler worker...";
+let lastRawCompilerOutput = "";
 let currentDiagnostics: CompilerDiagnostic[] = [];
 let jumpHighlightLine: number | null = null;
 let runtimeError: string | null = null;
+let gifExportError: string | null = null;
 let sketchLogs: string[] = [];
 let preloadedImages: PreloadedImage[] = [];
 
+// Runner & playback state
 let runner: WebSketchRunner | null = null;
 let lastFrame: RenderedFrame | null = null;
 let playing = true;
@@ -147,6 +253,15 @@ let accumulatorMs = 0;
 let stepInFlight = false;
 let pointerDown = false;
 let swapGeneration = 0;
+let frameTimestamps: number[] = [];
+
+// GIF export state
+let exportFps = DEFAULT_EXPORT_FPS;
+let exportFrames = DEFAULT_EXPORT_FRAMES;
+let gifExporting = false;
+let gifPreview: ExportedGifPreview | null = null;
+
+let compileWaiters: Array<() => void> = [];
 
 function fmtBytes(n: number): string {
   if (n >= 1e6) return `${(n / 1e6).toFixed(1)} MB`;
@@ -154,8 +269,16 @@ function fmtBytes(n: number): string {
   return `${n} B`;
 }
 
-function fmtMs(ms: number): string {
-  return `${Math.round(ms)}ms`;
+function fmtKb(bytes: number): string {
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+function fmtSecs(ms: number): string {
+  return `${(ms / 1000).toFixed(2)}s`;
+}
+
+function isWithinGifBudget(bytes: number): boolean {
+  return bytes <= GIF_BUDGET_BYTES;
 }
 
 function storageGet(key: string): string | null {
@@ -182,31 +305,72 @@ function storageRemove(key: string): void {
   }
 }
 
-function setFocusedPane(which: "code" | "render" | "output"): void {
-  paneCode.classList.toggle("is-focused", which === "code");
-  paneRender.classList.toggle("is-focused", which === "render");
-  paneOutput.classList.toggle("is-focused", which === "output");
+function loadUserSketches(): void {
+  const raw = storageGet("userSketches");
+  if (!raw) {
+    userSketches = [];
+    return;
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      userSketches = parsed.filter(
+        (item): item is UserSketchEntry =>
+          typeof item === "object" &&
+          item !== null &&
+          typeof (item as UserSketchEntry).id === "string" &&
+          typeof (item as UserSketchEntry).filename === "string" &&
+          typeof (item as UserSketchEntry).source === "string",
+      );
+    }
+  } catch {
+    userSketches = [];
+  }
 }
 
-function applyTheme(theme: "dark" | "light"): void {
-  document.documentElement.dataset.theme = theme;
-  storageSet("theme", theme);
+function saveUserSketches(): void {
+  storageSet("userSketches", JSON.stringify(userSketches));
 }
 
-function toggleTheme(): void {
-  const cur = document.documentElement.dataset.theme === "light" ? "light" : "dark";
-  applyTheme(cur === "dark" ? "light" : "dark");
+function sanitizeStem(raw: string): string {
+  const trimmed = raw.trim().replace(/\.rs$/i, "");
+  let out = "";
+  for (const ch of trimmed) {
+    if (/[a-zA-Z0-9_-]/.test(ch)) {
+      out += ch;
+    } else if (/\s/.test(ch) && !out.endsWith("_")) {
+      out += "_";
+    }
+  }
+  return out || "sketch";
 }
 
-function setOutputOpen(open: boolean): void {
-  outputOpen = open;
-  paneOutput.classList.toggle("is-hidden", !open);
-  updateTopBarButtons();
+function nextAvailableFilename(baseStem: string): string {
+  const stem = sanitizeStem(baseStem);
+  const existing = new Set(userSketches.map((s) => s.filename.toLowerCase()));
+  const first = `${stem}.rs`;
+  if (!existing.has(first.toLowerCase())) return first;
+  let idx = 2;
+  while (existing.has(`${stem}_${idx}.rs`.toLowerCase())) {
+    idx += 1;
+  }
+  return `${stem}_${idx}.rs`;
+}
+
+function currentFilename(): string {
+  if (!activeDoc) return "untitled.rs";
+  return activeDoc.kind === "example"
+    ? activeDoc.example.filename
+    : activeDoc.sketch.filename;
+}
+
+function currentSketchStem(): string {
+  return currentFilename().replace(/\.rs$/i, "") || "sketch";
 }
 
 function isSourceModifiedFromExample(): boolean {
-  if (!activeExample) return false;
-  return codeEl.value !== activeExample.source;
+  if (!activeDoc || activeDoc.kind !== "example") return false;
+  return codeEl.value !== activeDoc.example.source;
 }
 
 function isSourceDirtySinceCompile(): boolean {
@@ -214,51 +378,217 @@ function isSourceDirtySinceCompile(): boolean {
   return codeEl.value !== lastSubmittedSource;
 }
 
+function setFocusedPane(which: FocusedPane): void {
+  focusedPane = which;
+  paneExplorer.classList.toggle("is-focused", which === "explorer");
+  paneCode.classList.toggle("is-focused", which === "code");
+  paneRender.classList.toggle("is-focused", which === "render");
+  paneOutput.classList.toggle("is-focused", which === "output");
+  if (which === "explorer") {
+    renderExplorerTree();
+  }
+  if (which === "output") {
+    renderDiagnosticsList();
+  }
+}
+
+function applyTheme(theme: "dark" | "light"): void {
+  document.documentElement.dataset.theme = theme;
+  storageSet("theme", theme);
+  updateTopBarButtons();
+}
+
+function currentTheme(): "dark" | "light" {
+  return document.documentElement.dataset.theme === "light" ? "light" : "dark";
+}
+
+function toggleTheme(): void {
+  applyTheme(currentTheme() === "dark" ? "light" : "dark");
+}
+
+function applySyntaxMode(mode: SyntaxMode): void {
+  syntaxMode = mode;
+  document.documentElement.dataset.syntax = mode;
+  storageSet("syntaxMode", mode);
+}
+
+function toggleSyntaxMode(): void {
+  applySyntaxMode(syntaxMode === "color" ? "mono" : "color");
+}
+
+function setExplorerOpen(open: boolean): void {
+  explorerOpen = open;
+  paneExplorer.classList.toggle("is-hidden", !open);
+  splitExplorerCode.classList.toggle("is-hidden", !open);
+  updateTopBarButtons();
+  if (open) {
+    renderExplorerTree();
+  }
+  applyCanvasSize();
+}
+
+function setOutputOpen(open: boolean): void {
+  outputOpen = open;
+  paneOutput.classList.toggle("is-hidden", !open);
+  splitOutput.classList.toggle("is-hidden", !open);
+  updateTopBarButtons();
+  applyCanvasSize();
+}
+
+function setOutputTab(tab: OutputTab): void {
+  outputTab = tab;
+  outputProblemsView.hidden = tab !== "problems";
+  outputRawView.hidden = tab !== "raw";
+  updateOutputToolbar();
+  if (tab === "raw") {
+    outputScrollEl.scrollTop = outputScrollEl.scrollHeight;
+  }
+}
+
+function setHelpOpen(open: boolean): void {
+  helpOpen = open;
+  helpBackdrop.hidden = !open;
+  updateTopBarButtons();
+}
+
+function setGifPreviewOpen(open: boolean): void {
+  gifPreviewOpen = open && gifPreview !== null;
+  gifBackdrop.hidden = !gifPreviewOpen;
+}
+
 function updateTopBarButtons(): void {
   const dirty = isSourceDirtySinceCompile();
-  btnCompile.disabled = !toolchainReady;
-  btnCompile.textContent = compiling ? "[COMPILING]" : dirty ? "[SAVE*]" : "[SAVE]";
-  btnCompile.classList.toggle("is-dirty", dirty && !compiling);
+  btnSave.disabled = !toolchainReady;
+  btnSave.textContent = compiling ? "[COMPILING]" : dirty ? "[SAVE*]" : "[SAVE]";
 
+  btnReset.hidden = !isSourceModifiedFromExample();
+  btnExplorer.textContent = explorerOpen ? "[EXPLORER*]" : "[EXPLORER]";
   btnAuto.textContent = autoCompile ? "[AUTO:ON]" : "[AUTO:OFF]";
 
-  const hasErr = lastCompileOk === false || runtimeError !== null;
-  btnOutput.textContent = hasErr ? "[OUTPUT*]" : "[OUTPUT]";
-  btnOutput.classList.toggle("is-alert", hasErr);
-
-  const fname = activeExample ? activeExample.filename : "sketch.rs";
-  const modMark = isSourceModifiedFromExample() ? "*" : "";
-  codePaneTitle.textContent = `[1: CODE -- ${fname}${modMark}]`;
+  btnOutput.textContent = outputOpen ? "[OUTPUT*]" : "[OUTPUT]";
+  btnTheme.textContent = currentTheme() === "dark" ? "[THEME:DARK]" : "[THEME:LIGHT]";
+  btnHelp.textContent = helpOpen ? "[HELP*]" : "[HELP:F1]";
 }
 
-function updateCursorReadout(): void {
+function rebuildQuickSelect(): void {
+  exampleSelect.replaceChildren();
+
+  if (userSketches.length > 0) {
+    const userGroup = document.createElement("optgroup");
+    userGroup.label = "MY SKETCHES";
+    for (const sk of userSketches) {
+      const opt = document.createElement("option");
+      opt.value = `user:${sk.id}`;
+      opt.textContent = sk.filename;
+      userGroup.appendChild(opt);
+    }
+    exampleSelect.appendChild(userGroup);
+  }
+
+  const exGroup = document.createElement("optgroup");
+  exGroup.label = "EXAMPLES";
+  for (const ex of examples) {
+    const opt = document.createElement("option");
+    opt.value = `example:${ex.id}`;
+    opt.textContent = ex.filename;
+    exGroup.appendChild(opt);
+  }
+  exampleSelect.appendChild(exGroup);
+
+  if (activeDoc) {
+    exampleSelect.value =
+      activeDoc.kind === "example"
+        ? `example:${activeDoc.example.id}`
+        : `user:${activeDoc.sketch.id}`;
+  }
+}
+
+function updateStatusBar(): void {
+  const dirtyMark = isSourceDirtySinceCompile() ? " [+]" : "";
+  const fname = `${currentFilename()}${dirtyMark}`;
+
+  let buildPart: string;
+  if (!toolchainReady) {
+    buildPart = lastCompileStatusText;
+  } else if (runtimeError) {
+    buildPart = "RUNTIME ERR";
+  } else if (gifExporting) {
+    buildPart = "EXPORTING GIF...";
+  } else {
+    buildPart = lastCompileStatusText;
+  }
+
+  statusLeft.textContent = `HIPPARCHIA | ${fname} | ${buildPart}`;
+
   const pos = offsetToLineCol(codeEl.value, codeEl.selectionStart ?? 0);
-  statusCursor.textContent = `LN ${pos.line} COL ${pos.col}`;
+  const loopText = loopPlayback ? "LOOP:ON" : "LOOP:OFF";
+
+  let playbackPart: string;
+  if (runner) {
+    const fc = runner.frameCount;
+    const tfps = runner.targetFps;
+    const framePart =
+      runner.duration !== undefined ? `F:${fc}/${runner.duration}` : `F:${fc}`;
+    const active = playing && !document.hidden;
+    const stateTag = !playing ? "PAUSED" : document.hidden ? "IDLE" : "PLAY";
+    const fpsPart = active
+      ? `${measuredFps().toFixed(1)}/${tfps}fps`
+      : `0.0/${tfps}fps`;
+    const zoomVal = effectiveZoomFactor();
+    playbackPart = `${stateTag} ${framePart} ${fpsPart} ${runner.width}x${runner.height}@${zoomVal.toFixed(1)}x`;
+  } else {
+    playbackPart = "NO SKETCH";
+  }
+
+  statusRight.textContent = `${playbackPart} | ${loopText} | Ln ${pos.line}, Col ${pos.col} |`;
 }
 
-function updateCodeDecorations(): void {
-  const lines = codeEl.value.split("\n");
+function recordFrameTimestamp(nowMs: number): void {
+  frameTimestamps.push(nowMs);
+  const cutoff = nowMs - 1000;
+  while (frameTimestamps.length > 0 && frameTimestamps[0] < cutoff) {
+    frameTimestamps.shift();
+  }
+}
+
+function measuredFps(): number {
+  const len = frameTimestamps.length;
+  if (len < 2) return 0;
+  const spanSec = (frameTimestamps[len - 1] - frameTimestamps[0]) / 1000;
+  if (spanSec <= 1e-6) return 0;
+  return (len - 1) / spanSec;
+}
+
+function updateCodeView(): void {
+  const text = codeEl.value;
+  const lines = text.split("\n");
   const lineCount = Math.max(1, lines.length);
 
-  // Map 1-based line number -> highest severity + combined messages
+  // Match desktop gutter sizing: space for E/W tag + right-aligned line digits
+  const digits = Math.max(2, String(lineCount).length);
+  const gutterWidth = Math.max(58, 26 + digits * 8 + 10);
+  codeGutter.style.flexBasis = `${gutterWidth}px`;
+
+  // Map 1-based line number -> highest severity + hover diagnostic summary
   const lineDiag = new Map<
     number,
     { severity: "error" | "warning"; messages: string[] }
   >();
   for (const d of currentDiagnostics) {
     const existing = lineDiag.get(d.line);
-    const label = `${d.code ? `[${d.code}] ` : ""}${d.message} (${d.line}:${d.col})`;
+    const prefix = d.severity === "error" ? "[ERR]" : "[WRN]";
+    const detail =
+      d.label && d.label !== d.message ? `${d.message} -- ${d.label}` : d.message;
+    const summary = `${prefix} ${d.code ? `[${d.code}] ` : ""}${detail} (${d.line}:${d.col})`;
     if (!existing) {
-      lineDiag.set(d.line, { severity: d.severity, messages: [label] });
+      lineDiag.set(d.line, { severity: d.severity, messages: [summary] });
     } else {
       if (d.severity === "error") existing.severity = "error";
-      existing.messages.push(label);
+      existing.messages.push(summary);
     }
   }
 
   const gutterFrag = document.createDocumentFragment();
-  const hlFrag = document.createDocumentFragment();
-
   for (let ln = 1; ln <= lineCount; ln++) {
     const info = lineDiag.get(ln);
     const isJump = jumpHighlightLine === ln;
@@ -267,37 +597,24 @@ function updateCodeDecorations(): void {
     gRow.className = "gutter-row";
     if (info?.severity === "error") gRow.classList.add("is-error");
     else if (info?.severity === "warning") gRow.classList.add("is-warning");
-    if (isJump) gRow.classList.add("is-jump");
+    else if (isJump) gRow.classList.add("is-jump");
     if (info) gRow.title = info.messages.join("\n");
 
-    const badge = document.createElement("span");
-    badge.className = "gutter-badge";
-    if (info?.severity === "error") {
-      badge.classList.add("is-error");
-      badge.textContent = "[E]";
-    } else if (info?.severity === "warning") {
-      badge.classList.add("is-warning");
-      badge.textContent = "[W]";
-    } else {
-      badge.textContent = "   ";
-    }
+    const tag = document.createElement("span");
+    tag.className = "gutter-tag";
+    tag.textContent =
+      info?.severity === "error" ? "E" : info?.severity === "warning" ? "W" : "";
 
     const num = document.createElement("span");
     num.className = "gutter-num";
     num.textContent = String(ln);
 
-    gRow.append(badge, num);
+    gRow.append(tag, num);
+    gRow.addEventListener("click", () => jumpToLineCol(ln, 1));
     gutterFrag.appendChild(gRow);
-
-    const hRow = document.createElement("div");
-    hRow.className = "hl-row";
-    if (info?.severity === "error") hRow.classList.add("is-error");
-    else if (info?.severity === "warning") hRow.classList.add("is-warning");
-    else if (isJump) hRow.classList.add("is-jump");
-    hlFrag.appendChild(hRow);
   }
 
-  // Vim-style `~` tildes on visible empty rows below EOF (matches desktop editor)
+  // Vim-style `~` tildes on empty rows below EOF (right-aligned like desktop)
   const visibleRows = Math.ceil(codeEl.clientHeight / LINE_HEIGHT_PX) + 2;
   const tildeCount = Math.max(0, visibleRows - lineCount);
   for (let i = 0; i < tildeCount; i++) {
@@ -308,13 +625,18 @@ function updateCodeDecorations(): void {
   }
 
   codeGutter.replaceChildren(gutterFrag);
-  codeHighlights.replaceChildren(hlFrag);
+  codeSyntaxInner.innerHTML = renderHighlightedCodeHtml(
+    text,
+    currentDiagnostics,
+    jumpHighlightLine,
+  );
   syncCodeScroll();
 }
 
 function syncCodeScroll(): void {
   codeGutter.scrollTop = codeEl.scrollTop;
-  codeHighlights.scrollTop = codeEl.scrollTop;
+  codeSyntax.scrollTop = codeEl.scrollTop;
+  codeSyntax.scrollLeft = codeEl.scrollLeft;
 }
 
 function jumpToLineCol(line: number, col: number): void {
@@ -329,62 +651,179 @@ function jumpToLineCol(line: number, col: number): void {
     (line - 1) * LINE_HEIGHT_PX - codeEl.clientHeight / 3,
   );
   codeEl.scrollTop = targetScrollTop;
-  updateCodeDecorations();
-  updateCursorReadout();
+  updateCodeView();
+  updateStatusBar();
 }
 
-function renderOutputPane(rawCompilerText: string, hasError: boolean): void {
+function jumpDiagnostic(forward: boolean): void {
+  if (currentDiagnostics.length === 0) return;
+  const len = currentDiagnostics.length;
+  selectedDiagIdx = forward
+    ? (selectedDiagIdx + 1) % len
+    : (selectedDiagIdx + len - 1) % len;
+  const d = currentDiagnostics[selectedDiagIdx];
+  if (d) {
+    jumpToLineCol(d.line, d.col);
+    renderDiagnosticsList();
+  }
+}
+
+function updateOutputToolbar(): void {
+  const count = currentDiagnostics.length;
+  tabProblems.textContent =
+    outputTab === "problems" ? `[PROBLEMS (${count})*]` : `[PROBLEMS (${count})]`;
+  tabRaw.textContent = outputTab === "raw" ? "[RAW*]" : "[RAW]";
+  outputToolchainEl.textContent = `rustc ${rustcVersion}`;
+}
+
+function renderDiagnosticsList(): void {
+  if (currentDiagnostics.length > 0 && selectedDiagIdx >= currentDiagnostics.length) {
+    selectedDiagIdx = currentDiagnostics.length - 1;
+  }
+
+  problemsRuntimeErr.hidden = runtimeError === null;
+  if (runtimeError !== null) {
+    problemsRuntimeErr.textContent = `[RUNTIME] ${runtimeError}`;
+  }
+
+  problemsGifErr.hidden = gifExportError === null;
+  if (gifExportError !== null) {
+    problemsGifErr.textContent = `[GIF] ${gifExportError}`;
+  }
+
   diagListEl.replaceChildren();
-  for (const diag of currentDiagnostics) {
+  if (currentDiagnostics.length === 0) {
+    problemsEmpty.hidden = false;
+    problemsEmpty.textContent = buildStatusDetail;
+    return;
+  }
+
+  problemsEmpty.hidden = true;
+  for (let idx = 0; idx < currentDiagnostics.length; idx++) {
+    const diag = currentDiagnostics[idx];
     const li = document.createElement("li");
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "diag-item";
-    btn.title = `Jump to ${diag.file}:${diag.line}:${diag.col}`;
+    if (focusedPane === "output" && idx === selectedDiagIdx) {
+      btn.classList.add("is-selected");
+    }
+    btn.title = "Click or press Enter to jump to line";
 
-    const tag = document.createElement("span");
-    tag.className = "diag-tag";
-    tag.textContent = diag.severity === "error" ? "[E]" : "[W]";
+    const tag = diag.severity === "error" ? "[ERR]" : "[WRN]";
+    const headline = diag.code ? `[${diag.code}] ${diag.message}` : diag.message;
+    const detail =
+      diag.label && diag.label !== diag.message
+        ? `${headline} -- ${diag.label}`
+        : headline;
+    const lineStr = String(diag.line).padStart(4, " ");
+    const colStr = String(diag.col).padEnd(3, " ");
+    btn.textContent = `${tag} ${lineStr}:${colStr} ${detail}`;
 
-    const loc = document.createElement("span");
-    loc.className = "diag-loc";
-    loc.textContent = `${diag.file}:${diag.line}:${diag.col}`;
-
-    const msg = document.createElement("span");
-    msg.className = "diag-msg";
-    msg.textContent = `${diag.code ? `[${diag.code}] ` : ""}${diag.message}`;
-
-    btn.append(tag, loc, msg);
-    btn.addEventListener("click", () => jumpToLineCol(diag.line, diag.col));
+    btn.addEventListener("click", () => {
+      selectedDiagIdx = idx;
+      jumpToLineCol(diag.line, diag.col);
+    });
     li.appendChild(btn);
     diagListEl.appendChild(li);
   }
+}
+
+function renderOutputPane(): void {
+  updateOutputToolbar();
+  renderDiagnosticsList();
 
   const sections: string[] = [];
   if (runtimeError) {
-    sections.push(`RUNTIME ERROR:\n${runtimeError}`);
+    sections.push(`[RUNTIME ERROR]\n${runtimeError}`);
   }
-  if (rawCompilerText.trim()) {
-    sections.push(rawCompilerText.trim());
-  } else if (lastCompileOk === true && !runtimeError) {
-    sections.push("Build succeeded with no warnings.");
+  if (gifExportError) {
+    sections.push(`[GIF EXPORT ERROR]\n${gifExportError}`);
   }
   if (sketchLogs.length > 0) {
-    sections.push(
-      `--- SKETCH STDOUT ---\n${sketchLogs.join("\n")}`,
-    );
+    sections.push(`[SKETCH PRINTLN]\n${sketchLogs.join("\n")}`);
+  }
+  if (lastRawCompilerOutput.trim().length > 0) {
+    sections.push(lastRawCompilerOutput.trim());
+  } else {
+    sections.push(buildStatusDetail);
   }
 
   outputRawEl.textContent = sections.join("\n\n");
-  outputRawEl.classList.toggle("has-error", hasError || runtimeError !== null);
+  if (outputTab === "raw") {
+    outputScrollEl.scrollTop = outputScrollEl.scrollHeight;
+  }
 }
 
-function applyZoom(): void {
-  const factor = Number(selectZoom.value) || 4;
+function effectiveZoomFactor(): number {
+  if (selectZoom.value !== "auto") {
+    const manual = Number(selectZoom.value);
+    if (Number.isFinite(manual) && manual > 0) return manual;
+  }
+  return runner ? Math.max(0.25, runner.zoom) : 4.0;
+}
+
+function fitPreservingAspect(
+  desiredW: number,
+  desiredH: number,
+  boundsW: number,
+  boundsH: number,
+): [number, number] {
+  if (desiredW <= 0 || desiredH <= 0 || boundsW <= 0 || boundsH <= 0) {
+    return [Math.max(1, desiredW), Math.max(1, desiredH)];
+  }
+  const scale = Math.min(boundsW / desiredW, boundsH / desiredH, 1.0);
+  return [Math.max(1, Math.round(desiredW * scale)), Math.max(1, Math.round(desiredH * scale))];
+}
+
+function applyCanvasSize(): void {
   const w = runner ? runner.width : 128;
   const h = runner ? runner.height : 128;
-  canvas.style.width = `${w * factor}px`;
-  canvas.style.height = `${h * factor}px`;
+  const zoom = effectiveZoomFactor();
+  const desiredW = w * zoom;
+  const desiredH = h * zoom;
+  const availW = Math.max(64, renderBody.clientWidth - 24);
+  const availH = Math.max(64, renderBody.clientHeight - 24);
+  const [displayW, displayH] = fitPreservingAspect(desiredW, desiredH, availW, availH);
+  canvas.style.width = `${displayW}px`;
+  canvas.style.height = `${displayH}px`;
+}
+
+function updateGifToolbarControls(): void {
+  const active = runner;
+  const hasRunner = active !== null;
+  btnExportGif.hidden = gifExporting;
+  btnExportGif.disabled = !hasRunner || gifExporting;
+  gifExportStatus.hidden = !gifExporting;
+
+  if (!active || gifExporting) {
+    gifFixedInfo.hidden = true;
+    gifCustomControls.hidden = true;
+  } else if (active.gifConfig) {
+    const cfg = active.gifConfig;
+    const effFrames =
+      active.duration !== undefined && active.duration < cfg.frames
+        ? active.duration
+        : cfg.frames;
+    gifFixedInfo.hidden = false;
+    gifFixedInfo.textContent = `${cfg.fps}fps/${effFrames}f`;
+    gifCustomControls.hidden = true;
+  } else {
+    gifFixedInfo.hidden = true;
+    gifCustomControls.hidden = false;
+    inputGifFps.value = String(exportFps);
+    inputGifFrames.value = String(exportFrames);
+  }
+
+  if (gifPreview) {
+    const under = isWithinGifBudget(gifPreview.fileSize);
+    btnGifPill.hidden = false;
+    btnGifPill.textContent = `[GIF ${fmtKb(gifPreview.fileSize)}/128KB]`;
+    btnGifPill.classList.toggle("is-gif-ok", under);
+    btnGifPill.classList.toggle("is-gif-over", !under);
+  } else {
+    btnGifPill.hidden = true;
+  }
 }
 
 function updatePlaybackHud(): void {
@@ -394,35 +833,8 @@ function updatePlaybackHud(): void {
   btnStep.disabled = !hasRunner || playing;
   btnPlay.textContent = playing ? "[PAUSE]" : "[PLAY]";
   btnLoop.textContent = loopPlayback ? "[LOOP:ON]" : "[LOOP:OFF]";
-
-  const loopText = loopPlayback ? "LOOP:ON" : "LOOP:OFF";
-  if (!runner) {
-    renderPaneMeta.textContent = "128x128 | IDLE";
-    statusPlayback.textContent = `IDLE ${loopText}`;
-    statusFrame.textContent = "FRAME 0";
-    statusCanvas.textContent = "128x128";
-    statusBackend.textContent = "---";
-    return;
-  }
-
-  const backendUpper = runner.backendName.toUpperCase();
-  const durPart = runner.duration !== undefined ? `/${runner.duration}` : "";
-  const stateLabel =
-    !playing && runner.shouldExit && !loopPlayback
-      ? "DONE"
-      : playing
-        ? "PLAY"
-        : "PAUSED";
-
-  renderPaneMeta.textContent = `${runner.width}x${runner.height} | ${backendUpper} | ${runner.targetFps} FPS`;
-  statusPlayback.textContent = `${stateLabel} ${loopText}`;
-  statusFrame.textContent = `FRAME ${runner.frameCount}${durPart}`;
-  statusCanvas.textContent = `${runner.width}x${runner.height}`;
-  statusBackend.textContent = backendUpper;
-}
-
-function updateStatusBarBuild(): void {
-  statusBuild.textContent = lastCompileStatusText;
+  updateGifToolbarControls();
+  updateStatusBar();
 }
 
 function presentFrame(frame: RenderedFrame): void {
@@ -430,7 +842,7 @@ function presentFrame(frame: RenderedFrame): void {
   if (canvas.width !== frame.width || canvas.height !== frame.height) {
     canvas.width = frame.width;
     canvas.height = frame.height;
-    applyZoom();
+    applyCanvasSize();
   }
   const copy = new Uint8ClampedArray(frame.rgba.length);
   copy.set(frame.rgba);
@@ -462,20 +874,21 @@ async function stepOnce(): Promise<void> {
       }
     }
 
-    // Re-check in case a hot-reload swapped the runner while awaiting restart.
     if (runner !== active) return;
 
     const frame = await active.step();
     if (runner !== active) return;
 
+    recordFrameTimestamp(performance.now());
     presentFrame(frame);
+
     const logs = active.takeLogs();
     if (logs.length > 0) {
       for (const line of logs) {
         sketchLogs.push(line);
         if (sketchLogs.length > MAX_SKETCH_LOGS) sketchLogs.shift();
       }
-      renderOutputPane(lastRawCompilerOutput, lastCompileOk === false);
+      renderOutputPane();
     }
 
     if (active.shouldExit && !loopPlayback) {
@@ -488,7 +901,8 @@ async function stepOnce(): Promise<void> {
     stopLoop();
     runtimeError = String(err);
     setOutputOpen(true);
-    renderOutputPane(lastRawCompilerOutput, true);
+    setOutputTab("raw");
+    renderOutputPane();
     updateTopBarButtons();
     updatePlaybackHud();
   } finally {
@@ -536,7 +950,6 @@ async function swapRunningSketch(wasmBytes: Uint8Array): Promise<void> {
     images: preloadedImages,
   });
 
-  // If another hot-reload superseded this load while awaiting WebGPU init, drop it.
   if (gen !== swapGeneration) {
     candidate.dispose();
     return;
@@ -560,13 +973,18 @@ async function swapRunningSketch(wasmBytes: Uint8Array): Promise<void> {
   runner = candidate;
   lastGoodWasmBytes = wasmBytes;
   runtimeError = null;
+  frameTimestamps = [performance.now()];
   sketchLogs = [...candidate.takeLogs()];
+
+  if (!candidate.gifConfig) {
+    exportFrames = Math.max(1, candidate.duration ?? DEFAULT_EXPORT_FRAMES);
+  }
 
   if (prev) {
     prev.dispose();
   }
 
-  applyZoom();
+  applyCanvasSize();
   presentFrame(firstFrame);
   renderNotice.hidden = true;
   renderNotice.textContent = "";
@@ -581,9 +999,6 @@ async function swapRunningSketch(wasmBytes: Uint8Array): Promise<void> {
     startLoop();
   }
 }
-
-let lastRawCompilerOutput = "";
-let compileWaiters: Array<() => void> = [];
 
 function resolveCompileWaiters(): void {
   if (compiling || pendingCompile) return;
@@ -616,15 +1031,16 @@ function requestCompile(): void {
   }
 
   const source = codeEl.value;
-  const filename = activeExample ? activeExample.filename : "sketch.rs";
+  const filename = currentFilename();
   compiling = true;
   pendingCompile = false;
   lastSubmittedSource = source;
   activeJobId = nextJobId++;
-  lastCompileStatusText = "COMPILING...";
-  outputSummary.textContent = `COMPILING ${filename}...`;
-  updateStatusBarBuild();
+  lastCompileStatusText = "BUILDING...";
+  buildStatusDetail = "Compiling sketch to wasm32-unknown-unknown...";
+  updateStatusBar();
   updateTopBarButtons();
+  renderOutputPane();
 
   worker.postMessage({
     type: "compile",
@@ -637,59 +1053,60 @@ function requestCompile(): void {
 async function handleCompileResult(msg: WorkerResultMsg): Promise<void> {
   compiling = false;
 
-  // Discard stale compile if a newer edit is already queued.
   const isStale = msg.id !== activeJobId;
   const rawDiag = [msg.stderr, msg.stdout].filter(Boolean).join("\n").trim();
 
   if (!isStale) {
     lastRawCompilerOutput = rawDiag;
     currentDiagnostics = parseRustcDiagnostics(msg.stderr || "");
+    selectedDiagIdx = 0;
     jumpHighlightLine = null;
 
     if (msg.ok && msg.wasmBytes) {
       lastCompileOk = true;
       lastGoodCompileMs = msg.totalMs;
-      const warnCount = currentDiagnostics.filter((d) => d.severity === "warning").length;
-      const warnSuffix = warnCount > 0 ? ` (${warnCount}W)` : "";
-      const sizeStr = msg.wasmSize ? fmtBytes(msg.wasmSize) : "";
+      buildStatusDetail = "No errors or warnings.";
 
       try {
         await swapRunningSketch(msg.wasmBytes);
-        lastCompileStatusText = `READY ${fmtMs(msg.totalMs)}${warnSuffix}`;
-        outputSummary.textContent = `OK ${fmtMs(msg.totalMs)} (rustc ${fmtMs(msg.compileMs)} + link ${fmtMs(msg.linkMs)}) | ${sizeStr}`;
-        renderOutputPane(rawDiag, false);
+        lastCompileStatusText = `READY ${fmtSecs(msg.totalMs)}`;
+        renderOutputPane();
       } catch (err) {
         runtimeError = String(err);
-        lastCompileStatusText = "RUNTIME ERR -- PREV RUNNING";
-        outputSummary.textContent = `RUNTIME ERROR (${fmtMs(msg.totalMs)})`;
+        lastCompileStatusText = "RUNTIME ERR";
         if (runner) {
           renderNotice.hidden = false;
           renderNotice.textContent = "RUNTIME ERROR -- PREVIOUS SKETCH RUNNING";
         }
         setOutputOpen(true);
-        renderOutputPane(rawDiag, true);
+        setOutputTab("raw");
+        renderOutputPane();
       }
     } else {
       lastCompileOk = false;
       const errCount = currentDiagnostics.filter((d) => d.severity === "error").length;
-      const countLabel = errCount > 0 ? `${errCount} ERR` : "BUILD ERR";
-      const prevSuffix = runner ? " -- PREV RUNNING" : "";
-      lastCompileStatusText = `${countLabel} (${fmtMs(msg.totalMs)})${prevSuffix}`;
-      outputSummary.textContent = `${countLabel} IN ${fmtMs(msg.totalMs)}${runner ? " | LAST GOOD SKETCH RUNNING" : ""}`;
+      const summary =
+        errCount > 0
+          ? `${errCount} compile error${errCount === 1 ? "" : "s"}.`
+          : "Compilation failed.";
+      buildStatusDetail = summary;
+      lastCompileStatusText = runner
+        ? `ERR ${fmtSecs(msg.totalMs)} (PREV RUNNING)`
+        : `ERR ${fmtSecs(msg.totalMs)}`;
 
       if (runner) {
         renderNotice.hidden = false;
         renderNotice.textContent = "COMPILE ERROR -- PREVIOUS SKETCH RUNNING";
       } else {
         renderOverlay.hidden = false;
-        renderOverlay.textContent = "COMPILE ERROR\nFIX DIAGNOSTICS IN [3: OUTPUT]";
+        renderOverlay.textContent = "COMPILE ERROR\nCHECK [OUTPUT] BELOW";
       }
       setOutputOpen(true);
-      renderOutputPane(rawDiag || "Compilation failed with no diagnostic output.", true);
+      setOutputTab(currentDiagnostics.length > 0 ? "problems" : "raw");
+      renderOutputPane();
     }
 
-    updateCodeDecorations();
-    updateStatusBarBuild();
+    updateCodeView();
     updateTopBarButtons();
     updatePlaybackHud();
   }
@@ -713,25 +1130,27 @@ function onWorkerMessage(ev: MessageEvent<WorkerMsg>): void {
         ? `LOADING TOOLCHAIN ${pct}% (${fmtBytes(msg.received)} / ${fmtBytes(msg.total)})`
         : msg.phase.toUpperCase();
     lastCompileStatusText = progressText;
-    outputSummary.textContent = progressText;
+    buildStatusDetail = progressText;
     if (!runner) {
       renderOverlay.hidden = false;
       renderOverlay.textContent = `${msg.phase}\n${
         msg.total > 0 ? `${fmtBytes(msg.received)} / ${fmtBytes(msg.total)} (${pct}%)` : ""
       }`;
     }
-    updateStatusBarBuild();
+    updateStatusBar();
+    renderOutputPane();
     return;
   }
 
   if (msg.type === "ready") {
     toolchainReady = true;
-    const rustcVer = msg.bundleInfo?.rustcVersion ?? "1.96.0-dev";
-    lastCompileStatusText = `TOOLCHAIN READY (${fmtMs(msg.timings.totalInitMs)})`;
-    outputSummary.textContent = `RUSTC ${rustcVer} READY (${fmtMs(msg.timings.totalInitMs)})`;
-    outputRawEl.textContent = `Toolchain initialized in ${fmtMs(msg.timings.totalInitMs)} (download ${fmtMs(msg.timings.downloadMs)}, wasm compile ${fmtMs(msg.timings.wasmCompileMs)}, sysroot ${fmtMs(msg.timings.poolInitMs)}).`;
-    updateStatusBarBuild();
+    rustcVersion = msg.bundleInfo?.rustcVersion ?? "1.96.0-dev";
+    lastCompileStatusText = `READY ${fmtSecs(msg.timings.totalInitMs)}`;
+    buildStatusDetail = "Save the sketch (Ctrl/Cmd+S) to compile.";
+    lastRawCompilerOutput = `Toolchain rustc ${rustcVersion} initialized in ${fmtSecs(msg.timings.totalInitMs)} (download ${Math.round(msg.timings.downloadMs)}ms, wasm compile ${Math.round(msg.timings.wasmCompileMs)}ms, sysroot ${Math.round(msg.timings.poolInitMs)}ms).`;
+    updateStatusBar();
     updateTopBarButtons();
+    renderOutputPane();
     if (codeEl.value.trim().length > 0) {
       requestCompile();
     }
@@ -747,51 +1166,549 @@ function onWorkerMessage(ev: MessageEvent<WorkerMsg>): void {
     compiling = false;
     lastCompileOk = false;
     lastCompileStatusText = "WORKER ERROR";
-    outputSummary.textContent = "COMPILER WORKER ERROR";
+    buildStatusDetail = "Compiler worker error.";
+    lastRawCompilerOutput = msg.message;
     setOutputOpen(true);
-    outputRawEl.textContent = msg.message;
-    outputRawEl.classList.add("has-error");
-    updateStatusBarBuild();
+    setOutputTab("raw");
+    renderOutputPane();
+    updateStatusBar();
     updateTopBarButtons();
     resolveCompileWaiters();
+  }
+}
+
+// Document management (examples + local user sketches + open/new/save)
+function persistActiveDocPointer(): void {
+  if (!activeDoc) return;
+  if (activeDoc.kind === "example") {
+    storageSet("activeDoc", `example:${activeDoc.example.id}`);
+    storageSet("activeExample", activeDoc.example.id);
+  } else {
+    storageSet("activeDoc", `user:${activeDoc.sketch.id}`);
+  }
+}
+
+function loadDocumentIntoEditor(doc: ActiveDocument, source: string, shouldCompile: boolean): void {
+  activeDoc = doc;
+  persistActiveDocPointer();
+  codeEl.value = source;
+  codeEl.scrollTop = 0;
+  codeEl.scrollLeft = 0;
+  codeEl.setSelectionRange(0, 0);
+  jumpHighlightLine = null;
+  currentDiagnostics = [];
+  selectedDiagIdx = 0;
+  gifExportError = null;
+  rebuildQuickSelect();
+  updateCodeView();
+  updateTopBarButtons();
+  updateStatusBar();
+  if (explorerOpen) {
+    renderExplorerTree();
+  }
+  if (shouldCompile && toolchainReady) {
+    requestCompile();
   }
 }
 
 function selectExampleById(id: string, shouldCompile = true): void {
   const ex = examples.find((e) => e.id === id) ?? examples[0];
   if (!ex) return;
-  activeExample = ex;
-  exampleSelect.value = ex.id;
-  storageSet("activeExample", ex.id);
-
   const saved = storageGet(`code.${ex.id}`);
-  codeEl.value = saved ?? ex.source;
+  loadDocumentIntoEditor({ kind: "example", example: ex }, saved ?? ex.source, shouldCompile);
+}
+
+function selectUserSketchById(id: string, shouldCompile = true): void {
+  const sk = userSketches.find((s) => s.id === id);
+  if (!sk) return;
+  loadDocumentIntoEditor({ kind: "user", sketch: sk }, sk.source, shouldCompile);
+}
+
+function createUserSketch(baseStem: string, source: string, exactFilename?: string): UserSketchEntry {
+  const filename = exactFilename
+    ? exactFilename.endsWith(".rs")
+      ? exactFilename
+      : `${exactFilename}.rs`
+    : nextAvailableFilename(baseStem);
+  const existing = exactFilename
+    ? userSketches.find((s) => s.filename.toLowerCase() === filename.toLowerCase())
+    : undefined;
+
+  if (existing) {
+    existing.source = source;
+    saveUserSketches();
+    loadDocumentIntoEditor({ kind: "user", sketch: existing }, source, true);
+    setFocusedPane("code");
+    codeEl.focus();
+    return existing;
+  }
+
+  const entry: UserSketchEntry = {
+    id: `sk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    filename,
+    source,
+  };
+  userSketches.push(entry);
+  userSketches.sort((a, b) => a.filename.toLowerCase().localeCompare(b.filename.toLowerCase()));
+  saveUserSketches();
+  loadDocumentIntoEditor({ kind: "user", sketch: entry }, source, true);
+  setFocusedPane("code");
+  codeEl.focus();
+  return entry;
+}
+
+function deleteUserSketch(id: string): void {
+  const idx = userSketches.findIndex((s) => s.id === id);
+  if (idx === -1) return;
+  const wasActive = activeDoc?.kind === "user" && activeDoc.sketch.id === id;
+  userSketches.splice(idx, 1);
+  saveUserSketches();
+  if (wasActive) {
+    if (userSketches.length > 0) {
+      selectUserSketchById(userSketches[Math.min(idx, userSketches.length - 1)].id, true);
+    } else if (examples.length > 0) {
+      selectExampleById(examples[0].id, true);
+    }
+  } else {
+    rebuildQuickSelect();
+    if (explorerOpen) renderExplorerTree();
+  }
+}
+
+function createNewSketch(): void {
+  createUserSketch("untitled", DEFAULT_SKETCH_SOURCE);
+}
+
+function createFromTemplate(tpl: StarterTemplate): void {
+  createUserSketch(tpl.id, tpl.source);
+}
+
+function duplicateExample(ex: ExampleEntry): void {
+  const source =
+    activeDoc?.kind === "example" && activeDoc.example.id === ex.id
+      ? codeEl.value
+      : storageGet(`code.${ex.id}`) ?? ex.source;
+  createUserSketch(ex.id, source);
+}
+
+function resetCurrentExample(): void {
+  if (!activeDoc || activeDoc.kind !== "example") return;
+  storageRemove(`code.${activeDoc.example.id}`);
+  codeEl.value = activeDoc.example.source;
   codeEl.scrollTop = 0;
+  codeEl.scrollLeft = 0;
   codeEl.setSelectionRange(0, 0);
   jumpHighlightLine = null;
-  currentDiagnostics = [];
-  updateCodeDecorations();
-  updateCursorReadout();
+  updateCodeView();
   updateTopBarButtons();
-
-  if (shouldCompile && toolchainReady) {
+  updateStatusBar();
+  if (toolchainReady) {
     requestCompile();
   }
 }
 
-function resetCurrentExample(): void {
-  if (!activeExample) return;
-  storageRemove(`code.${activeExample.id}`);
-  codeEl.value = activeExample.source;
-  codeEl.scrollTop = 0;
-  codeEl.setSelectionRange(0, 0);
-  jumpHighlightLine = null;
-  updateCodeDecorations();
-  updateCursorReadout();
-  updateTopBarButtons();
-  if (toolchainReady) {
+function persistCurrentCode(): void {
+  if (!activeDoc) return;
+  if (activeDoc.kind === "example") {
+    if (codeEl.value === activeDoc.example.source) {
+      storageRemove(`code.${activeDoc.example.id}`);
+    } else {
+      storageSet(`code.${activeDoc.example.id}`, codeEl.value);
+    }
+  } else {
+    activeDoc.sketch.source = codeEl.value;
+    saveUserSketches();
+  }
+}
+
+function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function saveAndDownloadCurrentFile(): void {
+  persistCurrentCode();
+  const blob = new Blob([codeEl.value], { type: "text/plain;charset=utf-8" });
+  triggerBlobDownload(blob, currentFilename());
+  if (toolchainReady && isSourceDirtySinceCompile()) {
     requestCompile();
   }
+}
+
+function openLocalFileDialog(): void {
+  fileOpenInput.value = "";
+  fileOpenInput.click();
+}
+
+// GIF export & 128 KB budget preview (matches crates/hipparchia-editor/src/gif_export.rs)
+function renderGifPreviewModal(): void {
+  if (!gifPreview) return;
+  const under = isWithinGifBudget(gifPreview.fileSize);
+  const ratio = gifPreview.fileSize / GIF_BUDGET_BYTES;
+  const pct = Math.round(ratio * 100);
+  const status = under ? "OK" : "OVER BUDGET";
+
+  gifSizeLabel.textContent = `${fmtKb(gifPreview.fileSize)} / 128.0 KB (${pct}%) [${status}]`;
+  gifSizeLabel.className = under ? "is-gif-ok" : "is-gif-over";
+
+  gifBudgetFill.style.width = `${Math.min(100, Math.max(0, ratio * 100))}%`;
+  gifBudgetFill.className = `gif-budget-fill ${under ? "bg-gif-ok" : "bg-gif-over"}`;
+
+  gifMetaLine.textContent = `${gifPreview.width}x${gifPreview.height} | ${gifPreview.frames} frames | ${gifPreview.fps} fps | ${gifPreview.fileSize} bytes`;
+  gifFilenameLine.textContent = gifPreview.filename;
+
+  const scale =
+    gifPreview.width > 0 && gifPreview.height > 0
+      ? Math.max(1, Math.min(4, 256 / Math.max(gifPreview.width, gifPreview.height)))
+      : 2;
+  gifPreviewImg.src = gifPreview.url;
+  gifPreviewImg.style.width = `${Math.round(gifPreview.width * scale)}px`;
+  gifPreviewImg.style.height = `${Math.round(gifPreview.height * scale)}px`;
+  gifFrameSummary.textContent = `${gifPreview.frames} FRAMES @ ${gifPreview.fps} FPS`;
+}
+
+async function exportCurrentGif(download = true): Promise<ExportedGifPreview | null> {
+  if (gifExporting || !runner) return null;
+
+  const active = runner;
+  const cfg = active.gifConfig;
+  let fps: number;
+  let frames: number;
+  if (cfg) {
+    fps = Math.max(1, cfg.fps);
+    frames = Math.max(
+      1,
+      active.duration !== undefined && active.duration < cfg.frames
+        ? active.duration
+        : cfg.frames,
+    );
+  } else {
+    fps = Math.max(1, Math.min(60, Number.parseInt(inputGifFps.value, 10) || exportFps));
+    frames = Math.max(1, Math.min(1000, Number.parseInt(inputGifFrames.value, 10) || exportFrames));
+    exportFps = fps;
+    exportFrames = frames;
+  }
+
+  gifExporting = true;
+  gifExportError = null;
+  gifExportStatus.textContent = `EXPORTING 0/${frames}...`;
+  updatePlaybackHud();
+
+  let encodedCount = 0;
+  try {
+    const bytes = await active.exportGif({
+      fps,
+      frames,
+      onProgress: (done, total) => {
+        encodedCount = done;
+        gifExportStatus.textContent = `EXPORTING ${done}/${total}...`;
+      },
+    });
+    const filename = `${currentSketchStem()}.gif`;
+    const blob = new Blob([new Uint8Array(bytes)], { type: "image/gif" });
+    const url = URL.createObjectURL(blob);
+
+    if (gifPreview) {
+      URL.revokeObjectURL(gifPreview.url);
+    }
+    gifPreview = {
+      url,
+      bytes,
+      filename,
+      fileSize: bytes.byteLength,
+      width: active.width,
+      height: active.height,
+      fps,
+      frames: encodedCount || frames,
+    };
+
+    if (download) {
+      triggerBlobDownload(blob, filename);
+    }
+    renderGifPreviewModal();
+    setGifPreviewOpen(true);
+    return gifPreview;
+  } catch (err) {
+    gifExportError = String(err);
+    setOutputOpen(true);
+    renderOutputPane();
+    return null;
+  } finally {
+    gifExporting = false;
+    updatePlaybackHud();
+  }
+}
+
+// Explorer sidebar tree (matches crates/hipparchia-editor/src/sidebar.rs)
+type ExplorerRow =
+  | { kind: "section"; section: "my" | "templates" | "examples"; label: string; expanded: boolean }
+  | { kind: "emptyMyAction" }
+  | { kind: "user"; sketch: UserSketchEntry; isLast: boolean }
+  | { kind: "template"; tpl: StarterTemplate; isLast: boolean }
+  | { kind: "example"; ex: ExampleEntry; isLast: boolean };
+
+function buildExplorerRows(): ExplorerRow[] {
+  const query = explorerFilterInput.value.trim().toLowerCase();
+  const rows: ExplorerRow[] = [];
+
+  const matchingUsers = userSketches.filter(
+    (s) => !query || s.filename.toLowerCase().includes(query),
+  );
+  rows.push({
+    kind: "section",
+    section: "my",
+    label: `MY SKETCHES (${matchingUsers.length})`,
+    expanded: explorerMyOpen,
+  });
+  if (explorerMyOpen) {
+    if (matchingUsers.length === 0 && !query) {
+      rows.push({ kind: "emptyMyAction" });
+    } else {
+      matchingUsers.forEach((sketch, idx) => {
+        rows.push({
+          kind: "user",
+          sketch,
+          isLast: idx + 1 === matchingUsers.length,
+        });
+      });
+    }
+  }
+
+  const matchingTpls = BUNDLED_TEMPLATES.filter(
+    (t) =>
+      !query ||
+      t.title.toLowerCase().includes(query) ||
+      t.id.includes(query) ||
+      t.description.toLowerCase().includes(query),
+  );
+  rows.push({
+    kind: "section",
+    section: "templates",
+    label: `TEMPLATES (${matchingTpls.length})`,
+    expanded: explorerTemplatesOpen,
+  });
+  if (explorerTemplatesOpen) {
+    matchingTpls.forEach((tpl, idx) => {
+      rows.push({
+        kind: "template",
+        tpl,
+        isLast: idx + 1 === matchingTpls.length,
+      });
+    });
+  }
+
+  const matchingExamples = examples.filter(
+    (ex) => !query || ex.id.toLowerCase().includes(query) || ex.filename.toLowerCase().includes(query),
+  );
+  rows.push({
+    kind: "section",
+    section: "examples",
+    label: `EXAMPLES (${matchingExamples.length})`,
+    expanded: explorerExamplesOpen,
+  });
+  if (explorerExamplesOpen) {
+    matchingExamples.forEach((ex, idx) => {
+      rows.push({
+        kind: "example",
+        ex,
+        isLast: idx + 1 === matchingExamples.length,
+      });
+    });
+  }
+
+  return rows;
+}
+
+function toggleExplorerSection(section: "my" | "templates" | "examples"): void {
+  if (section === "my") explorerMyOpen = !explorerMyOpen;
+  else if (section === "templates") explorerTemplatesOpen = !explorerTemplatesOpen;
+  else explorerExamplesOpen = !explorerExamplesOpen;
+  renderExplorerTree();
+}
+
+function activateExplorerRow(row: ExplorerRow): void {
+  switch (row.kind) {
+    case "section":
+      toggleExplorerSection(row.section);
+      break;
+    case "emptyMyAction":
+      openLocalFileDialog();
+      break;
+    case "user":
+      selectUserSketchById(row.sketch.id, true);
+      break;
+    case "template":
+      createFromTemplate(row.tpl);
+      break;
+    case "example":
+      selectExampleById(row.ex.id, true);
+      break;
+  }
+}
+
+function renderExplorerTree(): void {
+  const rows = buildExplorerRows();
+  if (rows.length > 0 && explorerCursor >= rows.length) {
+    explorerCursor = rows.length - 1;
+  }
+
+  const frag = document.createDocumentFragment();
+  rows.forEach((row, idx) => {
+    const div = document.createElement("div");
+    div.className = "tree-row";
+    div.setAttribute("role", "treeitem");
+
+    const isCursor = focusedPane === "explorer" && idx === explorerCursor;
+    const isActive =
+      (row.kind === "user" &&
+        activeDoc?.kind === "user" &&
+        activeDoc.sketch.id === row.sketch.id) ||
+      (row.kind === "example" &&
+        activeDoc?.kind === "example" &&
+        activeDoc.example.id === row.ex.id);
+
+    if (isCursor) div.classList.add("is-cursor");
+    else if (isActive) div.classList.add("is-active");
+
+    const label = document.createElement("span");
+    label.className = "tree-label";
+
+    const actions = document.createElement("span");
+    actions.className = "tree-actions";
+
+    if (row.kind === "section") {
+      label.textContent = `${row.expanded ? "[-]" : "[+]"} ${row.label}`;
+    } else if (row.kind === "emptyMyAction") {
+      label.classList.add("tree-muted");
+      label.textContent = "└─ [Open .rs file...]";
+    } else if (row.kind === "user") {
+      const branch = row.isLast ? "└─" : "├─";
+      const mark = isActive ? "*" : " ";
+      label.textContent = `${branch}${mark}${row.sketch.filename}`;
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "tree-action";
+      delBtn.textContent = "[del]";
+      delBtn.title = `Remove ${row.sketch.filename} from local browser storage`;
+      delBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        deleteUserSketch(row.sketch.id);
+      });
+      actions.appendChild(delBtn);
+    } else if (row.kind === "template") {
+      const branch = row.isLast ? "└─" : "├─";
+      label.textContent = `${branch} ${row.tpl.title}`;
+      div.title = row.tpl.description;
+      const newBtn = document.createElement("button");
+      newBtn.type = "button";
+      newBtn.className = "tree-action";
+      newBtn.textContent = "[new]";
+      newBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        explorerCursor = idx;
+        createFromTemplate(row.tpl);
+      });
+      actions.appendChild(newBtn);
+    } else if (row.kind === "example") {
+      const branch = row.isLast ? "└─" : "├─";
+      const mark = isActive ? "*" : " ";
+      label.textContent = `${branch}${mark}${row.ex.id}`;
+      const dupBtn = document.createElement("button");
+      dupBtn.type = "button";
+      dupBtn.className = "tree-action";
+      dupBtn.textContent = "[dup]";
+      dupBtn.title = "Duplicate into My Sketches (d)";
+      dupBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        explorerCursor = idx;
+        duplicateExample(row.ex);
+      });
+      actions.appendChild(dupBtn);
+    }
+
+    div.append(label);
+    if (actions.childElementCount > 0) {
+      div.append(actions);
+    }
+
+    div.addEventListener("click", () => {
+      explorerCursor = idx;
+      setFocusedPane("explorer");
+      activateExplorerRow(row);
+    });
+
+    frag.appendChild(div);
+  });
+
+  explorerTreeEl.replaceChildren(frag);
+}
+
+// Help overlay content (matches crates/hipparchia-editor/src/help.rs + browser-safe alternatives)
+function renderHelpOverlayContent(): void {
+  const coreShortcuts: Array<[string, string]> = [
+    ["Ctrl/Cmd+S", "Save locally & live-reload sketch"],
+    ["Ctrl/Cmd+Shift+S", "Save locally & download .rs file"],
+    ["Alt+O (Ctrl/Cmd+O)", "Open local sketch file (.rs)"],
+    ["Alt+N", "New sketch from starter (Cmd+N reserved)"],
+    ["Alt+2 / Alt+3", "Focus Code / Render pane (Cmd+1..4 reserved)"],
+    ["Ctrl/Cmd+P / Alt+P", "Play / Pause preview (F5 reloads browser)"],
+    ["Alt+R", "Restart preview from frame 1 (Cmd+R reloads)"],
+    ["F6", "Step one frame (when paused)"],
+    ["Ctrl/Cmd+L / Alt+L", "Toggle Loop playback"],
+    ["Ctrl/Cmd+D / Alt+D", "Duplicate active example into My Sketches"],
+    ["Ctrl/Cmd+I", "Invert theme (Dark / Light)"],
+    ["F1 or Ctrl/Cmd+/", "Toggle this Help overlay"],
+    ["Esc", "Close active overlay"],
+  ];
+
+  const moduleShortcuts: Array<[string, string]> = [
+    ["Ctrl/Cmd+Shift+H", "[Global] Toggle 9-color / greyscale syntax"],
+    ["Ctrl/Cmd+B", "[Global] Toggle Explorer sidebar"],
+    ["Alt+1", "[Global] Focus Explorer pane"],
+    ["j/k, Up/Down, Enter", "[Explorer] Navigate tree & open / create"],
+    ["d / /", "[Explorer] Duplicate example / Filter tree"],
+    ["Ctrl/Cmd+J", "[Global] Toggle Output pane"],
+    ["Alt+4", "[Global] Focus Output pane"],
+    ["F8 / Shift+F8", "[Global] Jump to next / previous diagnostic"],
+    ["j/k, Enter, Tab", "[Output] Select diagnostic, jump, Problems/Raw"],
+    ["Ctrl/Cmd+E / Alt+E", "[Global] Export GIF (download + 128 KB preview)"],
+  ];
+
+  const modules: Array<[string, string]> = [
+    ["syntax", "Rust Syntax Highlighting (9-color + greyscale)"],
+    ["explorer", "File Explorer (My Sketches, Templates, Examples)"],
+    ["output", "Output & Diagnostics (Problems / Raw + println)"],
+    ["gif-export", "GIF Export & 128 KB Budget Preview"],
+    ["compiler", "In-Browser rustc.wasm + WebGPU/CPU Runtime"],
+  ];
+
+  const pad = (s: string, w: number) => (s.length >= w ? `${s} ` : s.padEnd(w, " "));
+  const fmtLines = (items: Array<[string, string]>, colW: number) =>
+    items.map(([k, d]) => `  ${pad(k, colW)} ${d}`).join("\n");
+
+  helpBody.replaceChildren();
+
+  const addSection = (title: string, text: string, muted = false) => {
+    const h = document.createElement("div");
+    h.className = "help-section-title";
+    h.textContent = title;
+    const hr = document.createElement("hr");
+    hr.className = "thin-hrule";
+    const pre = document.createElement("pre");
+    pre.className = muted ? "help-pre is-muted" : "help-pre";
+    pre.textContent = text;
+    helpBody.append(h, hr, pre);
+  };
+
+  addSection("CORE SHORTCUTS", fmtLines(coreShortcuts, 21));
+  addSection("MODULE SHORTCUTS", fmtLines(moduleShortcuts, 21));
+  addSection(`LOADED BUILT-IN MODULES (${modules.length})`, fmtLines(modules, 14), true);
 }
 
 function updateMouseFromEvent(ev: MouseEvent, pressed: boolean): void {
@@ -803,33 +1720,148 @@ function updateMouseFromEvent(ev: MouseEvent, pressed: boolean): void {
   runner.setMouse(x, y, pressed);
 }
 
+// Resizable splitters
+function bindSplitters(): void {
+  splitExplorerCode.addEventListener("pointerdown", (ev) => {
+    ev.preventDefault();
+    splitExplorerCode.classList.add("is-dragging");
+    const startX = ev.clientX;
+    const startW = paneExplorer.getBoundingClientRect().width;
+    const onMove = (e: PointerEvent) => {
+      const next = Math.max(180, Math.min(380, startW + (e.clientX - startX)));
+      paneExplorer.style.flexBasis = `${next}px`;
+      applyCanvasSize();
+    };
+    const onUp = () => {
+      splitExplorerCode.classList.remove("is-dragging");
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  });
+
+  splitCodeRender.addEventListener("pointerdown", (ev) => {
+    ev.preventDefault();
+    splitCodeRender.classList.add("is-dragging");
+    const startX = ev.clientX;
+    const startW = paneCode.getBoundingClientRect().width;
+    const totalW = mainSplit.getBoundingClientRect().width;
+    const explorerW = explorerOpen ? paneExplorer.getBoundingClientRect().width : 0;
+    const maxW = Math.max(240, totalW - explorerW - 280);
+    const onMove = (e: PointerEvent) => {
+      const next = Math.max(240, Math.min(maxW, startW + (e.clientX - startX)));
+      paneCode.style.flex = `0 0 ${next}px`;
+      applyCanvasSize();
+    };
+    const onUp = () => {
+      splitCodeRender.classList.remove("is-dragging");
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  });
+
+  splitOutput.addEventListener("pointerdown", (ev) => {
+    ev.preventDefault();
+    splitOutput.classList.add("is-dragging");
+    const startY = ev.clientY;
+    const startH = paneOutput.getBoundingClientRect().height;
+    const maxH = Math.max(120, window.innerHeight * 0.65);
+    const onMove = (e: PointerEvent) => {
+      const next = Math.max(76, Math.min(maxH, startH - (e.clientY - startY)));
+      paneOutput.style.flexBasis = `${next}px`;
+      applyCanvasSize();
+      updateCodeView();
+    };
+    const onUp = () => {
+      splitOutput.classList.remove("is-dragging");
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  });
+}
+
+async function togglePlayAction(): Promise<void> {
+  if (!runner) return;
+  if (!playing && (runtimeError !== null || runner.shouldExit)) {
+    await restartSketchAction();
+    if (runtimeError === null && runner && (!runner.shouldExit || loopPlayback)) {
+      playing = true;
+      startLoop();
+    }
+  } else {
+    playing = !playing;
+    if (playing) {
+      startLoop();
+    } else {
+      stopLoop();
+      frameTimestamps = [];
+    }
+  }
+  updatePlaybackHud();
+}
+
+async function restartSketchAction(): Promise<void> {
+  if (!runner) return;
+  stopLoop();
+  runtimeError = null;
+  sketchLogs = [];
+  frameTimestamps = [];
+  await runner.restart();
+  await stepOnce();
+  if (runner && (!runner.shouldExit || loopPlayback)) {
+    playing = true;
+    startLoop();
+  }
+  renderOutputPane();
+  updatePlaybackHud();
+}
+
+async function stepFrameAction(): Promise<void> {
+  if (!runner || playing) return;
+  stopLoop();
+  await stepOnce();
+  updatePlaybackHud();
+}
+
+function toggleLoopAction(): void {
+  loopPlayback = !loopPlayback;
+  if (loopPlayback && runner && !playing && runner.shouldExit) {
+    playing = true;
+    startLoop();
+  }
+  updatePlaybackHud();
+}
+
 function bindEvents(): void {
+  bindSplitters();
+
+  paneExplorer.addEventListener("pointerdown", () => setFocusedPane("explorer"));
   paneCode.addEventListener("pointerdown", () => setFocusedPane("code"));
   paneRender.addEventListener("pointerdown", () => setFocusedPane("render"));
   paneOutput.addEventListener("pointerdown", () => setFocusedPane("output"));
+  outputToolbar.addEventListener("click", () => setFocusedPane("output"));
   codeEl.addEventListener("focus", () => setFocusedPane("code"));
 
   codeEl.addEventListener("input", () => {
-    if (activeExample) {
-      if (codeEl.value === activeExample.source) {
-        storageRemove(`code.${activeExample.id}`);
-      } else {
-        storageSet(`code.${activeExample.id}`, codeEl.value);
-      }
-    }
+    persistCurrentCode();
     jumpHighlightLine = null;
-    updateCodeDecorations();
-    updateCursorReadout();
+    updateCodeView();
     updateTopBarButtons();
+    updateStatusBar();
     scheduleAutoCompile();
   });
 
   codeEl.addEventListener("scroll", syncCodeScroll);
-  codeEl.addEventListener("keyup", updateCursorReadout);
-  codeEl.addEventListener("click", updateCursorReadout);
+  codeEl.addEventListener("keyup", updateStatusBar);
+  codeEl.addEventListener("click", updateStatusBar);
 
   codeEl.addEventListener("keydown", (ev) => {
-    if (ev.key === "Tab") {
+    if (ev.key === "Tab" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
       ev.preventDefault();
       const start = codeEl.selectionStart;
       const end = codeEl.selectionEnd;
@@ -839,113 +1871,349 @@ function bindEvents(): void {
     }
   });
 
-  window.addEventListener("keydown", (ev) => {
-    const mod = ev.metaKey || ev.ctrlKey;
-    if (!mod) return;
-    const key = ev.key.toLowerCase();
-
-    if (key === "s" || ev.key === "Enter") {
+  // Explorer filter & header actions
+  btnExplorerNew.addEventListener("click", createNewSketch);
+  btnExplorerOpen.addEventListener("click", openLocalFileDialog);
+  explorerFilterInput.addEventListener("focus", () => setFocusedPane("explorer"));
+  explorerFilterInput.addEventListener("input", () => {
+    explorerCursor = 0;
+    renderExplorerTree();
+  });
+  explorerFilterInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
       ev.preventDefault();
-      requestCompile();
-    } else if (key === "i") {
-      ev.preventDefault();
-      toggleTheme();
-    } else if (key === "j") {
-      ev.preventDefault();
-      setOutputOpen(!outputOpen);
-    } else if (key === "l") {
-      ev.preventDefault();
-      loopPlayback = !loopPlayback;
-      updatePlaybackHud();
-    } else if (key === "p") {
-      ev.preventDefault();
-      btnPlay.click();
+      ev.stopPropagation();
+      explorerFilterInput.value = "";
+      explorerFilterInput.blur();
+      paneExplorer.focus();
+      renderExplorerTree();
     }
   });
 
-  exampleSelect.addEventListener("change", () => {
-    selectExampleById(exampleSelect.value, true);
+  // Global keyboard shortcuts
+  window.addEventListener("keydown", (ev) => {
+    const mod = ev.metaKey || ev.ctrlKey;
+    const alt = ev.altKey && !mod;
+    const noMods = !mod && !ev.altKey;
+    const key = ev.key.toLowerCase();
+
+    // 1. Escape closes active overlay first
+    if (ev.key === "Escape") {
+      if (helpOpen) {
+        ev.preventDefault();
+        setHelpOpen(false);
+        return;
+      }
+      if (gifPreviewOpen) {
+        ev.preventDefault();
+        setGifPreviewOpen(false);
+        return;
+      }
+    }
+
+    // 2. Help overlay: F1 or Ctrl/Cmd+/
+    if (ev.key === "F1" || (mod && (ev.key === "/" || ev.code === "Slash"))) {
+      ev.preventDefault();
+      setHelpOpen(!helpOpen);
+      return;
+    }
+
+    // 3. Syntax color/greyscale switch: Ctrl/Cmd+Shift+H (desktop PR #7)
+    if (mod && ev.shiftKey && key === "h") {
+      ev.preventDefault();
+      toggleSyntaxMode();
+      return;
+    }
+
+    // 4. Save / compile: Ctrl/Cmd+S, Ctrl/Cmd+Shift+S, Ctrl/Cmd+Enter
+    if (mod && ev.shiftKey && key === "s") {
+      ev.preventDefault();
+      saveAndDownloadCurrentFile();
+      return;
+    }
+    if (mod && (key === "s" || ev.key === "Enter")) {
+      ev.preventDefault();
+      persistCurrentCode();
+      requestCompile();
+      return;
+    }
+
+    // 5. Open / New (browser-safe Alt+O / Alt+N, plus Ctrl/Cmd+O where allowed)
+    if ((mod && !ev.shiftKey && key === "o") || (alt && key === "o")) {
+      ev.preventDefault();
+      openLocalFileDialog();
+      return;
+    }
+    if (alt && key === "n") {
+      ev.preventDefault();
+      createNewSketch();
+      return;
+    }
+
+    // 6. Pane toggles: Ctrl/Cmd+B (Explorer), Ctrl/Cmd+J (Output)
+    if (mod && !ev.shiftKey && key === "b") {
+      ev.preventDefault();
+      setExplorerOpen(!explorerOpen);
+      return;
+    }
+    if (mod && !ev.shiftKey && key === "j") {
+      ev.preventDefault();
+      setOutputOpen(!outputOpen);
+      return;
+    }
+
+    // 7. GIF Export: Ctrl/Cmd+E or Alt+E
+    if ((mod && !ev.shiftKey && key === "e") || (alt && key === "e")) {
+      ev.preventDefault();
+      void exportCurrentGif(true);
+      return;
+    }
+
+    // 8. Playback: Ctrl/Cmd+P or Alt+P (Play/Pause), Alt+R (Restart), F6 (Step), Ctrl/Cmd+L or Alt+L (Loop)
+    if ((mod && !ev.shiftKey && key === "p") || (alt && key === "p")) {
+      ev.preventDefault();
+      void togglePlayAction();
+      return;
+    }
+    if (alt && key === "r") {
+      ev.preventDefault();
+      void restartSketchAction();
+      return;
+    }
+    if (noMods && ev.key === "F6") {
+      ev.preventDefault();
+      void stepFrameAction();
+      return;
+    }
+    if ((mod && !ev.shiftKey && key === "l") || (alt && key === "l")) {
+      ev.preventDefault();
+      toggleLoopAction();
+      return;
+    }
+
+    // 9. Duplicate example: Ctrl/Cmd+D or Alt+D
+    if (((mod && !ev.shiftKey && key === "d") || (alt && key === "d")) && activeDoc?.kind === "example") {
+      ev.preventDefault();
+      duplicateExample(activeDoc.example);
+      return;
+    }
+
+    // 10. Invert theme: Ctrl/Cmd+I
+    if (mod && !ev.shiftKey && key === "i") {
+      ev.preventDefault();
+      toggleTheme();
+      return;
+    }
+
+    // 11. Next/Prev diagnostic: F8 / Shift+F8
+    if (!mod && !ev.altKey && ev.key === "F8") {
+      ev.preventDefault();
+      jumpDiagnostic(!ev.shiftKey);
+      return;
+    }
+
+    // 12. Focus panes (Alt+1..4 since browsers reserve Cmd/Ctrl+1..4 for tab switching)
+    if (alt && ev.key === "1") {
+      ev.preventDefault();
+      setExplorerOpen(true);
+      setFocusedPane("explorer");
+      paneExplorer.focus();
+      return;
+    }
+    if (alt && ev.key === "2") {
+      ev.preventDefault();
+      setFocusedPane("code");
+      codeEl.focus();
+      return;
+    }
+    if (alt && ev.key === "3") {
+      ev.preventDefault();
+      setFocusedPane("render");
+      paneRender.focus();
+      return;
+    }
+    if (alt && ev.key === "4") {
+      ev.preventDefault();
+      setOutputOpen(true);
+      setFocusedPane("output");
+      paneOutput.focus();
+      return;
+    }
+
+    // 13. Pane-local navigation (Explorer / Output) when not typing in an input/textarea
+    const activeTag = document.activeElement?.tagName;
+    if (activeTag === "TEXTAREA" || activeTag === "INPUT" || activeTag === "SELECT") {
+      return;
+    }
+
+    if (noMods && focusedPane === "output" && outputOpen) {
+      if (ev.key === "Tab") {
+        ev.preventDefault();
+        setOutputTab(outputTab === "problems" ? "raw" : "problems");
+        return;
+      }
+      if (outputTab === "problems" && currentDiagnostics.length > 0) {
+        if (key === "j" || ev.key === "ArrowDown") {
+          ev.preventDefault();
+          selectedDiagIdx = Math.min(currentDiagnostics.length - 1, selectedDiagIdx + 1);
+          renderDiagnosticsList();
+          return;
+        }
+        if (key === "k" || ev.key === "ArrowUp") {
+          ev.preventDefault();
+          selectedDiagIdx = Math.max(0, selectedDiagIdx - 1);
+          renderDiagnosticsList();
+          return;
+        }
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          const d = currentDiagnostics[selectedDiagIdx];
+          if (d) jumpToLineCol(d.line, d.col);
+          return;
+        }
+      }
+    }
+
+    if (noMods && focusedPane === "explorer" && explorerOpen) {
+      const rows = buildExplorerRows();
+      if (rows.length === 0) return;
+      if (key === "j" || ev.key === "ArrowDown") {
+        ev.preventDefault();
+        explorerCursor = Math.min(rows.length - 1, explorerCursor + 1);
+        renderExplorerTree();
+        return;
+      }
+      if (key === "k" || ev.key === "ArrowUp") {
+        ev.preventDefault();
+        explorerCursor = Math.max(0, explorerCursor - 1);
+        renderExplorerTree();
+        return;
+      }
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        const row = rows[explorerCursor];
+        if (row) activateExplorerRow(row);
+        return;
+      }
+      if (key === "d") {
+        const row = rows[explorerCursor];
+        if (row?.kind === "example") {
+          ev.preventDefault();
+          duplicateExample(row.ex);
+        }
+        return;
+      }
+      if (ev.key === "/") {
+        ev.preventDefault();
+        explorerFilterInput.focus();
+      }
+    }
   });
 
+  // Top bar button handlers
+  btnOpen.addEventListener("click", openLocalFileDialog);
+  btnNew.addEventListener("click", createNewSketch);
+  btnSave.addEventListener("click", saveAndDownloadCurrentFile);
   btnReset.addEventListener("click", resetCurrentExample);
-  btnCompile.addEventListener("click", requestCompile);
-
+  btnExplorer.addEventListener("click", () => setExplorerOpen(!explorerOpen));
   btnAuto.addEventListener("click", () => {
     autoCompile = !autoCompile;
+    storageSet("autoCompile", autoCompile ? "on" : "off");
     if (!autoCompile && debounceTimer !== null) {
       window.clearTimeout(debounceTimer);
       debounceTimer = null;
     }
     updateTopBarButtons();
   });
-
   btnOutput.addEventListener("click", () => setOutputOpen(!outputOpen));
   btnTheme.addEventListener("click", toggleTheme);
+  btnHelp.addEventListener("click", () => setHelpOpen(!helpOpen));
+  btnStatusHelp.addEventListener("click", () => setHelpOpen(!helpOpen));
 
+  fileOpenInput.addEventListener("change", async () => {
+    const file = fileOpenInput.files?.[0];
+    if (!file) return;
+    try {
+      const raw = await file.text();
+      const normalized = raw.replace(/\r\n/g, "\n");
+      createUserSketch(file.name, normalized, file.name);
+    } catch (err) {
+      runtimeError = `Could not open ${file.name}: ${String(err)}`;
+      setOutputOpen(true);
+      renderOutputPane();
+    }
+  });
+
+  exampleSelect.addEventListener("change", () => {
+    const val = exampleSelect.value;
+    if (val.startsWith("user:")) {
+      selectUserSketchById(val.slice(5), true);
+    } else if (val.startsWith("example:")) {
+      selectExampleById(val.slice(8), true);
+    }
+  });
+
+  // Output pane tabs & clear
+  tabProblems.addEventListener("click", () => {
+    setFocusedPane("output");
+    setOutputTab("problems");
+  });
+  tabRaw.addEventListener("click", () => {
+    setFocusedPane("output");
+    setOutputTab("raw");
+  });
   btnClearOutput.addEventListener("click", () => {
     sketchLogs = [];
     lastRawCompilerOutput = "";
-    renderOutputPane("", lastCompileOk === false);
+    renderOutputPane();
   });
 
-  btnPlay.addEventListener("click", async () => {
-    if (!runner) return;
-    if (!playing && runner.shouldExit) {
-      await runner.restart();
-      playing = true;
-      await stepOnce();
-      startLoop();
-    } else {
-      playing = !playing;
-      updatePlaybackHud();
-      if (playing) {
-        startLoop();
-      } else {
-        stopLoop();
-      }
+  // Render toolbar controls
+  btnPlay.addEventListener("click", () => void togglePlayAction());
+  btnRestart.addEventListener("click", () => void restartSketchAction());
+  btnStep.addEventListener("click", () => void stepFrameAction());
+  btnLoop.addEventListener("click", toggleLoopAction);
+  btnExportGif.addEventListener("click", () => void exportCurrentGif(true));
+  btnGifPill.addEventListener("click", () => {
+    if (gifPreview) {
+      renderGifPreviewModal();
+      setGifPreviewOpen(true);
     }
   });
 
-  btnRestart.addEventListener("click", async () => {
-    if (!runner) return;
-    stopLoop();
-    runtimeError = null;
-    sketchLogs = [];
-    await runner.restart();
-    await stepOnce();
-    if (runner && (!runner.shouldExit || loopPlayback)) {
-      playing = true;
-      startLoop();
-    }
-    updatePlaybackHud();
+  inputGifFps.addEventListener("change", () => {
+    const v = Math.max(1, Math.min(60, Number.parseInt(inputGifFps.value, 10) || DEFAULT_EXPORT_FPS));
+    exportFps = v;
+    inputGifFps.value = String(v);
+  });
+  inputGifFrames.addEventListener("change", () => {
+    const v = Math.max(
+      1,
+      Math.min(1000, Number.parseInt(inputGifFrames.value, 10) || DEFAULT_EXPORT_FRAMES),
+    );
+    exportFrames = v;
+    inputGifFrames.value = String(v);
   });
 
-  btnStep.addEventListener("click", async () => {
-    if (!runner) return;
-    playing = false;
-    stopLoop();
-    await stepOnce();
-    updatePlaybackHud();
+  selectZoom.addEventListener("change", () => {
+    applyCanvasSize();
+    updateStatusBar();
   });
-
-  btnLoop.addEventListener("click", () => {
-    loopPlayback = !loopPlayback;
-    updatePlaybackHud();
-  });
-
-  selectZoom.addEventListener("change", applyZoom);
 
   selectBackend.addEventListener("change", () => {
     if (lastGoodWasmBytes) {
       void swapRunningSketch(lastGoodWasmBytes).catch((err) => {
         runtimeError = String(err);
         setOutputOpen(true);
-        renderOutputPane(lastRawCompilerOutput, true);
+        setOutputTab("raw");
+        renderOutputPane();
       });
     }
   });
 
+  // Canvas mouse interaction
   canvas.addEventListener("mousedown", (ev) => {
+    setFocusedPane("render");
     pointerDown = true;
     updateMouseFromEvent(ev, true);
   });
@@ -959,16 +2227,42 @@ function bindEvents(): void {
     updateMouseFromEvent(ev, pointerDown);
   });
 
-  // Permacomputing: zero render loop work when tab is backgrounded.
+  // Modals
+  btnHelpClose.addEventListener("click", () => setHelpOpen(false));
+  helpBackdrop.addEventListener("click", (ev) => {
+    if (ev.target === helpBackdrop) setHelpOpen(false);
+  });
+
+  btnGifClose.addEventListener("click", () => setGifPreviewOpen(false));
+  gifBackdrop.addEventListener("click", (ev) => {
+    if (ev.target === gifBackdrop) setGifPreviewOpen(false);
+  });
+  btnGifDownload.addEventListener("click", () => {
+    if (!gifPreview) return;
+    const blob = new Blob([new Uint8Array(gifPreview.bytes)], { type: "image/gif" });
+    triggerBlobDownload(blob, gifPreview.filename);
+  });
+
+  // Permacomputing: zero render loop work when tab is backgrounded
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
       stopLoop();
+      frameTimestamps = [];
     } else if (playing && runner) {
       startLoop();
     }
+    updateStatusBar();
   });
 
-  window.addEventListener("resize", () => updateCodeDecorations());
+  window.addEventListener("resize", () => {
+    updateCodeView();
+    applyCanvasSize();
+  });
+
+  if (typeof ResizeObserver !== "undefined") {
+    const ro = new ResizeObserver(() => applyCanvasSize());
+    ro.observe(renderBody);
+  }
 }
 
 async function preloadDefaultImages(): Promise<void> {
@@ -976,7 +2270,11 @@ async function preloadDefaultImages(): Promise<void> {
     const resp = await fetch("../examples/img/hipparchia.png");
     if (resp.ok) {
       const bytes = new Uint8Array(await resp.arrayBuffer());
-      preloadedImages = [{ path: "examples/img/hipparchia.png", bytes }];
+      // Register under both repo path and photo.png so the Image boilerplate works immediately.
+      preloadedImages = [
+        { path: "examples/img/hipparchia.png", bytes },
+        { path: "photo.png", bytes },
+      ];
     }
   } catch {
     // Optional image asset; ignore if unavailable.
@@ -989,12 +2287,21 @@ async function loadExamples(): Promise<void> {
     throw new Error(`HTTP ${resp.status} loading examples.json`);
   }
   examples = (await resp.json()) as ExampleEntry[];
-  exampleSelect.replaceChildren();
-  for (const ex of examples) {
-    const opt = document.createElement("option");
-    opt.value = ex.id;
-    opt.textContent = ex.filename;
-    exampleSelect.appendChild(opt);
+  rebuildQuickSelect();
+
+  const savedDoc = storageGet("activeDoc");
+  if (savedDoc?.startsWith("user:")) {
+    const id = savedDoc.slice(5);
+    if (userSketches.some((s) => s.id === id)) {
+      selectUserSketchById(id, false);
+      return;
+    }
+  } else if (savedDoc?.startsWith("example:")) {
+    const id = savedDoc.slice(8);
+    if (examples.some((e) => e.id === id)) {
+      selectExampleById(id, false);
+      return;
+    }
   }
 
   const savedExample = storageGet("activeExample");
@@ -1017,7 +2324,6 @@ function waitForIdleCompile(): Promise<void> {
 }
 
 function hashRgba(rgba: Uint8Array): string {
-  // Deterministic 32-bit FNV-1a digest for pixel-change verification.
   let h = 0x811c9dc5;
   for (let i = 0; i < rgba.length; i++) {
     h ^= rgba[i];
@@ -1035,6 +2341,15 @@ declare global {
         lastCompileOk: boolean | null;
         lastGoodCompileMs: number;
         activeExampleId: string | null;
+        filename: string;
+        theme: "dark" | "light";
+        syntaxMode: SyntaxMode;
+        outputOpen: boolean;
+        outputTab: OutputTab;
+        explorerOpen: boolean;
+        helpOpen: boolean;
+        gifPreviewOpen: boolean;
+        lastGifSize: number | null;
         backend: string | null;
         width: number;
         height: number;
@@ -1043,6 +2358,7 @@ declare global {
         loopPlayback: boolean;
         diagnostics: CompilerDiagnostic[];
         runtimeError: string | null;
+        sketchLogs: string[];
         frameHash: string | null;
         nonBlackPixels: number;
       };
@@ -1050,6 +2366,7 @@ declare global {
       setCode: (src: string) => void;
       compileNow: () => Promise<void>;
       waitForIdle: () => Promise<void>;
+      exportGif: (download?: boolean) => Promise<{ fileSize: number; frames: number; fps: number } | null>;
     };
   }
 }
@@ -1070,7 +2387,16 @@ window.__hipparchiaEditor = {
       compiling,
       lastCompileOk,
       lastGoodCompileMs,
-      activeExampleId: activeExample?.id ?? null,
+      activeExampleId: activeDoc?.kind === "example" ? activeDoc.example.id : null,
+      filename: currentFilename(),
+      theme: currentTheme(),
+      syntaxMode,
+      outputOpen,
+      outputTab,
+      explorerOpen,
+      helpOpen,
+      gifPreviewOpen,
+      lastGifSize: gifPreview ? gifPreview.fileSize : null,
       backend: runner ? runner.backendName : null,
       width: runner ? runner.width : 0,
       height: runner ? runner.height : 0,
@@ -1079,6 +2405,7 @@ window.__hipparchiaEditor = {
       loopPlayback,
       diagnostics: currentDiagnostics,
       runtimeError,
+      sketchLogs: [...sketchLogs],
       frameHash: lastFrame ? hashRgba(lastFrame.rgba) : null,
       nonBlackPixels,
     };
@@ -1093,6 +2420,11 @@ window.__hipparchiaEditor = {
     await waitForIdleCompile();
   },
   waitForIdle: waitForIdleCompile,
+  exportGif: async (download = false) => {
+    const res = await exportCurrentGif(download);
+    if (!res) return null;
+    return { fileSize: res.fileSize, frames: res.frames, fps: res.fps };
+  },
 };
 
 async function boot(): Promise<void> {
@@ -1100,30 +2432,43 @@ async function boot(): Promise<void> {
   if (savedTheme === "light" || savedTheme === "dark") {
     applyTheme(savedTheme);
   }
+  const savedSyntax = storageGet("syntaxMode");
+  if (savedSyntax === "color" || savedSyntax === "mono") {
+    applySyntaxMode(savedSyntax);
+  }
+  const savedAuto = storageGet("autoCompile");
+  if (savedAuto === "off") {
+    autoCompile = false;
+  }
 
+  loadUserSketches();
+  renderHelpOverlayContent();
   bindEvents();
+  setOutputTab("problems");
   updateTopBarButtons();
   updatePlaybackHud();
-  updateStatusBarBuild();
+  updateStatusBar();
+  renderOutputPane();
 
   await Promise.all([
     preloadDefaultImages(),
     loadExamples().catch((err) => {
-      outputSummary.textContent = "FAILED TO LOAD EXAMPLES";
-      outputRawEl.textContent = String(err);
-      outputRawEl.classList.add("has-error");
+      buildStatusDetail = "Failed to load examples.";
+      lastRawCompilerOutput = String(err);
+      renderOutputPane();
     }),
   ]);
 
-  // Reuse the unmodified rustc-in-browser compiler Web Worker.
   worker = new Worker("../rustc/worker.js", { type: "module" });
   worker.onmessage = onWorkerMessage;
   worker.onerror = (ev) => {
     lastCompileStatusText = "WORKER FAILED";
-    outputSummary.textContent = "WORKER FAILED";
-    outputRawEl.textContent = ev.message || String(ev);
-    outputRawEl.classList.add("has-error");
-    updateStatusBarBuild();
+    buildStatusDetail = "Compiler worker failed.";
+    lastRawCompilerOutput = ev.message || String(ev);
+    setOutputOpen(true);
+    setOutputTab("raw");
+    renderOutputPane();
+    updateStatusBar();
   };
   worker.postMessage({ type: "init" });
 }
