@@ -10,11 +10,14 @@
 //! Hidden and inert when the Coach is turned off or disabled via `--no-ai` / `ai=off`.
 
 use crate::coach::{
-    format_coach_error, format_code_rationale, format_explain_response, CoachMode,
-    CoachPromptContext, CodeDiffSummary, CodeVerifyResult, DiffLineKind,
+    format_coach_error, format_code_rationale_with_state, format_explain_response,
+    CoachHistoryTurn, CoachMode, CodeDiffSummary, CodeVerifyResult, DiffLineKind,
     DEFAULT_COACH_CONTEXT_WINDOW, DEFAULT_COACH_ENDPOINT, DEFAULT_COACH_MODEL,
 };
 use crate::coach_catalogue::CoachRefDoc;
+use crate::coach_format::{
+    parse_coach_markdown, split_thinking_output, MdBlock, MdInline,
+};
 use crate::coach_models::{
     check_disk_space_for_model, default_builtin_model, default_models_dir, format_bytes_compact,
     is_model_downloaded, resolve_builtin_model, visible_builtin_models, CoachBuiltinModel,
@@ -22,9 +25,16 @@ use crate::coach_models::{
 };
 use crate::plugin::{CommandSpec, EditorPlugin, KeybindingSpec, PaneSlot, PaneSpec, PluginRegistry};
 use crate::settings::CoachEngine;
-use crate::theme::{pane_toolbar, thin_hrule, MonoPalette};
-use eframe::egui::{self, Key, Margin, RichText, ScrollArea, TextEdit, Vec2};
-use std::collections::HashSet;
+use crate::syntax::build_code_block_layout_job;
+use crate::theme::{pane_toolbar, thin_hrule, MonoPalette, FONT_SIZE, SMALL_FONT_SIZE};
+use eframe::egui::{
+    self,
+    text::{LayoutJob, TextFormat},
+    FontId, Key, Margin, RichText, ScrollArea, TextEdit, Vec2,
+};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -82,8 +92,98 @@ pub enum CoachAction {
     SwitchMode(CoachMode),
     SubmitQuestion(String),
     CancelRequest,
+    ClearHistory,
     ApplyVerifiedCode(String),
     CloseCoach,
+}
+
+/// One user/assistant exchange in the Coach conversation thread.
+#[derive(Debug, Clone)]
+pub struct CoachTurn {
+    pub id: u64,
+    pub mode: CoachMode,
+    pub user_label: String,
+    pub history_user_text: String,
+    pub raw_response: String,
+    pub thoughts: String,
+    pub answer_text: String,
+    pub is_thinking: bool,
+    pub streaming: bool,
+    pub verifying_code: bool,
+    pub retrieved_docs: Vec<&'static CoachRefDoc>,
+    pub code_verify: Option<CodeVerifyResult>,
+    pub code_diff: Option<CodeDiffSummary>,
+    pub error: Option<String>,
+    pub parsed_blocks: Vec<MdBlock>,
+    parsed_source_key: (usize, u64),
+}
+
+fn hash_str(s: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+impl CoachTurn {
+    pub fn new(
+        id: u64,
+        mode: CoachMode,
+        user_label: String,
+        history_user_text: String,
+        retrieved_docs: Vec<&'static CoachRefDoc>,
+    ) -> Self {
+        Self {
+            id,
+            mode,
+            user_label,
+            history_user_text,
+            raw_response: String::new(),
+            thoughts: String::new(),
+            answer_text: String::new(),
+            is_thinking: false,
+            streaming: true,
+            verifying_code: false,
+            retrieved_docs,
+            code_verify: None,
+            code_diff: None,
+            error: None,
+            parsed_blocks: Vec::new(),
+            parsed_source_key: (0, 0),
+        }
+    }
+
+    /// Recomputes stripped thoughts/answer text and refreshes cached Markdown blocks
+    /// only when the visible answer changed.
+    pub fn sync_derived(&mut self) {
+        let split = split_thinking_output(&self.raw_response, self.streaming);
+        self.is_thinking = split.is_thinking;
+        self.thoughts = split.thoughts;
+
+        self.answer_text = match self.mode {
+            CoachMode::Explain => format_explain_response(&self.raw_response, !self.streaming),
+            CoachMode::Code => {
+                if let Some(diff) = &self.code_diff {
+                    diff.prose.clone()
+                } else if self.streaming || self.verifying_code {
+                    let rationale = format_code_rationale_with_state(&self.raw_response, false);
+                    if rationale.is_empty() && !self.is_thinking {
+                        "Generating minimal fix...".to_string()
+                    } else {
+                        rationale
+                    }
+                } else {
+                    format_code_rationale_with_state(&self.raw_response, true)
+                }
+            }
+            CoachMode::Hint => split.answer,
+        };
+
+        let key = (self.answer_text.len(), hash_str(&self.answer_text));
+        if key != self.parsed_source_key {
+            self.parsed_blocks = parse_coach_markdown(&self.answer_text);
+            self.parsed_source_key = key;
+        }
+    }
 }
 
 /// UI and request state owned by the Coach panel.
@@ -135,19 +235,17 @@ pub struct CoachPaneState {
     pub models_loading: bool,
     pub server_error: Option<String>,
 
-    // Chat turn state
+    // Chat thread state (per-sketch session history)
     pub question_input: String,
     pub streaming: bool,
     pub verifying_code: bool,
     pub active_request_id: u64,
     pub cancel_flag: Option<Arc<AtomicBool>>,
-    pub response_text: String,
-    pub retrieved_docs: Vec<&'static CoachRefDoc>,
-    pub code_verify: Option<CodeVerifyResult>,
-    pub code_diff: Option<CodeDiffSummary>,
     pub request_sketch_source: Option<String>,
-    pub focused_diagnostic_summary: Option<String>,
-    pub last_context: Option<CoachPromptContext>,
+    pub active_sketch_key: String,
+    pub next_turn_id: u64,
+    pub active_turn_id: Option<u64>,
+    pub histories: HashMap<String, Vec<CoachTurn>>,
 }
 
 impl Default for CoachPaneState {
@@ -196,13 +294,11 @@ impl Default for CoachPaneState {
             verifying_code: false,
             active_request_id: 0,
             cancel_flag: None,
-            response_text: String::new(),
-            retrieved_docs: Vec::new(),
-            code_verify: None,
-            code_diff: None,
             request_sketch_source: None,
-            focused_diagnostic_summary: None,
-            last_context: None,
+            active_sketch_key: "default".to_string(),
+            next_turn_id: 1,
+            active_turn_id: None,
+            histories: HashMap::new(),
         }
     }
 }
@@ -300,6 +396,77 @@ impl CoachPaneState {
             }
             CoachEngine::External => true,
         }
+    }
+
+    /// Switches the active sketch key, preserving per-sketch session history.
+    pub fn set_active_sketch(&mut self, key: String) {
+        if self.active_sketch_key != key {
+            self.active_sketch_key = key;
+            self.active_turn_id = None;
+        }
+    }
+
+    /// Returns the ordered conversation turns (oldest to newest) for the active sketch.
+    pub fn current_turns(&self) -> &[CoachTurn] {
+        self.histories
+            .get(&self.active_sketch_key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Appends a new turn to the active sketch's session history and marks it active.
+    pub fn push_turn(
+        &mut self,
+        mode: CoachMode,
+        user_label: String,
+        history_user_text: String,
+        retrieved_docs: Vec<&'static CoachRefDoc>,
+    ) -> u64 {
+        let id = self.next_turn_id;
+        self.next_turn_id = self.next_turn_id.wrapping_add(1);
+        let turn = CoachTurn::new(id, mode, user_label, history_user_text, retrieved_docs);
+        self.histories
+            .entry(self.active_sketch_key.clone())
+            .or_default()
+            .push(turn);
+        self.active_turn_id = Some(id);
+        id
+    }
+
+    /// Returns a mutable handle to the currently active/streaming turn, if any.
+    pub fn active_turn_mut(&mut self) -> Option<&mut CoachTurn> {
+        let id = self.active_turn_id?;
+        self.histories
+            .get_mut(&self.active_sketch_key)?
+            .iter_mut()
+            .rev()
+            .find(|t| t.id == id)
+    }
+
+    /// Clears conversation history for the active sketch.
+    pub fn clear_current_history(&mut self) {
+        self.histories.remove(&self.active_sketch_key);
+        self.active_turn_id = None;
+    }
+
+    /// Collects completed prior exchanges for the active sketch to include in follow-up prompts.
+    pub fn recent_history_for_prompt(&self) -> Vec<CoachHistoryTurn> {
+        self.current_turns()
+            .iter()
+            .filter(|t| !t.streaming && t.error.is_none())
+            .filter_map(|t| {
+                let cleaned = split_thinking_output(&t.raw_response, false).answer;
+                let trimmed = cleaned.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(CoachHistoryTurn {
+                        user: t.history_user_text.clone(),
+                        assistant: trimmed.to_string(),
+                    })
+                }
+            })
+            .collect()
     }
 }
 
@@ -680,6 +847,7 @@ pub fn show_coach_panel(
     ui: &mut egui::Ui,
     state: &mut CoachPaneState,
     read_only_doc: bool,
+    syntax_enabled: bool,
     palette: MonoPalette,
 ) -> Option<CoachAction> {
     if !state.open {
@@ -710,7 +878,8 @@ pub fn show_coach_panel(
                 palette.rule(),
             );
 
-            // Toolbar: [COACH] + mode tabs + config + close
+            // Toolbar: [COACH] + mode tabs + clear + config + close
+            let has_history = !state.current_turns().is_empty();
             pane_toolbar(ui, palette, "[COACH]", true, |ui, fg| {
                 if ui
                     .add(egui::Button::new(RichText::new("[X]").color(fg).small()).frame(false))
@@ -734,6 +903,17 @@ pub fn show_coach_panel(
                         state.refresh_downloaded_models();
                         state.refresh_disk_space_check(&state.builtin_model_id.clone());
                     }
+                }
+                if has_history
+                    && ui
+                        .add(
+                            egui::Button::new(RichText::new("[CLEAR]").color(palette.muted).small())
+                                .frame(false),
+                        )
+                        .on_hover_text("Clear conversation history for this sketch")
+                        .clicked()
+                {
+                    action = Some(CoachAction::ClearHistory);
                 }
                 ui.label(RichText::new("|").color(palette.muted).small());
 
@@ -1090,7 +1270,7 @@ pub fn show_coach_panel(
                 thin_hrule(ui, palette);
             }
 
-            // Scrollable response body
+            // Scrollable conversation body
             let input_height = 36.0;
             let body_height = (ui.available_height() - input_height - 2.0).max(80.0);
 
@@ -1098,27 +1278,11 @@ pub fn show_coach_panel(
                 .id_salt("hipparchia_coach_scroll")
                 .max_height(body_height)
                 .auto_shrink([false, false])
-                .stick_to_bottom(state.streaming)
+                .stick_to_bottom(true)
                 .show(ui, |ui| {
                     egui::Frame::NONE
                         .inner_margin(Margin::symmetric(8, 6))
                         .show(ui, |ui| {
-                            if let Some(diag) = &state.focused_diagnostic_summary {
-                                egui::Frame::NONE
-                                    .fill(palette.surface)
-                                    .stroke(palette.rule())
-                                    .inner_margin(Margin::symmetric(6, 3))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
-                                        ui.label(
-                                            RichText::new(format!("DIAG: {diag}"))
-                                                .color(palette.fg)
-                                                .small(),
-                                        );
-                                    });
-                                ui.add_space(6.0);
-                            }
-
                             // Built-in engine status banners (confirm experimental download, downloading, starting, error, not downloaded)
                             if state.engine == CoachEngine::BuiltIn {
                                 if let Some(confirm_id) =
@@ -1369,225 +1533,40 @@ pub fn show_coach_panel(
                                 ui.add_space(6.0);
                             }
 
-                            if state.mode == CoachMode::Code {
-                                if let Some(diff) = &state.code_diff {
-                                    if !diff.prose.is_empty() {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&diff.prose).color(palette.fg),
-                                            )
-                                            .wrap()
-                                            .selectable(true),
-                                        );
+                            let turns_snapshot: Vec<CoachTurn> = state.current_turns().to_vec();
+                            if turns_snapshot.is_empty() && !state.streaming {
+                                let intro = match state.mode {
+                                    CoachMode::Hint => {
+                                        "HINT mode: short nudge + reference link (no full code).\nClick [EXPLAIN] on any problem below, or ask about your sketch."
+                                    }
+                                    CoachMode::Explain => {
+                                        "EXPLAIN mode: beginner-friendly prose explanation of errors and Hipparchia APIs.\nClick [EXPLAIN] on any problem below, or ask a question."
+                                    }
+                                    CoachMode::Code => {
+                                        "CODE mode: suggests a minimal fix, shows changed lines, and compiles with rustc before [APPLY] appears."
+                                    }
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(intro).color(palette.muted).small(),
+                                    )
+                                    .wrap(),
+                                );
+                            } else {
+                                for (t_idx, turn) in turns_snapshot.iter().enumerate() {
+                                    if t_idx > 0 {
+                                        ui.add_space(6.0);
+                                        thin_hrule(ui, palette);
                                         ui.add_space(6.0);
                                     }
-                                    if diff.hunks.is_empty() {
-                                        ui.label(
-                                            RichText::new("(No lines changed.)")
-                                                .color(palette.muted)
-                                                .small(),
-                                        );
-                                    } else {
-                                        for (h_idx, hunk) in diff.hunks.iter().enumerate() {
-                                            if h_idx > 0 {
-                                                ui.add_space(4.0);
-                                            }
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&hunk.header)
-                                                        .color(palette.muted)
-                                                        .monospace()
-                                                        .small(),
-                                                )
-                                                .selectable(true),
-                                            );
-                                            for line in &hunk.lines {
-                                                let (prefix, color, strong, bg) = match line.kind {
-                                                    DiffLineKind::Add => {
-                                                        ('+', palette.fg, true, Some(palette.surface))
-                                                    }
-                                                    DiffLineKind::Del => {
-                                                        ('-', palette.muted, false, Some(palette.surface))
-                                                    }
-                                                    DiffLineKind::Context => {
-                                                        (' ', palette.muted, false, None)
-                                                    }
-                                                };
-                                                let mut rt = RichText::new(format!(
-                                                    "{prefix}{}",
-                                                    line.text
-                                                ))
-                                                .color(color)
-                                                .monospace()
-                                                .small();
-                                                if strong {
-                                                    rt = rt.strong();
-                                                }
-                                                if let Some(fill) = bg {
-                                                    rt = rt.background_color(fill);
-                                                }
-                                                ui.add(
-                                                    egui::Label::new(rt).wrap().selectable(true),
-                                                );
-                                            }
-                                        }
-                                    }
-                                } else if state.streaming || state.verifying_code {
-                                    let rationale = format_code_rationale(&state.response_text);
-                                    let display = if rationale.is_empty() {
-                                        "Generating minimal fix..."
-                                    } else {
-                                        rationale.as_str()
-                                    };
-                                    ui.add(
-                                        egui::Label::new(RichText::new(display).color(palette.fg))
-                                            .wrap()
-                                            .selectable(true),
+                                    render_coach_turn(
+                                        ui,
+                                        turn,
+                                        read_only_doc,
+                                        syntax_enabled,
+                                        palette,
+                                        &mut action,
                                     );
-                                } else if state.response_text.is_empty() {
-                                    ui.label(
-                                        RichText::new(
-                                            "CODE mode: suggests a minimal fix, shows changed lines, and compiles with rustc before [APPLY] appears.",
-                                        )
-                                        .color(palette.muted)
-                                        .small(),
-                                    );
-                                } else {
-                                    let rationale = format_code_rationale(&state.response_text);
-                                    if !rationale.is_empty() {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&rationale).color(palette.fg),
-                                            )
-                                            .wrap()
-                                            .selectable(true),
-                                        );
-                                    }
-                                }
-                            } else {
-                                let visible_text = if state.mode == CoachMode::Explain {
-                                    format_explain_response(&state.response_text, !state.streaming)
-                                } else {
-                                    state.response_text.clone()
-                                };
-                                if visible_text.is_empty() && !state.streaming {
-                                    let intro = match state.mode {
-                                        CoachMode::Hint => {
-                                            "HINT mode: short nudge + reference link (no full code).\nClick [EXPLAIN] on any problem below, or ask about your sketch."
-                                        }
-                                        CoachMode::Explain => {
-                                            "EXPLAIN mode: beginner-friendly prose explanation of errors and Hipparchia APIs.\nClick [EXPLAIN] on any problem below, or ask a question."
-                                        }
-                                        CoachMode::Code => unreachable!(),
-                                    };
-                                    ui.label(RichText::new(intro).color(palette.muted).small());
-                                } else if !visible_text.is_empty() {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&visible_text).color(palette.fg),
-                                        )
-                                        .wrap()
-                                        .selectable(true),
-                                    );
-                                }
-                            }
-
-                            if state.streaming {
-                                ui.add_space(4.0);
-                                ui.label(RichText::new("...").color(palette.muted).small());
-                            }
-
-                            // Reference links retrieved via BM25
-                            if !state.retrieved_docs.is_empty() {
-                                ui.add_space(8.0);
-                                thin_hrule(ui, palette);
-                                ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new("REF:").color(palette.muted).small());
-                                    for doc in &state.retrieved_docs {
-                                        ui.hyperlink_to(
-                                            RichText::new(format!("[{}]", doc.title))
-                                                .color(palette.fg)
-                                                .small(),
-                                            doc.url,
-                                        );
-                                    }
-                                });
-                            }
-
-                            // CODE mode compile gate status & [APPLY] button
-                            if state.mode == CoachMode::Code {
-                                if state.verifying_code {
-                                    ui.add_space(6.0);
-                                    egui::Frame::NONE
-                                        .fill(palette.surface)
-                                        .stroke(palette.rule())
-                                        .inner_margin(Margin::symmetric(6, 4))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new("[VERIFYING FIX WITH RUSTC...]")
-                                                    .color(palette.muted)
-                                                    .small(),
-                                            );
-                                        });
-                                } else if let Some(verify) = &state.code_verify {
-                                    ui.add_space(6.0);
-                                    match verify {
-                                        CodeVerifyResult::Verified { code } => {
-                                            egui::Frame::NONE
-                                                .fill(palette.surface)
-                                                .stroke(palette.strong_rule())
-                                                .inner_margin(Margin::symmetric(6, 4))
-                                                .show(ui, |ui| {
-                                                    ui.horizontal_wrapped(|ui| {
-                                                        ui.label(
-                                                            RichText::new("[BUILDS OK]")
-                                                                .color(palette.fg)
-                                                                .strong()
-                                                                .small(),
-                                                        );
-                                                        if read_only_doc {
-                                                            ui.label(
-                                                                RichText::new(
-                                                                    "Read-only example ([DUP] first)",
-                                                                )
-                                                                .color(palette.muted)
-                                                                .small(),
-                                                            );
-                                                        } else if ui
-                                                            .button(
-                                                                RichText::new("[APPLY]").strong(),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            action = Some(
-                                                                CoachAction::ApplyVerifiedCode(
-                                                                    code.clone(),
-                                                                ),
-                                                            );
-                                                        }
-                                                    });
-                                                });
-                                        }
-                                        CodeVerifyResult::NoBuildingFix { reason } => {
-                                            egui::Frame::NONE
-                                                .fill(palette.surface)
-                                                .stroke(palette.rule())
-                                                .inner_margin(Margin::symmetric(6, 4))
-                                                .show(ui, |ui| {
-                                                    ui.label(
-                                                        RichText::new("No building fix was found.")
-                                                            .color(palette.fg)
-                                                            .small(),
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(reason)
-                                                            .color(palette.muted)
-                                                            .small(),
-                                                    );
-                                                });
-                                        }
-                                    }
                                 }
                             }
                         });
@@ -1632,6 +1611,517 @@ pub fn show_coach_panel(
         });
 
     action
+}
+
+fn render_coach_turn(
+    ui: &mut egui::Ui,
+    turn: &CoachTurn,
+    read_only_doc: bool,
+    syntax_enabled: bool,
+    palette: MonoPalette,
+    action: &mut Option<CoachAction>,
+) {
+    // 1. User message row (monochrome surface + crisp 2px left border)
+    let user_resp = egui::Frame::NONE
+        .fill(palette.surface)
+        .inner_margin(Margin {
+            left: 8,
+            right: 6,
+            top: 4,
+            bottom: 4,
+        })
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let mut job = LayoutJob::default();
+            job.append(
+                "> ",
+                0.0,
+                TextFormat {
+                    font_id: FontId::monospace(FONT_SIZE),
+                    color: palette.muted,
+                    ..Default::default()
+                },
+            );
+            job.append(
+                &turn.user_label,
+                0.0,
+                TextFormat {
+                    font_id: FontId::monospace(FONT_SIZE),
+                    color: palette.fg,
+                    ..Default::default()
+                },
+            );
+            ui.add(egui::Label::new(job).wrap().selectable(true));
+        });
+    let r = user_resp.response.rect;
+    ui.painter().line_segment(
+        [
+            egui::pos2(r.left() + 1.0, r.top()),
+            egui::pos2(r.left() + 1.0, r.bottom()),
+        ],
+        egui::Stroke::new(2.0, palette.fg),
+    );
+
+    ui.add_space(5.0);
+
+    // 2. Collapsed [THOUGHTS] toggle when non-empty and closed/finished (off by default)
+    if !turn.is_thinking && !turn.thoughts.is_empty() {
+        egui::CollapsingHeader::new(RichText::new("[THOUGHTS]").color(palette.muted).small())
+            .id_salt(("coach_thoughts", turn.id))
+            .default_open(false)
+            .show(ui, |ui| {
+                egui::Frame::NONE
+                    .fill(palette.surface)
+                    .stroke(palette.rule())
+                    .inner_margin(Margin::same(5))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&turn.thoughts).color(palette.muted).small(),
+                            )
+                            .wrap()
+                            .selectable(true),
+                        );
+                    });
+            });
+        ui.add_space(4.0);
+    }
+
+    // 3. Thinking placeholder while streaming inside an unclosed <think>
+    if turn.streaming && turn.is_thinking && turn.answer_text.is_empty() {
+        ui.label(RichText::new("Thinking...").color(palette.muted).small());
+    }
+
+    // 4. Formatted Markdown body (cached blocks, zero per-frame re-parsing)
+    if !turn.parsed_blocks.is_empty() {
+        render_markdown_blocks(
+            ui,
+            turn.id,
+            &turn.parsed_blocks,
+            syntax_enabled,
+            palette,
+        );
+    }
+
+    // 5. CODE mode monochrome unified diff hunks
+    if turn.mode == CoachMode::Code {
+        if let Some(diff) = &turn.code_diff {
+            if !turn.parsed_blocks.is_empty() {
+                ui.add_space(5.0);
+            }
+            egui::Frame::NONE
+                .fill(palette.bg)
+                .stroke(palette.rule())
+                .inner_margin(Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    if diff.hunks.is_empty() {
+                        ui.label(
+                            RichText::new("(No lines changed.)")
+                                .color(palette.muted)
+                                .small(),
+                        );
+                    } else {
+                        for (h_idx, hunk) in diff.hunks.iter().enumerate() {
+                            if h_idx > 0 {
+                                ui.add_space(4.0);
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&hunk.header)
+                                        .color(palette.muted)
+                                        .monospace()
+                                        .small(),
+                                )
+                                .selectable(true),
+                            );
+                            for line in &hunk.lines {
+                                let (prefix, color, strong, bg) = match line.kind {
+                                    DiffLineKind::Add => {
+                                        ('+', palette.fg, true, Some(palette.surface))
+                                    }
+                                    DiffLineKind::Del => {
+                                        ('-', palette.muted, false, Some(palette.surface))
+                                    }
+                                    DiffLineKind::Context => (' ', palette.muted, false, None),
+                                };
+                                let mut rt = RichText::new(format!("{prefix}{}", line.text))
+                                    .color(color)
+                                    .monospace()
+                                    .small();
+                                if strong {
+                                    rt = rt.strong();
+                                }
+                                if let Some(fill) = bg {
+                                    rt = rt.background_color(fill);
+                                }
+                                ui.add(egui::Label::new(rt).wrap().selectable(true));
+                            }
+                        }
+                    }
+                });
+        }
+    }
+
+    // 6. Per-turn error box with collapsible [DETAILS]
+    if let Some(err) = &turn.error {
+        ui.add_space(4.0);
+        let formatted = format_coach_error(err);
+        egui::Frame::NONE
+            .fill(palette.surface)
+            .stroke(palette.strong_rule())
+            .inner_margin(Margin::same(6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(RichText::new(&formatted.summary).color(palette.fg).small())
+                        .wrap(),
+                );
+                if let Some(details) = &formatted.details {
+                    ui.add_space(3.0);
+                    egui::CollapsingHeader::new(
+                        RichText::new("[DETAILS]").color(palette.muted).small(),
+                    )
+                    .id_salt(("coach_turn_error_details", turn.id))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(details).color(palette.muted).small())
+                                .wrap()
+                                .selectable(true),
+                        );
+                    });
+                }
+            });
+    }
+
+    if turn.streaming && !turn.is_thinking {
+        ui.add_space(3.0);
+        ui.label(RichText::new("...").color(palette.muted).small());
+    }
+
+    // 7. Reference links retrieved via BM25
+    if !turn.retrieved_docs.is_empty() {
+        ui.add_space(5.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("REF:").color(palette.muted).small());
+            for doc in &turn.retrieved_docs {
+                ui.hyperlink_to(
+                    RichText::new(format!("[{}]", doc.title))
+                        .color(palette.fg)
+                        .small(),
+                    doc.url,
+                );
+            }
+        });
+    }
+
+    // 8. CODE mode compile gate status & [APPLY] button
+    if turn.mode == CoachMode::Code {
+        if turn.verifying_code {
+            ui.add_space(5.0);
+            egui::Frame::NONE
+                .fill(palette.surface)
+                .stroke(palette.rule())
+                .inner_margin(Margin::symmetric(6, 4))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("[VERIFYING FIX WITH RUSTC...]")
+                            .color(palette.muted)
+                            .small(),
+                    );
+                });
+        } else if let Some(verify) = &turn.code_verify {
+            ui.add_space(5.0);
+            match verify {
+                CodeVerifyResult::Verified { code } => {
+                    egui::Frame::NONE
+                        .fill(palette.surface)
+                        .stroke(palette.strong_rule())
+                        .inner_margin(Margin::symmetric(6, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new("[BUILDS OK]")
+                                        .color(palette.fg)
+                                        .strong()
+                                        .small(),
+                                );
+                                if read_only_doc {
+                                    ui.label(
+                                        RichText::new("Read-only example ([DUP] first)")
+                                            .color(palette.muted)
+                                            .small(),
+                                    );
+                                } else if ui.button(RichText::new("[APPLY]").strong()).clicked() {
+                                    *action = Some(CoachAction::ApplyVerifiedCode(code.clone()));
+                                }
+                            });
+                        });
+                }
+                CodeVerifyResult::NoBuildingFix { reason } => {
+                    egui::Frame::NONE
+                        .fill(palette.surface)
+                        .stroke(palette.rule())
+                        .inner_margin(Margin::symmetric(6, 4))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("No building fix was found.")
+                                    .color(palette.fg)
+                                    .small(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(reason).color(palette.muted).small(),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct InlineStyle {
+    bold: bool,
+    italic: bool,
+    base_size: f32,
+}
+
+fn inlines_contain_link(inlines: &[MdInline]) -> bool {
+    inlines.iter().any(|node| match node {
+        MdInline::Link { .. } => true,
+        MdInline::Bold(children) | MdInline::Italic(children) => inlines_contain_link(children),
+        MdInline::Text(_) | MdInline::Code(_) => false,
+    })
+}
+
+fn append_inlines_to_job(
+    job: &mut LayoutJob,
+    inlines: &[MdInline],
+    style: InlineStyle,
+    palette: MonoPalette,
+) {
+    for node in inlines {
+        match node {
+            MdInline::Text(t) => {
+                let size = if style.bold {
+                    style.base_size + 0.5
+                } else {
+                    style.base_size
+                };
+                job.append(
+                    t,
+                    0.0,
+                    TextFormat {
+                        font_id: FontId::monospace(size),
+                        color: palette.fg,
+                        italics: style.italic,
+                        ..Default::default()
+                    },
+                );
+            }
+            MdInline::Code(code) => {
+                job.append(
+                    code,
+                    0.0,
+                    TextFormat {
+                        font_id: FontId::monospace(SMALL_FONT_SIZE),
+                        color: palette.fg,
+                        background: palette.surface,
+                        ..Default::default()
+                    },
+                );
+            }
+            MdInline::Bold(children) => {
+                append_inlines_to_job(
+                    job,
+                    children,
+                    InlineStyle {
+                        bold: true,
+                        ..style
+                    },
+                    palette,
+                );
+            }
+            MdInline::Italic(children) => {
+                append_inlines_to_job(
+                    job,
+                    children,
+                    InlineStyle {
+                        italic: true,
+                        ..style
+                    },
+                    palette,
+                );
+            }
+            MdInline::Link { label, .. } => {
+                job.append(
+                    label,
+                    0.0,
+                    TextFormat {
+                        font_id: FontId::monospace(style.base_size),
+                        color: palette.fg,
+                        underline: egui::Stroke::new(1.0, palette.fg),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn render_inline_nodes(
+    ui: &mut egui::Ui,
+    inlines: &[MdInline],
+    style: InlineStyle,
+    palette: MonoPalette,
+) {
+    if !inlines_contain_link(inlines) {
+        let mut job = LayoutJob::default();
+        append_inlines_to_job(&mut job, inlines, style, palette);
+        ui.add(egui::Label::new(job).wrap().selectable(true));
+        return;
+    }
+
+    // Contains one or more clickable links: lay out inline spans + clickable hyperlinks.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let mut pending = LayoutJob::default();
+        let flush_pending = |ui: &mut egui::Ui, pending: &mut LayoutJob| {
+            if !pending.is_empty() {
+                let job = std::mem::take(pending);
+                ui.add(egui::Label::new(job).wrap().selectable(true));
+            }
+        };
+
+        for node in inlines {
+            match node {
+                MdInline::Link { label, url } => {
+                    flush_pending(ui, &mut pending);
+                    ui.hyperlink_to(
+                        RichText::new(label)
+                            .color(palette.fg)
+                            .underline()
+                            .size(style.base_size),
+                        url,
+                    );
+                }
+                other => {
+                    append_inlines_to_job(&mut pending, std::slice::from_ref(other), style, palette);
+                }
+            }
+        }
+        flush_pending(ui, &mut pending);
+    });
+}
+
+fn render_markdown_blocks(
+    ui: &mut egui::Ui,
+    turn_id: u64,
+    blocks: &[MdBlock],
+    syntax_enabled: bool,
+    palette: MonoPalette,
+) {
+    for (b_idx, block) in blocks.iter().enumerate() {
+        if b_idx > 0 {
+            ui.add_space(5.0);
+        }
+        match block {
+            MdBlock::Heading { inlines, .. } => {
+                render_inline_nodes(
+                    ui,
+                    inlines,
+                    InlineStyle {
+                        bold: true,
+                        italic: false,
+                        base_size: FONT_SIZE + 1.0,
+                    },
+                    palette,
+                );
+            }
+            MdBlock::Paragraph(inlines) => {
+                render_inline_nodes(
+                    ui,
+                    inlines,
+                    InlineStyle {
+                        bold: false,
+                        italic: false,
+                        base_size: FONT_SIZE,
+                    },
+                    palette,
+                );
+            }
+            MdBlock::BulletList(items) => {
+                for item in items {
+                    ui.horizontal_top(|ui| {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("-").color(palette.muted));
+                        ui.vertical(|ui| {
+                            render_inline_nodes(
+                                ui,
+                                item,
+                                InlineStyle {
+                                    bold: false,
+                                    italic: false,
+                                    base_size: FONT_SIZE,
+                                },
+                                palette,
+                            );
+                        });
+                    });
+                }
+            }
+            MdBlock::OrderedList(items) => {
+                for item in items {
+                    ui.horizontal_top(|ui| {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(format!("{}.", item.num)).color(palette.muted));
+                        ui.vertical(|ui| {
+                            render_inline_nodes(
+                                ui,
+                                &item.inlines,
+                                InlineStyle {
+                                    bold: false,
+                                    italic: false,
+                                    base_size: FONT_SIZE,
+                                },
+                                palette,
+                            );
+                        });
+                    });
+                }
+            }
+            MdBlock::CodeBlock { lang, code, .. } => {
+                egui::Frame::NONE
+                    .fill(palette.surface)
+                    .stroke(palette.rule())
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        if !lang.is_empty() {
+                            ui.label(RichText::new(lang).color(palette.muted).small());
+                            thin_hrule(ui, palette);
+                            ui.add_space(3.0);
+                        }
+                        ScrollArea::horizontal()
+                            .id_salt(("coach_code_block", turn_id, b_idx))
+                            .show(ui, |ui| {
+                                let job = build_code_block_layout_job(
+                                    code,
+                                    lang,
+                                    palette,
+                                    syntax_enabled,
+                                    SMALL_FONT_SIZE,
+                                );
+                                ui.add(egui::Label::new(job).selectable(true));
+                            });
+                    });
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1708,5 +2198,216 @@ mod tests {
             state.pending_download_confirm_model_id.as_deref(),
             Some("codestral-22b")
         );
+    }
+
+    #[test]
+    fn per_sketch_history_tracks_order_switches_and_clears_cleanly() {
+        let mut state = CoachPaneState::default();
+        state.set_active_sketch("example:dither".to_string());
+
+        state.push_turn(
+            CoachMode::Hint,
+            "[HINT] How does dithering work?".to_string(),
+            "How does dithering work?".to_string(),
+            Vec::new(),
+        );
+        if let Some(t) = state.active_turn_mut() {
+            t.raw_response = "<think>\n\n</think>\n\nUses **Floyd-Steinberg**.".to_string();
+            t.streaming = false;
+            t.sync_derived();
+        }
+        state.push_turn(
+            CoachMode::Hint,
+            "[HINT] What about the circle?".to_string(),
+            "What about the circle?".to_string(),
+            Vec::new(),
+        );
+        if let Some(t) = state.active_turn_mut() {
+            t.raw_response = "<think>check circle</think>\nAnimated via `frame_count()`.".to_string();
+            t.streaming = false;
+            t.sync_derived();
+        }
+
+        assert_eq!(state.current_turns().len(), 2);
+        assert_eq!(state.current_turns()[0].user_label, "[HINT] How does dithering work?");
+        assert_eq!(state.current_turns()[1].user_label, "[HINT] What about the circle?");
+        assert_eq!(state.current_turns()[0].thoughts, "");
+        assert_eq!(state.current_turns()[1].thoughts, "check circle");
+        let hist = state.recent_history_for_prompt();
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0].user, "How does dithering work?");
+        assert_eq!(hist[0].assistant, "Uses **Floyd-Steinberg**.");
+        assert_eq!(hist[1].assistant, "Animated via `frame_count()`.");
+
+        // Switch to another sketch -> separate history; switch back -> preserved
+        state.set_active_sketch("example:gradient".to_string());
+        assert!(state.current_turns().is_empty());
+        state.push_turn(
+            CoachMode::Explain,
+            "[EXPLAIN] Explain gradient".to_string(),
+            "Explain gradient".to_string(),
+            Vec::new(),
+        );
+        assert_eq!(state.current_turns().len(), 1);
+
+        state.set_active_sketch("example:dither".to_string());
+        assert_eq!(state.current_turns().len(), 2);
+
+        // Clear only clears active sketch
+        state.clear_current_history();
+        assert!(state.current_turns().is_empty());
+        state.set_active_sketch("example:gradient".to_string());
+        assert_eq!(state.current_turns().len(), 1);
+    }
+
+    fn collect_rendered_text(shapes: &[egui::epaint::ClippedShape]) -> String {
+        fn visit_shape(shape: &egui::epaint::Shape, out: &mut String) {
+            match shape {
+                egui::epaint::Shape::Text(ts) => {
+                    out.push_str(ts.galley.text());
+                    out.push('\n');
+                }
+                egui::epaint::Shape::Vec(children) => {
+                    for ch in children {
+                        visit_shape(ch, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = String::new();
+        for cs in shapes {
+            visit_shape(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn headless_egui_renders_coach_thread_markdown_diff_and_strips_think_in_both_themes() {
+        use crate::coach::format_code_diff_summary;
+        use crate::theme::{apply_theme, install_embedded_font};
+
+        let mut state = CoachPaneState {
+            open: true,
+            opted_in: true,
+            ..CoachPaneState::default()
+        };
+        state.set_active_sketch("example:dither".to_string());
+
+        // Turn 1: empty think block + rich markdown (headings, bold, italic, code, lists, Rust/WGSL fenced blocks, link)
+        state.push_turn(
+            CoachMode::Hint,
+            "[HINT] How does the dithering work?".to_string(),
+            "How does the dithering work?".to_string(),
+            Vec::new(),
+        );
+        if let Some(t) = state.active_turn_mut() {
+            t.raw_response = concat!(
+                "<think>\n\n</think>\n\n",
+                "## Floyd-Steinberg\n\n",
+                "Uses **Floyd-Steinberg** and *error diffusion* with `dither(DitherAlgorithm::Floyd, 3)`.\n\n",
+                "- Bullet item with [dither docs](https://timrodenbroeker.github.io/hipparchia/reference/dither/)\n\n",
+                "1. Step one\n2. Step two\n\n",
+                "```rust\nfn draw() { fill(127); }\n```\n\n",
+                "```wgsl\nfn shade(uv: vec2f, color: vec4f) -> vec4f { return color; }\n```",
+            )
+            .to_string();
+            t.streaming = false;
+            t.sync_derived();
+        }
+
+        // Turn 2: non-empty think block (should show collapsed [THOUGHTS], never raw <think>)
+        state.push_turn(
+            CoachMode::Explain,
+            "[EXPLAIN] line 32: E0308: mismatched types".to_string(),
+            "[EXPLAIN] line 32: E0308: mismatched types".to_string(),
+            Vec::new(),
+        );
+        if let Some(t) = state.active_turn_mut() {
+            t.raw_response = "<think>Check circle signature</think>\nPass `f32` values like `30.0`."
+                .to_string();
+            t.streaming = false;
+            t.sync_derived();
+        }
+
+        // Turn 3: verified CODE diff + [APPLY]
+        state.push_turn(
+            CoachMode::Code,
+            "[CODE] Fix line 5".to_string(),
+            "Fix line 5".to_string(),
+            Vec::new(),
+        );
+        if let Some(t) = state.active_turn_mut() {
+            let orig = "fn draw() {\n    circle(64, 64, 30);\n}\n";
+            let fixed = "fn draw() {\n    circle(64.0, 64.0, 30.0);\n}\n";
+            t.raw_response = "Convert ints to `f32`.\n```rust\ncircle(64.0, 64.0, 30.0);\n```".to_string();
+            t.streaming = false;
+            t.code_verify = Some(CodeVerifyResult::Verified {
+                code: fixed.to_string(),
+            });
+            t.code_diff = Some(format_code_diff_summary(&t.raw_response, orig, fixed, 1));
+            t.sync_derived();
+        }
+
+        // Turn 4: streaming open <think> (should hide open think and show Thinking...)
+        state.push_turn(
+            CoachMode::Hint,
+            "[HINT] What about the circle?".to_string(),
+            "What about the circle?".to_string(),
+            Vec::new(),
+        );
+        if let Some(t) = state.active_turn_mut() {
+            t.raw_response = "<think>secret unclosed reasoning".to_string();
+            t.streaming = true;
+            t.sync_derived();
+        }
+
+        for dark_mode in [true, false] {
+            for syntax_enabled in [true, false] {
+                let ctx = egui::Context::default();
+                install_embedded_font(&ctx);
+                let palette = apply_theme(&ctx, dark_mode);
+
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(900.0, 1200.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut full_output = ctx.run_ui(raw_input, |ui| {
+                    let _ = show_coach_panel(ui, &mut state, false, syntax_enabled, palette);
+                });
+
+                let rendered = collect_rendered_text(&full_output.shapes);
+                full_output.textures_delta.clear();
+                assert!(
+                    rendered.contains("[HINT] How does the dithering work?"),
+                    "user question must be visible in thread (dark={dark_mode})"
+                );
+                assert!(
+                    rendered.contains("[EXPLAIN] line 32: E0308: mismatched types"),
+                    "diagnostic action label must be visible in thread"
+                );
+                assert!(rendered.contains("Floyd-Steinberg"));
+                assert!(rendered.contains("dither(DitherAlgorithm::Floyd, 3)"));
+                assert!(rendered.contains("[THOUGHTS]"), "non-empty thoughts should show [THOUGHTS] toggle");
+                assert!(
+                    !rendered.contains("Check circle signature"),
+                    "collapsed thoughts must stay hidden by default"
+                );
+                assert!(rendered.contains("[CLEAR]"), "[CLEAR] must be visible when thread is non-empty");
+                assert!(rendered.contains("[BUILDS OK]") && rendered.contains("[APPLY]"));
+                assert!(rendered.contains("Thinking..."));
+                assert!(
+                    !rendered.contains("<think>") && !rendered.contains("</think>"),
+                    "raw think tags must never render in egui output"
+                );
+                assert!(
+                    !rendered.contains("secret unclosed reasoning"),
+                    "open streaming think content must stay hidden"
+                );
+            }
+        }
     }
 }

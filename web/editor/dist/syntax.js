@@ -321,6 +321,14 @@ function tokenizeWgslSegment(seg, state, out) {
     }
 }
 /**
+ * Single-pass WGSL line tokenizer matching `crates/hipparchia-editor/src/syntax.rs`.
+ */
+export function tokenizeWgslLine(line, state) {
+    const out = [];
+    tokenizeWgslSegment(line, state, out);
+    return out;
+}
+/**
  * Single-pass Rust line tokenizer matching `crates/hipparchia-editor/src/syntax.rs`.
  */
 export function tokenizeRustLine(line, state) {

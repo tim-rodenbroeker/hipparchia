@@ -2,11 +2,12 @@ use crate::autocomplete::{
     merge_diagnostics, AutocompletePlugin, AutocompleteState, LiveWgslChecker,
 };
 use crate::coach::{
-    assemble_prompt_with_budget, format_code_diff_summary, format_explain_response,
+    assemble_prompt_with_budget, format_code_diff_summary,
     resolve_coach_engine, spawn_coach_request, spawn_fetch_models, spawn_model_download,
     spawn_start_sidecar, CoachEvent, CoachMode, CoachPromptContext, CodeVerifyResult,
     DEFAULT_COACH_ENDPOINT, DEFAULT_COACH_MODEL,
 };
+use crate::coach_format::{format_history_user_text, format_user_turn_label};
 use crate::coach_models::{
     default_builtin_model, default_models_dir, is_model_downloaded, model_file_path,
     remove_downloaded_model, resolve_builtin_model, ModelDownloadError,
@@ -580,6 +581,9 @@ impl EditorApp {
                 self.highlighted_line = None;
                 self.cursor_line_col = (1, 1);
                 self.document = Some(DocumentSource::UserFile(path.clone()));
+                self.cancel_active_coach_request();
+                self.coach
+                    .set_active_sketch(format!("file:{}", path.display()));
                 self.install_watcher(path, ctx);
                 self.trigger_current_build();
             }
@@ -607,6 +611,9 @@ impl EditorApp {
         self.highlighted_line = None;
         self.cursor_line_col = (1, 1);
         self.document = Some(DocumentSource::ReadOnlyExample(example));
+        self.cancel_active_coach_request();
+        self.coach
+            .set_active_sketch(format!("example:{}", example.id));
         self.trigger_current_build();
     }
 
@@ -1008,6 +1015,12 @@ impl EditorApp {
         self.coach.active_request_id = self.coach.active_request_id.wrapping_add(1);
         self.coach.streaming = false;
         self.coach.verifying_code = false;
+        if let Some(turn) = self.coach.active_turn_mut() {
+            turn.streaming = false;
+            turn.verifying_code = false;
+            turn.sync_derived();
+        }
+        self.coach.active_turn_id = None;
     }
 
     fn cancel_active_coach_download(&mut self) {
@@ -1110,7 +1123,8 @@ impl EditorApp {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         self.coach.sidecar_cancel = Some(Arc::clone(&cancel_flag));
 
-        let config = SidecarStartConfig::new(binary_path, model_path, model.id.to_string());
+        let mut config = SidecarStartConfig::new(binary_path, model_path, model.id.to_string());
+        config.gpu_layers = self.settings.ai_gpu_layers;
         let tx = self.coach_tx.clone();
         let ctx_clone = ctx.clone();
         spawn_start_sidecar(
@@ -1169,18 +1183,12 @@ impl EditorApp {
         self.coach.streaming = true;
         self.coach.verifying_code = false;
         self.coach.server_error = None;
-        self.coach.response_text.clear();
-        self.coach.code_verify = None;
-        self.coach.code_diff = None;
         self.coach.request_sketch_source = Some(self.code.clone());
-        self.coach.focused_diagnostic_summary = focused_diagnostic.as_ref().map(|d| {
-            format!(
-                "line {}:{} {}",
-                d.line_start,
-                d.column_start,
-                d.display_headline()
-            )
-        });
+
+        let user_label = format_user_turn_label(mode, &question, focused_diagnostic.as_ref());
+        let history_user_text =
+            format_history_user_text(mode, &question, focused_diagnostic.as_ref());
+        let history = self.coach.recent_history_for_prompt();
 
         let prompt_ctx = CoachPromptContext {
             mode,
@@ -1188,11 +1196,16 @@ impl EditorApp {
             sketch_source: self.code.clone(),
             diagnostics: self.diagnostics.clone(),
             focused_diagnostic,
+            history,
         };
         let context_window = self.coach.active_context_window();
         let assembled = assemble_prompt_with_budget(&prompt_ctx, context_window);
-        self.coach.retrieved_docs = assembled.retrieved_docs.clone();
-        self.coach.last_context = Some(prompt_ctx);
+        self.coach.push_turn(
+            mode,
+            user_label,
+            history_user_text,
+            assembled.retrieved_docs.clone(),
+        );
 
         let toolchain = self.toolchain_status.toolchain().cloned();
         let compiler_config = self.compiler_config.clone();
@@ -1335,7 +1348,10 @@ impl EditorApp {
                     if request_id != self.coach.active_request_id {
                         continue;
                     }
-                    self.coach.response_text.push_str(&chunk);
+                    if let Some(turn) = self.coach.active_turn_mut() {
+                        turn.raw_response.push_str(&chunk);
+                        turn.sync_derived();
+                    }
                 }
                 CoachEvent::VerifyingCode { request_id } => {
                     if request_id != self.coach.active_request_id {
@@ -1343,6 +1359,11 @@ impl EditorApp {
                     }
                     self.coach.streaming = false;
                     self.coach.verifying_code = true;
+                    if let Some(turn) = self.coach.active_turn_mut() {
+                        turn.streaming = false;
+                        turn.verifying_code = true;
+                        turn.sync_derived();
+                    }
                 }
                 CoachEvent::Finished {
                     request_id,
@@ -1355,28 +1376,32 @@ impl EditorApp {
                     self.coach.streaming = false;
                     self.coach.verifying_code = false;
                     self.coach.cancel_flag = None;
-                    if self.coach.response_text.is_empty() {
-                        self.coach.response_text = full_text;
-                    }
-                    if self.coach.mode == CoachMode::Explain {
-                        self.coach.response_text =
-                            format_explain_response(&self.coach.response_text, true);
-                    } else if self.coach.mode == CoachMode::Code {
-                        if let Some(CodeVerifyResult::Verified { code }) = &code_verify {
-                            let orig = self
-                                .coach
-                                .request_sketch_source
-                                .as_deref()
-                                .unwrap_or(&self.code);
-                            self.coach.code_diff = Some(format_code_diff_summary(
-                                &self.coach.response_text,
-                                orig,
-                                code,
-                                2,
-                            ));
+                    let orig = self
+                        .coach
+                        .request_sketch_source
+                        .as_deref()
+                        .unwrap_or(&self.code)
+                        .to_string();
+                    if let Some(turn) = self.coach.active_turn_mut() {
+                        turn.streaming = false;
+                        turn.verifying_code = false;
+                        if turn.raw_response.is_empty() {
+                            turn.raw_response = full_text;
                         }
+                        if turn.mode == CoachMode::Code {
+                            if let Some(CodeVerifyResult::Verified { code }) = &code_verify {
+                                turn.code_diff = Some(format_code_diff_summary(
+                                    &turn.raw_response,
+                                    &orig,
+                                    code,
+                                    2,
+                                ));
+                            }
+                        }
+                        turn.code_verify = code_verify;
+                        turn.sync_derived();
                     }
-                    self.coach.code_verify = code_verify;
+                    self.coach.active_turn_id = None;
                 }
                 CoachEvent::Failed { request_id, error } => {
                     if request_id != self.coach.active_request_id {
@@ -1385,7 +1410,15 @@ impl EditorApp {
                     self.coach.streaming = false;
                     self.coach.verifying_code = false;
                     self.coach.cancel_flag = None;
-                    self.coach.server_error = Some(error);
+                    if let Some(turn) = self.coach.active_turn_mut() {
+                        turn.streaming = false;
+                        turn.verifying_code = false;
+                        turn.error = Some(error);
+                        turn.sync_derived();
+                    } else {
+                        self.coach.server_error = Some(error);
+                    }
+                    self.coach.active_turn_id = None;
                 }
                 CoachEvent::Cancelled { request_id } => {
                     if request_id != self.coach.active_request_id {
@@ -1394,6 +1427,12 @@ impl EditorApp {
                     self.coach.streaming = false;
                     self.coach.verifying_code = false;
                     self.coach.cancel_flag = None;
+                    if let Some(turn) = self.coach.active_turn_mut() {
+                        turn.streaming = false;
+                        turn.verifying_code = false;
+                        turn.sync_derived();
+                    }
+                    self.coach.active_turn_id = None;
                 }
             }
         }
@@ -1541,11 +1580,11 @@ impl EditorApp {
             }
             CoachAction::SwitchMode(mode) => {
                 self.coach.mode = mode;
-                self.coach.code_verify = None;
-                self.coach.code_diff = None;
-                if let Some(prev) = self.coach.last_context.clone() {
-                    self.submit_coach_request(mode, prev.question, prev.focused_diagnostic, ctx);
-                }
+            }
+            CoachAction::ClearHistory => {
+                self.cancel_active_coach_request();
+                self.coach.server_error = None;
+                self.coach.clear_current_history();
             }
             CoachAction::SubmitQuestion(question) => {
                 let diag = if question.trim().is_empty() {
@@ -2703,7 +2742,13 @@ impl eframe::App for EditorApp {
         self.render_code_pane(ui);
         if self.coach_allowed && self.coach.open {
             let read_only = self.is_read_only();
-            if let Some(action) = show_coach_panel(ui, &mut self.coach, read_only, self.palette) {
+            if let Some(action) = show_coach_panel(
+                ui,
+                &mut self.coach,
+                read_only,
+                self.syntax_enabled,
+                self.palette,
+            ) {
                 self.handle_coach_action(action, &ctx);
             }
         }

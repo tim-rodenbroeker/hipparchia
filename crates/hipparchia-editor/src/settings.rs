@@ -56,6 +56,9 @@ pub struct EditorSettings {
     pub ai_endpoint: Option<String>,
     /// Optional configured local model name for "My own server" (default `qwen2.5-coder:1.5b`).
     pub ai_model: Option<String>,
+    /// Optional explicit `-ngl` GPU layer offload for the built-in `llama-server`
+    /// (`None` = full offload; lower values reduce GPU contention with animating sketches).
+    pub ai_gpu_layers: Option<u32>,
     /// Off switch (`update_check=off`) disabling automatic update checks on launch.
     pub update_check_disabled: bool,
     /// Unix timestamp (seconds) of the last completed GitHub release update check.
@@ -151,6 +154,11 @@ impl EditorSettings {
                 "ai_model" if !value.is_empty() => {
                     settings.ai_model = Some(value.to_string());
                 }
+                "ai_gpu_layers" => {
+                    if let Ok(n) = value.parse::<u32>() {
+                        settings.ai_gpu_layers = Some(n);
+                    }
+                }
                 "update_check" => match value.to_ascii_lowercase().as_str() {
                     "off" | "disabled" | "false" | "0" => settings.update_check_disabled = true,
                     "on" | "enabled" | "true" | "1" => settings.update_check_disabled = false,
@@ -206,6 +214,9 @@ impl EditorSettings {
                 out.push_str(&format!("ai_model={}\n", model.trim()));
             }
         }
+        if let Some(layers) = self.ai_gpu_layers {
+            out.push_str(&format!("ai_gpu_layers={layers}\n"));
+        }
         if self.update_check_disabled {
             out.push_str("update_check=off\n");
         }
@@ -243,6 +254,7 @@ mod tests {
             ai_experimental_models: true,
             ai_endpoint: Some("http://localhost:8080/v1".to_string()),
             ai_model: Some("llama3.2:1b".to_string()),
+            ai_gpu_layers: Some(16),
             update_check_disabled: true,
             update_last_check: Some(1_700_000_123),
             update_skipped_version: Some("0.2.0".to_string()),

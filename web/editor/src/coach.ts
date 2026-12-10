@@ -11,7 +11,28 @@ import {
   COACH_REFERENCE_DOCS,
   type CoachRefDoc,
 } from "./coach_catalogue.js";
+import {
+  isThinkingCapableModel,
+  splitThinkingOutput,
+} from "./coach_format.js";
 import type { CompilerDiagnostic } from "./diagnostics.js";
+
+export {
+  formatHistoryUserText,
+  formatUserTurnLabel,
+  isSafeLinkUrl,
+  isThinkingCapableModel,
+  mdBlockKey,
+  parseCoachMarkdown,
+  parseInlineMarkdown,
+  renderCoachMarkdownToHtml,
+  renderHighlightedCodeBlockHtml,
+  renderMdBlockToHtml,
+  splitThinkingOutput,
+  type MdBlock,
+  type MdInline,
+  type ThinkingSplit,
+} from "./coach_format.js";
 
 export type CoachMode = "hint" | "explain" | "code";
 
@@ -34,6 +55,7 @@ export interface CoachWebModel {
   readonly recommendedRamGB: number;
   readonly note?: string;
   readonly isDefault?: boolean;
+  readonly supportsThinking?: boolean;
 }
 
 /**
@@ -87,6 +109,7 @@ export const COACH_WEB_MODELS: ReadonlyArray<CoachWebModel> = [
     fallbackContextWindow: 4096,
     license: "Apache-2.0",
     recommendedRamGB: 12,
+    supportsThinking: true,
   },
   {
     id: "SmolLM2-1.7B-Instruct-q4f16_1-MLC",
@@ -513,6 +536,16 @@ function truncateToTokenBudget(text: string, maxTokens: number): string {
   return `${cut.trimEnd()}${suffix}`;
 }
 
+export interface CoachHistoryTurn {
+  readonly user: string;
+  readonly assistant: string;
+}
+
+export interface CoachChatMessage {
+  readonly role: "system" | "user" | "assistant";
+  readonly content: string;
+}
+
 export interface CoachPromptContext {
   mode: CoachMode;
   question: string;
@@ -520,11 +553,13 @@ export interface CoachPromptContext {
   diagnostics: ReadonlyArray<CompilerDiagnostic>;
   focusedDiagnostic: CompilerDiagnostic | null;
   contextWindow?: number;
+  history?: ReadonlyArray<CoachHistoryTurn>;
 }
 
 export interface AssembledPrompt {
   systemPrompt: string;
   userPrompt: string;
+  historyMessages: ReadonlyArray<CoachChatMessage>;
   retrievedDocs: CoachRefDoc[];
   contextWindow: number;
   promptBudget: number;
@@ -1086,7 +1121,59 @@ export function assembleCoachPrompt(ctx: CoachPromptContext): AssembledPrompt {
   const sketchTokens = estimateTokens(sketchResult.text);
   remaining = Math.max(0, remaining - sketchTokens);
 
-  // Priority 4: The API card (full if it fits, else trimmed to identifiers in sketch/diagnostics/question)
+  // Priority 4: Recent conversation history (newest kept, oldest dropped first)
+  const HISTORY_MSG_OVERHEAD = 6;
+  const historyMessages: CoachChatMessage[] = [];
+  if (ctx.history && ctx.history.length > 0 && remaining > 40) {
+    const apiReserve = remaining > 300 ? Math.min(240, Math.floor(remaining * 0.25)) : 0;
+    const historyBudget = Math.min(
+      Math.max(0, remaining - apiReserve),
+      Math.max(64, Math.floor(budget * 0.3)),
+    );
+    const keptPairs: Array<[CoachChatMessage, CoachChatMessage]> = [];
+    let usedHistoryTokens = 0;
+
+    for (let idx = ctx.history.length - 1; idx >= 0; idx--) {
+      const turn = ctx.history[idx];
+      const u = turn.user.trim();
+      const a = splitThinkingOutput(turn.assistant, false).answer.trim();
+      if (!u && !a) continue;
+      const pairCost = estimateTokens(u) + estimateTokens(a) + HISTORY_MSG_OVERHEAD * 2;
+      if (usedHistoryTokens + pairCost <= historyBudget) {
+        keptPairs.push([
+          { role: "user", content: u },
+          { role: "assistant", content: a },
+        ]);
+        usedHistoryTokens += pairCost;
+      } else if (keptPairs.length === 0 && historyBudget >= HISTORY_MSG_OVERHEAD * 2 + 24) {
+        const innerBudget = historyBudget - HISTORY_MSG_OVERHEAD * 2;
+        const userCap = Math.max(12, Math.floor(innerBudget * 0.35));
+        const asstCap = Math.max(12, innerBudget - userCap);
+        const uClip = truncateToTokenBudget(u, userCap);
+        const aClip = truncateToTokenBudget(a, asstCap);
+        const clippedCost =
+          estimateTokens(uClip) + estimateTokens(aClip) + HISTORY_MSG_OVERHEAD * 2;
+        if (clippedCost <= historyBudget && (uClip || aClip)) {
+          keptPairs.push([
+            { role: "user", content: uClip },
+            { role: "assistant", content: aClip },
+          ]);
+          usedHistoryTokens += clippedCost;
+        }
+        break;
+      } else {
+        break;
+      }
+    }
+
+    keptPairs.reverse();
+    for (const [uMsg, aMsg] of keptPairs) {
+      historyMessages.push(uMsg, aMsg);
+    }
+    remaining = Math.max(0, remaining - usedHistoryTokens);
+  }
+
+  // Priority 5: The API card (full if it fits, else trimmed to identifiers in sketch/diagnostics/question/history)
   let apiCardText = "";
   let apiCardTrimmed = false;
   const fullApiCardCost = estimateTokens(`\n\n${COACH_API_CARD}`);
@@ -1097,6 +1184,9 @@ export function assembleCoachPrompt(ctx: CoachPromptContext): AssembledPrompt {
     const idents = new Set<string>();
     collectIdentifiers(ctx.sketchSource, idents);
     collectIdentifiers(ctx.question, idents);
+    for (const msg of historyMessages) {
+      collectIdentifiers(msg.content, idents);
+    }
     if (ctx.focusedDiagnostic) {
       collectIdentifiers(formatDiagnosticLine(ctx.focusedDiagnostic), idents);
     }
@@ -1116,7 +1206,7 @@ export function assembleCoachPrompt(ctx: CoachPromptContext): AssembledPrompt {
     apiCardTrimmed = true;
   }
 
-  // Priority 5: Retrieved reference pages (fewer / shorter as budget tightens)
+  // Priority 6: Retrieved reference pages (fewer / shorter as budget tightens)
   const includedDocs: CoachRefDoc[] = [];
   const docBlocks: string[] = [];
   const docsHeading = "\n\nRelevant Hipparchia Reference pages:";
@@ -1158,8 +1248,21 @@ export function assembleCoachPrompt(ctx: CoachPromptContext): AssembledPrompt {
   let systemPrompt = sysParts.join("\n");
   let userPrompt = `${diagnosticsText}${sketchResult.text}${userFooter}`;
 
+  const countHistoryTokens = (msgs: ReadonlyArray<CoachChatMessage>): number =>
+    msgs.reduce((acc, m) => acc + estimateTokens(m.content) + HISTORY_MSG_OVERHEAD, 0);
+
   // Final hard invariant guard: never exceed `budget`.
-  const totalTokens = estimateTokens(systemPrompt) + estimateTokens(userPrompt);
+  while (
+    historyMessages.length >= 2 &&
+    estimateTokens(systemPrompt) + countHistoryTokens(historyMessages) + estimateTokens(userPrompt) >
+      budget
+  ) {
+    // Drop oldest pair first.
+    historyMessages.splice(0, 2);
+  }
+
+  const histTokens = countHistoryTokens(historyMessages);
+  const totalTokens = estimateTokens(systemPrompt) + histTokens + estimateTokens(userPrompt);
   if (totalTokens > budget) {
     const excess = totalTokens - budget;
     const sysTok = estimateTokens(systemPrompt);
@@ -1168,15 +1271,17 @@ export function assembleCoachPrompt(ctx: CoachPromptContext): AssembledPrompt {
       systemPrompt = truncateToTokenBudget(systemPrompt, sysTok - excess);
     } else {
       systemPrompt = sysBase;
-      const userAllowed = Math.max(32, budget - estimateTokens(systemPrompt));
+      const userAllowed = Math.max(32, budget - estimateTokens(systemPrompt) - histTokens);
       userPrompt = truncateToTokenBudget(userPrompt, userAllowed);
     }
   }
 
-  const finalTokens = estimateTokens(systemPrompt) + estimateTokens(userPrompt);
+  const finalTokens =
+    estimateTokens(systemPrompt) + countHistoryTokens(historyMessages) + estimateTokens(userPrompt);
   return {
     systemPrompt,
     userPrompt,
+    historyMessages,
     retrievedDocs: includedDocs,
     contextWindow,
     promptBudget: budget,
@@ -1252,7 +1357,8 @@ function normalizeInlineFences(text: string): string {
  * trailing fence while streaming.
  */
 export function stripCodeBlocksForExplain(text: string): string {
-  const lines = normalizeInlineFences(text).split("\n");
+  const withoutThink = splitThinkingOutput(text, false).answer;
+  const lines = normalizeInlineFences(withoutThink).split("\n");
   const out: string[] = [];
   let inFence = false;
   for (const line of lines) {
@@ -1294,19 +1400,22 @@ export function stripCodeBlocksForExplain(text: string): string {
 }
 
 export function formatExplainResponse(raw: string, finished = true): string {
-  const stripped = stripCodeBlocksForExplain(raw);
-  if (!stripped && finished && raw.trim().length > 0) {
+  const cleaned = splitThinkingOutput(raw, !finished).answer;
+  const stripped = stripCodeBlocksForExplain(cleaned);
+  if (!stripped && finished && cleaned.trim().length > 0) {
     return "The model returned only a code block instead of an explanation. Switch to CODE mode to see a suggested fix.";
   }
   return stripped;
 }
 
 /**
- * Extracts a short prose rationale from a CODE response (stripping fenced code
- * blocks and `REPLACE` headers) so failed CODE attempts never dump whole-file listings.
+ * Extracts a short prose rationale from a CODE response (stripping `<think>` blocks,
+ * fenced code blocks, and `REPLACE` headers) so failed CODE attempts never dump
+ * whole-file listings.
  */
-export function formatCodeRationale(raw: string): string {
-  const stripped = stripCodeBlocksForExplain(raw);
+export function formatCodeRationale(raw: string, finished = true): string {
+  const cleaned = splitThinkingOutput(raw, !finished).answer;
+  const stripped = stripCodeBlocksForExplain(cleaned);
   if (!stripped) return "";
   const lines = stripped.split("\n").filter((l) => l.trim().length > 0);
   if (lines.length <= 3) return stripped;
@@ -2037,6 +2146,7 @@ export function buildCodeFixCandidates(
   responseText: string,
   splice?: CodeSpliceContext,
 ): string[] {
+  const answerText = splitThinkingOutput(responseText, false).answer;
   const candidates: string[] = [];
   const pushUnique = (src: string | null | undefined): void => {
     if (!src || !src.trim()) return;
@@ -2046,13 +2156,13 @@ export function buildCodeFixCandidates(
   };
 
   if (splice?.originalSource) {
-    const patches = extractReplacePatches(responseText);
+    const patches = extractReplacePatches(answerText);
     if (patches.length > 0) {
       pushUnique(applyReplacePatches(splice.originalSource, patches));
     }
   }
 
-  const blocks = extractRustCodeBlocks(responseText);
+  const blocks = extractRustCodeBlocks(answerText);
   for (const raw of blocks) {
     const cleaned = stripLineNumberPrefixes(raw);
     if (splice?.originalSource && !cleaned.includes("sketch!(")) {
@@ -2067,7 +2177,7 @@ export function buildCodeFixCandidates(
   // Fallback for small models that emit the fixed statement in inline backticks
   // (e.g. "The fixed line is `circle(64.0, 64.0, 40.0);`.") without a triple fence.
   if (candidates.length === 0 && splice?.originalSource && splice.errorLine && splice.errorLine >= 1) {
-    const inlineMatches = responseText.matchAll(/`([^`\n]+)`/g);
+    const inlineMatches = answerText.matchAll(/`([^`\n]+)`/g);
     for (const m of inlineMatches) {
       const stmt = m[1].trim();
       if (stmt.endsWith(";") && stmt.includes("(")) {
@@ -2115,6 +2225,8 @@ export interface CoachStreamOptions {
   prompt: AssembledPrompt;
   signal: AbortSignal;
   onDelta: (chunk: string) => void;
+  /** Optional pacing hook called between decode chunks so an animating WebGPU canvas can render smoothly. */
+  paceDecode?: () => Promise<void>;
 }
 
 export interface CoachBackend {
@@ -2133,8 +2245,19 @@ interface WebLlmChatOpts {
   context_window_size?: number;
 }
 
+interface WebLlmWorkerLike {
+  postMessage(message: unknown): void;
+  terminate(): void;
+}
+
 interface WebLlmModuleShape {
   CreateMLCEngine(
+    modelId: string,
+    opts?: { initProgressCallback?: (report: { progress: number; text: string }) => void },
+    chatOpts?: WebLlmChatOpts,
+  ): Promise<WebLlmEngineShape>;
+  CreateWebWorkerMLCEngine?(
+    worker: WebLlmWorkerLike,
     modelId: string,
     opts?: { initProgressCallback?: (report: { progress: number; text: string }) => void },
     chatOpts?: WebLlmChatOpts,
@@ -2150,6 +2273,7 @@ interface WebLlmEngineShape {
         messages: Array<{ role: "system" | "user" | "assistant"; content: string }>;
         stream: true;
         temperature: number;
+        extra_body?: { enable_thinking?: boolean };
       }): Promise<AsyncIterable<{ choices?: Array<{ delta?: { content?: string | null } }> }>>;
     };
   };
@@ -2159,6 +2283,7 @@ interface WebLlmEngineShape {
 
 let cachedWebLlmModule: WebLlmModuleShape | null = null;
 let customWebLlmImporter: (() => Promise<WebLlmModuleShape>) | null = null;
+let customWorkerFactory: (() => WebLlmWorkerLike) | null = null;
 
 export function isWebLlmRuntimeLoaded(): boolean {
   return cachedWebLlmModule !== null;
@@ -2167,12 +2292,19 @@ export function isWebLlmRuntimeLoaded(): boolean {
 export function resetWebLlmRuntimeStateForTest(): void {
   cachedWebLlmModule = null;
   customWebLlmImporter = null;
+  customWorkerFactory = null;
 }
 
 export function setWebLlmImporterForTest(
   importer: (() => Promise<WebLlmModuleShape>) | null,
 ): void {
   customWebLlmImporter = importer;
+}
+
+export function setCoachWorkerFactoryForTest(
+  factory: (() => WebLlmWorkerLike) | null,
+): void {
+  customWorkerFactory = factory;
 }
 
 /**
@@ -2238,6 +2370,7 @@ function isContextOrMemoryInitError(err: unknown): boolean {
 export class WebLlmCoachBackend implements CoachBackend {
   readonly kind = "webllm" as const;
   private engine: WebLlmEngineShape | null = null;
+  private worker: WebLlmWorkerLike | null = null;
   private loadedModelId: string | null = null;
   private loadedContextWindow: number | null = null;
 
@@ -2262,6 +2395,57 @@ export class WebLlmCoachBackend implements CoachBackend {
     }
   }
 
+  private createWorkerIfSupported(webllm: WebLlmModuleShape): WebLlmWorkerLike | null {
+    if (typeof webllm.CreateWebWorkerMLCEngine !== "function") {
+      return null;
+    }
+    if (customWorkerFactory) {
+      return customWorkerFactory();
+    }
+    if (typeof Worker !== "function") {
+      return null;
+    }
+    try {
+      return new Worker(new URL("./coach_worker.js", import.meta.url), { type: "module" });
+    } catch {
+      return null;
+    }
+  }
+
+  private terminateWorker(): void {
+    if (this.worker) {
+      try {
+        this.worker.terminate();
+      } catch {
+        // Ignore termination errors.
+      }
+      this.worker = null;
+    }
+  }
+
+  private async createEngine(
+    webllm: WebLlmModuleShape,
+    modelId: string,
+    engineOpts: { initProgressCallback?: (report: { progress: number; text: string }) => void },
+    contextWindowSize: number,
+  ): Promise<WebLlmEngineShape> {
+    const worker = this.createWorkerIfSupported(webllm);
+    if (worker && typeof webllm.CreateWebWorkerMLCEngine === "function") {
+      this.worker = worker;
+      try {
+        return await webllm.CreateWebWorkerMLCEngine(worker, modelId, engineOpts, {
+          context_window_size: contextWindowSize,
+        });
+      } catch (err) {
+        this.terminateWorker();
+        throw err;
+      }
+    }
+    return webllm.CreateMLCEngine(modelId, engineOpts, {
+      context_window_size: contextWindowSize,
+    });
+  }
+
   async loadModel(modelId: string, onProgress: (p: CoachInitProgress) => void): Promise<void> {
     if (this.engine && this.loadedModelId === modelId) {
       onProgress({ progress: 1, text: "Model ready." });
@@ -2284,9 +2468,7 @@ export class WebLlmCoachBackend implements CoachBackend {
     };
 
     try {
-      this.engine = await webllm.CreateMLCEngine(modelId, engineOpts, {
-        context_window_size: targetContextWindow,
-      });
+      this.engine = await this.createEngine(webllm, modelId, engineOpts, targetContextWindow);
       this.loadedModelId = modelId;
       this.loadedContextWindow = targetContextWindow;
     } catch (err) {
@@ -2298,9 +2480,12 @@ export class WebLlmCoachBackend implements CoachBackend {
           progress: 0.1,
           text: `Retrying with ${model.fallbackContextWindow} context window...`,
         });
-        this.engine = await webllm.CreateMLCEngine(modelId, engineOpts, {
-          context_window_size: model.fallbackContextWindow,
-        });
+        this.engine = await this.createEngine(
+          webllm,
+          modelId,
+          engineOpts,
+          model.fallbackContextWindow,
+        );
         this.loadedModelId = modelId;
         this.loadedContextWindow = model.fallbackContextWindow;
         return;
@@ -2313,14 +2498,28 @@ export class WebLlmCoachBackend implements CoachBackend {
     if (!this.engine || this.loadedModelId !== opts.modelId) {
       throw new Error("Local model is not loaded yet.");
     }
-    const stream = await this.engine.chat.completions.create({
-      messages: [
-        { role: "system", content: opts.prompt.systemPrompt },
-        { role: "user", content: opts.prompt.userPrompt },
-      ],
+    const messages: Array<{ role: "system" | "user" | "assistant"; content: string }> = [
+      { role: "system", content: opts.prompt.systemPrompt },
+      ...opts.prompt.historyMessages.map((m) => ({ role: m.role, content: m.content })),
+      { role: "user", content: opts.prompt.userPrompt },
+    ];
+    const model = findCoachModel(opts.modelId);
+    const disableThinking = Boolean(model.supportsThinking) || isThinkingCapableModel(opts.modelId);
+    const req: {
+      messages: Array<{ role: "system" | "user" | "assistant"; content: string }>;
+      stream: true;
+      temperature: number;
+      extra_body?: { enable_thinking?: boolean };
+    } = {
+      messages,
       stream: true,
       temperature: 0.2,
-    });
+    };
+    if (disableThinking) {
+      req.extra_body = { enable_thinking: false };
+    }
+
+    const stream = await this.engine.chat.completions.create(req);
 
     let accumulated = "";
     for await (const chunk of stream) {
@@ -2332,6 +2531,9 @@ export class WebLlmCoachBackend implements CoachBackend {
       if (delta) {
         accumulated += delta;
         opts.onDelta(delta);
+      }
+      if (opts.paceDecode && !opts.signal.aborted) {
+        await opts.paceDecode();
       }
     }
     return accumulated;
@@ -2356,6 +2558,7 @@ export class WebLlmCoachBackend implements CoachBackend {
       this.loadedModelId = null;
       this.loadedContextWindow = null;
     }
+    this.terminateWorker();
   }
 
   async removeModel(modelId: string): Promise<void> {

@@ -28,15 +28,22 @@ import {
   formatCodeDiffSummary,
   formatCodeRationale,
   formatExplainResponse,
+  formatHistoryUserText,
+  formatUserTurnLabel,
+  isThinkingCapableModel,
   isWebLlmRuntimeLoaded,
   modeSystemInstruction,
   parseAiPolicy,
+  parseCoachMarkdown,
   promptTokenBudget,
+  renderCoachMarkdownToHtml,
   reservedOutputTokens,
   resetWebLlmRuntimeStateForTest,
   resolveTargetContextWindow,
   retrieveReferenceDocs,
+  setCoachWorkerFactoryForTest,
   setWebLlmImporterForTest,
+  splitThinkingOutput,
   stripCodeBlocksForExplain,
   verifyCodeFixWith,
   WebLlmCoachBackend,
@@ -1337,4 +1344,301 @@ test("CODE splice drops leading and trailing statements duplicating adjacent unc
   const diff3 = formatCodeDiffSummary(replaceTrail, original, cands3[0], 1);
   assert.ok(diff3.diffText.includes("-    circle(x, 64.0, 40);"));
   assert.ok(diff3.diffText.includes("+    circle(x, 64.0, 40.0);"));
+});
+
+test("think-tag stripping handles complete, empty, streaming partial, nested, and unterminated blocks", () => {
+  // Empty think block (reproduces Qwen3.5 2B screenshot)
+  const empty = splitThinkingOutput("<think>\n\n</think>\n\nThe dithering works.", false);
+  assert.equal(empty.answer, "The dithering works.");
+  assert.equal(empty.thoughts, "");
+  assert.equal(empty.isThinking, false);
+
+  // Complete non-empty think block
+  const complete = splitThinkingOutput(
+    "<think>Check Floyd-Steinberg error diffusion.</think>\n\nUse **Floyd-Steinberg**.",
+    false,
+  );
+  assert.equal(complete.answer, "Use **Floyd-Steinberg**.");
+  assert.equal(complete.thoughts, "Check Floyd-Steinberg error diffusion.");
+  assert.equal(complete.isThinking, false);
+
+  // Open <think> while streaming -> hidden until closed
+  const openStream = splitThinkingOutput("<think>still reasoning about dither", true);
+  assert.equal(openStream.answer, "");
+  assert.equal(openStream.thoughts, "");
+  assert.equal(openStream.isThinking, true);
+
+  // Partial opening tag prefix while streaming -> held back (no flicker)
+  assert.equal(splitThinkingOutput("Answer<thi", true).answer, "Answer");
+  assert.equal(splitThinkingOutput("Answer<", true).answer, "Answer");
+  assert.equal(splitThinkingOutput("Answer<thi", false).answer, "Answer<thi");
+  // Non-tag `<` in prose is NOT held back
+  assert.equal(splitThinkingOutput("if x < 10", true).answer, "if x < 10");
+
+  // Unterminated <think> when finished -> never leaks raw tags
+  const unterm = splitThinkingOutput("<think>cut off mid thought", false);
+  assert.equal(unterm.answer, "");
+  assert.equal(unterm.thoughts, "cut off mid thought");
+  assert.equal(unterm.isThinking, false);
+
+  // Nested <think> and stray </think>
+  const nested = splitThinkingOutput(
+    "<think>outer <think>inner</think> tail</think>\nVisible answer.</think>",
+    false,
+  );
+  assert.equal(nested.answer, "Visible answer.");
+  assert.equal(nested.thoughts, "outer inner tail");
+  assert.ok(!nested.answer.includes("<think>"));
+  assert.ok(!nested.answer.includes("</think>"));
+
+  // Case-insensitive & multiple blocks
+  const multi = splitThinkingOutput("<THINK>one</THINK>Part A.<think>two</think> Part B.", false);
+  assert.equal(multi.answer, "Part A. Part B.");
+  assert.equal(multi.thoughts, "one\n\ntwo");
+
+  // Think blocks are also stripped before EXPLAIN and CODE extraction
+  assert.equal(
+    formatExplainResponse("<think>plan</think>\n`rect()` takes `f32`.", true),
+    "`rect()` takes `f32`.",
+  );
+  const codeWithThink =
+    "<think>maybe `rect(1, 2, 3, 4);`</think>\nUse floats.\n```rust\nrect(1.0, 2.0, 3.0, 4.0);\n```";
+  const cands = buildCodeFixCandidates(codeWithThink, {
+    originalSource: "fn draw() {\n    rect(1, 2, 3, 4);\n}\nsketch!(fn draw);\n",
+    errorLine: 2,
+  });
+  assert.ok(cands.some((c) => c.includes("rect(1.0, 2.0, 3.0, 4.0);")));
+});
+
+test("coach markdown subset renders formatting, syntax-highlighted code, links, and escapes raw HTML", () => {
+  const md = [
+    "## Dithering",
+    "",
+    "Uses **Floyd-Steinberg** and *error diffusion* via `dither(DitherAlgorithm::Floyd, 3)` and frame_count().",
+    "",
+    "- See [dither reference](https://timrodenbroeker.github.io/hipparchia/reference/dither/)",
+    "- Bare link: https://example.com/guide.",
+    "",
+    "1. First step",
+    "2. Second step",
+    "",
+    "```rust",
+    "fn draw() { fill(127); }",
+    "```",
+    "",
+    "```wgsl",
+    "fn shade(uv: vec2f, color: vec4f) -> vec4f { return color; }",
+    "```",
+  ].join("\n");
+
+  const blocks = parseCoachMarkdown(md);
+  assert.equal(blocks.length, 6);
+  assert.equal(blocks[0].kind, "heading");
+  assert.equal(blocks[1].kind, "paragraph");
+  assert.equal(blocks[2].kind, "bullet_list");
+  assert.equal(blocks[3].kind, "ordered_list");
+  assert.equal(blocks[4].kind, "code_block");
+  assert.equal(blocks[5].kind, "code_block");
+
+  const html = renderCoachMarkdownToHtml(md);
+  assert.ok(html.includes('<div class="coach-md-heading"'));
+  assert.ok(html.includes('<strong class="coach-md-bold">Floyd-Steinberg</strong>'));
+  assert.ok(html.includes('<em class="coach-md-italic">error diffusion</em>'));
+  assert.ok(html.includes('<code class="coach-md-code">dither(DitherAlgorithm::Floyd, 3)</code>'));
+  assert.ok(html.includes("frame_count()"), "snake_case must not be italicized");
+  assert.ok(!html.includes("<em class=\"coach-md-italic\">count</em>"));
+  assert.ok(html.includes('<ul class="coach-md-list">'));
+  assert.ok(html.includes('<ol class="coach-md-list coach-md-olist">'));
+  assert.ok(html.includes('href="https://timrodenbroeker.github.io/hipparchia/reference/dither/"'));
+  assert.ok(html.includes('href="https://example.com/guide"'));
+  assert.ok(html.includes('class="tok-keyword">fn</span>'), "Rust fenced block uses syntax tokens");
+  assert.ok(html.includes('class="tok-type">vec2f</span>'), "WGSL fenced block uses syntax tokens");
+
+  // Strict HTML escaping & unsafe URL rejection
+  const hostile = [
+    '<script>alert("xss")</script> and <img src=x onerror=alert(1)>',
+    "Try [bad](javascript:alert(1)) or `<svg onload=alert(1)>`.",
+    "```rust",
+    'let s = "<script>evil</script>";',
+    "```",
+  ].join("\n");
+  const safeHtml = renderCoachMarkdownToHtml(hostile);
+  assert.ok(!safeHtml.includes("<script>"));
+  assert.ok(!safeHtml.includes("<img "));
+  assert.ok(!safeHtml.includes("<svg "));
+  assert.ok(!safeHtml.includes("<a "), "unsafe javascript: URL must not render as an <a> link");
+  assert.ok(!safeHtml.includes('href="javascript:'));
+  assert.ok(safeHtml.includes("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;"));
+
+  // Unclosed fence while streaming renders cleanly as a code block without leaking ```
+  const streamingFence = "Here is code:\n```rust\nfn draw() {";
+  const streamBlocks = parseCoachMarkdown(streamingFence);
+  assert.equal(streamBlocks.length, 2);
+  assert.equal(streamBlocks[1].kind, "code_block");
+  if (streamBlocks[1].kind === "code_block") {
+    assert.equal(streamBlocks[1].closed, false);
+    assert.equal(streamBlocks[1].code, "fn draw() {");
+  }
+});
+
+test("coach prompt history preserves chronological order and drops oldest turns within token budget", () => {
+  const sketch = "use hipparchia::prelude::*;\nfn draw() { circle(64.0, 64.0, 30.0); }\nsketch!(fn draw);\n";
+  const manyTurns = [];
+  for (let i = 1; i <= 25; i++) {
+    manyTurns.push({
+      user: `Question ${i}: explain detail ${i} about the gradient and circle.`,
+      assistant: `<think>hidden ${i}</think>Answer ${i}: ` + "dither gradient circle detail ".repeat(25),
+    });
+  }
+
+  for (const mode of ["hint", "explain", "code"]) {
+    const prompt = assembleCoachPrompt({
+      mode,
+      question: "What about the circle?",
+      sketchSource: sketch,
+      diagnostics: [],
+      focusedDiagnostic: null,
+      contextWindow: 4096,
+      history: manyTurns,
+    });
+    const budget = promptTokenBudget(4096, mode);
+    assert.ok(
+      prompt.estimatedTokens <= budget,
+      `mode=${mode}: estimatedTokens ${prompt.estimatedTokens} > budget ${budget}`,
+    );
+    assert.ok(prompt.historyMessages.length >= 2, "must include recent exchange(s)");
+    assert.equal(prompt.historyMessages.length % 2, 0, "history messages must be user/assistant pairs");
+    assert.ok(prompt.historyMessages.length < manyTurns.length * 2, "oldest turns must be dropped");
+
+    // Newest turn is at the end (chronological order), oldest dropped first
+    const lastUser = prompt.historyMessages[prompt.historyMessages.length - 2];
+    const lastAsst = prompt.historyMessages[prompt.historyMessages.length - 1];
+    assert.equal(lastUser.role, "user");
+    assert.equal(lastAsst.role, "assistant");
+    assert.ok(lastUser.content.includes("Question 25:"));
+    assert.ok(lastAsst.content.includes("Answer 25:"));
+    assert.ok(!lastAsst.content.includes("<think>"), "history must strip <think> blocks");
+    assert.ok(
+      !prompt.historyMessages.some((m) => m.content.includes("Question 1:")),
+      "oldest turn 1 must be dropped first",
+    );
+  }
+});
+
+test("WebLlmCoachBackend uses Web Worker, sends enable_thinking=false only for thinking models, and passes history", async () => {
+  assert.equal(isThinkingCapableModel("Qwen3.5-2B-q4f16_1-MLC"), true);
+  assert.equal(isThinkingCapableModel("qwen3-4b"), true);
+  assert.equal(isThinkingCapableModel("Qwen2.5-Coder-1.5B-Instruct-q4f16_1-MLC"), false);
+  assert.equal(isThinkingCapableModel("Llama-3.2-1B-Instruct-q4f16_1-MLC"), false);
+
+  // User turn label formatting
+  assert.equal(
+    formatUserTurnLabel("hint", "How does dithering work?", null),
+    "[HINT] How does dithering work?",
+  );
+  assert.equal(
+    formatUserTurnLabel("explain", "", {
+      severity: "error",
+      code: "E0308",
+      message: "mismatched types",
+      label: null,
+      file: "sketch.rs",
+      line: 32,
+      col: 5,
+      colEnd: 8,
+    }),
+    "[EXPLAIN] line 32: E0308: mismatched types",
+  );
+  assert.equal(formatHistoryUserText("hint", "  What about the circle?  ", null), "What about the circle?");
+
+  resetWebLlmRuntimeStateForTest();
+  const capturedReqs = [];
+  let workerEngineCalls = 0;
+  let workerTerminated = 0;
+  let paceCalls = 0;
+
+  setCoachWorkerFactoryForTest(() => ({
+    postMessage() {},
+    terminate() {
+      workerTerminated += 1;
+    },
+  }));
+
+  setWebLlmImporterForTest(async () => ({
+    async CreateMLCEngine() {
+      throw new Error("should use CreateWebWorkerMLCEngine when worker is available");
+    },
+    async CreateWebWorkerMLCEngine(_worker, _modelId, opts) {
+      workerEngineCalls += 1;
+      opts?.initProgressCallback?.({ progress: 1, text: "ready" });
+      return {
+        chat: {
+          completions: {
+            async create(req) {
+              capturedReqs.push(req);
+              return (async function* () {
+                yield { choices: [{ delta: { content: "Part 1 " } }] };
+                yield { choices: [{ delta: { content: "Part 2" } }] };
+              })();
+            },
+          },
+        },
+        interruptGenerate() {},
+        async unload() {},
+      };
+    },
+    async hasModelInCache() {
+      return false;
+    },
+    async deleteModelAllInfoInCache() {},
+  }));
+
+  try {
+    const backend = new WebLlmCoachBackend();
+    const qwen35 = "Qwen3.5-2B-q4f16_1-MLC";
+    await backend.loadModel(qwen35, () => {});
+    assert.equal(workerEngineCalls, 1);
+
+    const prompt = assembleCoachPrompt({
+      mode: "hint",
+      question: "What about the circle?",
+      sketchSource: "fn draw() { circle(64.0, 64.0, 30.0); }",
+      diagnostics: [],
+      focusedDiagnostic: null,
+      history: [{ user: "How does dithering work?", assistant: "It uses Floyd-Steinberg." }],
+    });
+    const out = await backend.streamChat({
+      modelId: qwen35,
+      prompt,
+      signal: new AbortController().signal,
+      onDelta: () => {},
+      paceDecode: async () => {
+        paceCalls += 1;
+      },
+    });
+    assert.equal(out, "Part 1 Part 2");
+    assert.equal(paceCalls, 2);
+    assert.equal(capturedReqs[0].extra_body?.enable_thinking, false);
+    assert.equal(capturedReqs[0].messages.length, 4); // system + prev user + prev assistant + current user
+    assert.equal(capturedReqs[0].messages[1].role, "user");
+    assert.equal(capturedReqs[0].messages[1].content, "How does dithering work?");
+    assert.equal(capturedReqs[0].messages[2].role, "assistant");
+
+    // Non-thinking model must NOT send extra_body.enable_thinking
+    const qwen25 = "Qwen2.5-Coder-1.5B-Instruct-q4f16_1-MLC";
+    await backend.loadModel(qwen25, () => {});
+    assert.equal(workerTerminated, 1, "switching models must terminate previous worker");
+    await backend.streamChat({
+      modelId: qwen25,
+      prompt,
+      signal: new AbortController().signal,
+      onDelta: () => {},
+    });
+    assert.equal(capturedReqs[1].extra_body, undefined);
+
+    await backend.removeModel(qwen25);
+    assert.equal(workerTerminated, 2, "removeModel must terminate active worker");
+  } finally {
+    resetWebLlmRuntimeStateForTest();
+  }
 });

@@ -3,6 +3,7 @@
 //! (`GET /v1/models`), and CODE compile-gate verification.
 
 use crate::coach_catalogue::{CoachRefDoc, COACH_API_CARD, COACH_REFERENCE_DOCS};
+use crate::coach_format::{is_thinking_capable_model, split_thinking_output};
 use crate::coach_models::{
     download_model_with_progress, CoachBuiltinModel, ModelDownloadError,
 };
@@ -19,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Default local OpenAI-compatible endpoint (Ollama).
 pub const DEFAULT_COACH_ENDPOINT: &str = "http://localhost:11434/v1";
@@ -144,14 +145,29 @@ fn truncate_to_token_budget(text: &str, max_tokens: usize) -> String {
     format!("{}{suffix}", cut.trim_end())
 }
 
+/// One prior user/assistant exchange stored for follow-up prompt context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoachHistoryTurn {
+    pub user: String,
+    pub assistant: String,
+}
+
+/// Owned OpenAI-format chat message included in an [`AssembledPrompt`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
 /// Inputs used to assemble a grounded Coach chat request.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CoachPromptContext {
     pub mode: CoachMode,
     pub question: String,
     pub sketch_source: String,
     pub diagnostics: Vec<CompilerDiagnostic>,
     pub focused_diagnostic: Option<CompilerDiagnostic>,
+    pub history: Vec<CoachHistoryTurn>,
 }
 
 /// Grounded OpenAI-format chat prompt plus the reference docs selected by BM25.
@@ -159,6 +175,7 @@ pub struct CoachPromptContext {
 pub struct AssembledPrompt {
     pub system_prompt: String,
     pub user_prompt: String,
+    pub history_messages: Vec<OwnedChatMessage>,
     pub retrieved_docs: Vec<&'static CoachRefDoc>,
     pub context_window: usize,
     pub prompt_budget: usize,
@@ -434,7 +451,8 @@ fn normalize_inline_fences(text: &str) -> String {
 /// and inline backtick identifiers. Drops dangling lead-in lines ending with `:`
 /// that immediately announced a removed code block, as well as `REPLACE` headers.
 pub fn strip_code_blocks_for_explain(text: &str) -> String {
-    let normalized = normalize_inline_fences(text);
+    let without_think = split_thinking_output(text, false).answer;
+    let normalized = normalize_inline_fences(&without_think);
     let mut out: Vec<String> = Vec::new();
     let mut in_fence = false;
     for line in normalized.lines() {
@@ -490,17 +508,25 @@ pub fn strip_code_blocks_for_explain(text: &str) -> String {
 
 /// Formats an EXPLAIN response as prose-only text.
 pub fn format_explain_response(raw: &str, finished: bool) -> String {
-    let stripped = strip_code_blocks_for_explain(raw);
-    if stripped.is_empty() && finished && !raw.trim().is_empty() {
+    let cleaned = split_thinking_output(raw, !finished).answer;
+    let stripped = strip_code_blocks_for_explain(&cleaned);
+    if stripped.is_empty() && finished && !cleaned.trim().is_empty() {
         return "The model returned only a code block instead of an explanation. Switch to CODE mode to see a suggested fix.".to_string();
     }
     stripped
 }
 
-/// Extracts a short prose rationale from a CODE response (stripping fenced code
-/// blocks and `REPLACE` headers) so failed CODE attempts never dump whole-file listings.
+/// Extracts a short prose rationale from a CODE response (stripping `<think>` blocks,
+/// fenced code blocks, and `REPLACE` headers) so failed CODE attempts never dump
+/// whole-file listings.
 pub fn format_code_rationale(raw: &str) -> String {
-    let stripped = strip_code_blocks_for_explain(raw);
+    format_code_rationale_with_state(raw, true)
+}
+
+/// Streaming-aware variant of [`format_code_rationale`].
+pub fn format_code_rationale_with_state(raw: &str, finished: bool) -> String {
+    let cleaned = split_thinking_output(raw, !finished).answer;
+    let stripped = strip_code_blocks_for_explain(&cleaned);
     if stripped.is_empty() {
         return String::new();
     }
@@ -1162,7 +1188,77 @@ pub fn assemble_prompt_with_budget(
         format_sketch_within_budget(&sketch_lines, ctx, sketch_budget);
     remaining = remaining.saturating_sub(estimate_tokens(&sketch_text));
 
-    // Priority 4: API card (full if fits, else trimmed to identifiers in sketch/diagnostics/question)
+    // Priority 4: Recent conversation history (newest kept, oldest dropped first)
+    const HISTORY_MSG_OVERHEAD: usize = 6;
+    let mut history_messages: Vec<OwnedChatMessage> = Vec::new();
+    if !ctx.history.is_empty() && remaining > 40 {
+        let api_reserve = if remaining > 300 {
+            (remaining / 4).min(240)
+        } else {
+            0
+        };
+        let history_budget = remaining
+            .saturating_sub(api_reserve)
+            .min(((budget * 30) / 100).max(64));
+        let mut kept_pairs: Vec<(OwnedChatMessage, OwnedChatMessage)> = Vec::new();
+        let mut used_history_tokens = 0usize;
+
+        for turn in ctx.history.iter().rev() {
+            let u = turn.user.trim();
+            let a_owned = split_thinking_output(&turn.assistant, false).answer;
+            let a = a_owned.trim();
+            if u.is_empty() && a.is_empty() {
+                continue;
+            }
+            let pair_cost = estimate_tokens(u) + estimate_tokens(a) + HISTORY_MSG_OVERHEAD * 2;
+            if used_history_tokens + pair_cost <= history_budget {
+                kept_pairs.push((
+                    OwnedChatMessage {
+                        role: "user".to_string(),
+                        content: u.to_string(),
+                    },
+                    OwnedChatMessage {
+                        role: "assistant".to_string(),
+                        content: a.to_string(),
+                    },
+                ));
+                used_history_tokens += pair_cost;
+            } else if kept_pairs.is_empty() && history_budget >= HISTORY_MSG_OVERHEAD * 2 + 24 {
+                let inner_budget = history_budget - HISTORY_MSG_OVERHEAD * 2;
+                let user_cap = ((inner_budget * 35) / 100).max(12);
+                let asst_cap = inner_budget.saturating_sub(user_cap).max(12);
+                let u_clip = truncate_to_token_budget(u, user_cap);
+                let a_clip = truncate_to_token_budget(a, asst_cap);
+                let clipped_cost =
+                    estimate_tokens(&u_clip) + estimate_tokens(&a_clip) + HISTORY_MSG_OVERHEAD * 2;
+                if clipped_cost <= history_budget && (!u_clip.is_empty() || !a_clip.is_empty()) {
+                    kept_pairs.push((
+                        OwnedChatMessage {
+                            role: "user".to_string(),
+                            content: u_clip,
+                        },
+                        OwnedChatMessage {
+                            role: "assistant".to_string(),
+                            content: a_clip,
+                        },
+                    ));
+                    used_history_tokens += clipped_cost;
+                }
+                break;
+            } else {
+                break;
+            }
+        }
+
+        kept_pairs.reverse();
+        for (u_msg, a_msg) in kept_pairs {
+            history_messages.push(u_msg);
+            history_messages.push(a_msg);
+        }
+        remaining = remaining.saturating_sub(used_history_tokens);
+    }
+
+    // Priority 5: API card (full if fits, else trimmed to identifiers in sketch/diagnostics/question/history)
     let mut api_card_text = String::new();
     let mut api_card_trimmed = false;
     let full_card_cost = estimate_tokens(&format!("\n\n{COACH_API_CARD}"));
@@ -1173,6 +1269,9 @@ pub fn assemble_prompt_with_budget(
         let mut idents = HashSet::new();
         collect_identifiers(&ctx.sketch_source, &mut idents);
         collect_identifiers(&ctx.question, &mut idents);
+        for msg in &history_messages {
+            collect_identifiers(&msg.content, &mut idents);
+        }
         if let Some(diag) = &ctx.focused_diagnostic {
             collect_identifiers(&format_diagnostic_for_prompt(diag, &sketch_lines), &mut idents);
         }
@@ -1192,7 +1291,7 @@ pub fn assemble_prompt_with_budget(
         api_card_trimmed = true;
     }
 
-    // Priority 5: Retrieved reference pages (fewer / shorter when tight)
+    // Priority 6: Retrieved reference pages (fewer / shorter when tight)
     let mut retrieved_docs: Vec<&'static CoachRefDoc> = Vec::new();
     let mut doc_blocks: Vec<String> = Vec::new();
     let docs_heading = "\n\nRelevant Hipparchia Reference pages:";
@@ -1236,8 +1335,25 @@ pub fn assemble_prompt_with_budget(
 
     let mut user_prompt = format!("{diagnostics_text}{sketch_text}{user_footer}");
 
-    // Final hard guard: never exceed `budget`.
-    let total_tokens = estimate_tokens(&system_prompt) + estimate_tokens(&user_prompt);
+    let count_history_tokens = |msgs: &[OwnedChatMessage]| -> usize {
+        msgs.iter()
+            .map(|m| estimate_tokens(&m.content) + HISTORY_MSG_OVERHEAD)
+            .sum()
+    };
+
+    // Final hard guard: never exceed `budget` (drop oldest history pairs first).
+    while history_messages.len() >= 2
+        && estimate_tokens(&system_prompt)
+            + count_history_tokens(&history_messages)
+            + estimate_tokens(&user_prompt)
+            > budget
+    {
+        history_messages.drain(0..2);
+    }
+
+    let hist_tokens = count_history_tokens(&history_messages);
+    let total_tokens =
+        estimate_tokens(&system_prompt) + hist_tokens + estimate_tokens(&user_prompt);
     if total_tokens > budget {
         let excess = total_tokens - budget;
         let sys_tok = estimate_tokens(&system_prompt);
@@ -1246,7 +1362,10 @@ pub fn assemble_prompt_with_budget(
             system_prompt = truncate_to_token_budget(&system_prompt, sys_tok - excess);
         } else {
             system_prompt = sys_base;
-            let user_allowed = budget.saturating_sub(estimate_tokens(&system_prompt)).max(32);
+            let user_allowed = budget
+                .saturating_sub(estimate_tokens(&system_prompt))
+                .saturating_sub(hist_tokens)
+                .max(32);
             user_prompt = truncate_to_token_budget(&user_prompt, user_allowed);
         }
     }
@@ -1256,10 +1375,13 @@ pub fn assemble_prompt_with_budget(
         .as_ref()
         .map(|d| d.line_start)
         .or_else(|| ctx.diagnostics.first().map(|d| d.line_start));
-    let estimated_tokens = estimate_tokens(&system_prompt) + estimate_tokens(&user_prompt);
+    let estimated_tokens = estimate_tokens(&system_prompt)
+        + count_history_tokens(&history_messages)
+        + estimate_tokens(&user_prompt);
     AssembledPrompt {
         system_prompt,
         user_prompt,
+        history_messages,
         retrieved_docs,
         context_window,
         prompt_budget: budget,
@@ -2322,9 +2444,11 @@ pub fn build_code_fix_candidates(
         }
     }
 
+    let answer_owned = split_thinking_output(response_text, false).answer;
+    let answer_text = answer_owned.as_str();
     let mut candidates = Vec::new();
     if let Some(ctx) = splice {
-        let patches = extract_replace_patches(response_text);
+        let patches = extract_replace_patches(answer_text);
         if !patches.is_empty() {
             push_unique(
                 &mut candidates,
@@ -2333,7 +2457,7 @@ pub fn build_code_fix_candidates(
         }
     }
 
-    for raw in extract_rust_code_blocks(response_text) {
+    for raw in extract_rust_code_blocks(answer_text) {
         let cleaned = strip_line_number_prefixes(&raw);
         if let Some(ctx) = splice {
             if !cleaned.contains("sketch!(") {
@@ -2357,7 +2481,7 @@ pub fn build_code_fix_candidates(
     if candidates.is_empty() {
         if let Some(ctx) = splice {
             if let Some(err_line) = ctx.error_line {
-                let mut rest = response_text;
+                let mut rest = answer_text;
                 while let Some(open) = rest.find('`') {
                     rest = &rest[open + 1..];
                     let Some(close) = rest.find('`') else {
@@ -2474,13 +2598,22 @@ struct ChatCompletionOptions {
 }
 
 #[derive(Debug, Serialize)]
+struct ChatTemplateKwargs {
+    enable_thinking: bool,
+}
+
+#[derive(Debug, Serialize)]
 struct ChatCompletionRequest<'a> {
     model: &'a str,
     stream: bool,
     temperature: f32,
-    messages: [ChatMessage<'a>; 2],
+    messages: Vec<ChatMessage<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     options: Option<ChatCompletionOptions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_template_kwargs: Option<ChatTemplateKwargs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2570,21 +2703,34 @@ where
     } else {
         None
     };
+    let mut messages: Vec<ChatMessage<'_>> =
+        Vec::with_capacity(2 + prompt.history_messages.len());
+    messages.push(ChatMessage {
+        role: "system",
+        content: &prompt.system_prompt,
+    });
+    for h in &prompt.history_messages {
+        messages.push(ChatMessage {
+            role: &h.role,
+            content: &h.content,
+        });
+    }
+    messages.push(ChatMessage {
+        role: "user",
+        content: &prompt.user_prompt,
+    });
+
+    let disable_thinking = is_thinking_capable_model(model);
     let payload = ChatCompletionRequest {
         model,
         stream: true,
         temperature: 0.2,
-        messages: [
-            ChatMessage {
-                role: "system",
-                content: &prompt.system_prompt,
-            },
-            ChatMessage {
-                role: "user",
-                content: &prompt.user_prompt,
-            },
-        ],
+        messages,
         options,
+        chat_template_kwargs: disable_thinking.then_some(ChatTemplateKwargs {
+            enable_thinking: false,
+        }),
+        reasoning_effort: disable_thinking.then_some("none"),
     };
     let payload_str =
         serde_json::to_string(&payload).map_err(|e| format!("Failed to encode request: {e}"))?;
@@ -2781,12 +2927,21 @@ pub fn spawn_coach_request<F>(
     let _ = thread::Builder::new()
         .name("hipparchia-coach-stream".into())
         .spawn(move || {
+            const MIN_REPAINT_INTERVAL: Duration = Duration::from_millis(40);
+            let mut last_repaint: Option<Instant> = None;
             let stream_res = stream_local_chat(&endpoint, &model, &prompt, &cancel_flag, |chunk| {
                 let _ = tx.send(CoachEvent::Delta {
                     request_id,
                     chunk: chunk.to_string(),
                 });
-                on_event();
+                let now = Instant::now();
+                let should_repaint = last_repaint
+                    .map(|prev| now.duration_since(prev) >= MIN_REPAINT_INTERVAL)
+                    .unwrap_or(true);
+                if should_repaint {
+                    last_repaint = Some(now);
+                    on_event();
+                }
             });
 
             if cancel_flag.load(Ordering::Relaxed) {
@@ -2882,6 +3037,7 @@ mod tests {
                 sketch_source: sketch.to_string(),
                 diagnostics: vec![diag.clone()],
                 focused_diagnostic: Some(diag.clone()),
+                history: Vec::new(),
             });
 
             assert!(
@@ -2914,6 +3070,7 @@ mod tests {
             sketch_source: sketch.to_string(),
             diagnostics: vec![diag.clone()],
             focused_diagnostic: Some(diag),
+            history: Vec::new(),
         });
         assert!(
             hint.system_prompt.contains("Do NOT provide the full fixed sketch"),
@@ -3051,6 +3208,7 @@ mod tests {
             sketch_source: "rect(10, 20, 30, 40);".to_string(),
             diagnostics: vec![sample_rect_e0308()],
             focused_diagnostic: None,
+            history: Vec::new(),
         });
         let cancel = AtomicBool::new(false);
         let mut chunks = Vec::new();
@@ -3185,6 +3343,7 @@ mod tests {
                         sketch_source: sketch400.clone(),
                         diagnostics: vec![diag.clone()],
                         focused_diagnostic: Some(diag.clone()),
+                        history: Vec::new(),
                     },
                     context_window,
                 );
@@ -3230,6 +3389,7 @@ mod tests {
                 sketch_source: sketch400,
                 diagnostics: vec![diag.clone()],
                 focused_diagnostic: Some(diag),
+                history: Vec::new(),
             },
             4096,
         );
@@ -3247,6 +3407,43 @@ mod tests {
         assert!(tight.user_prompt.contains("rect(10, 20, 30, 40);"));
     }
 
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut header_end: Option<usize> = None;
+        let mut content_length: usize = 0;
+
+        loop {
+            if let Some(end) = header_end {
+                if data.len() >= end + content_length {
+                    break;
+                }
+            }
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    data.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let headers = String::from_utf8_lossy(&data[..end]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_length = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&data).to_string()
+    }
+
     #[test]
     fn stream_local_chat_sends_ollama_num_ctx_and_maps_context_http_errors() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -3254,9 +3451,7 @@ mod tests {
 
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
-            let mut buf = [0u8; 8192];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let req = read_http_request(&mut stream);
             let err_body = r#"{"error":"the request exceeds the available context size"}"#;
             let resp = format!(
                 "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -3274,6 +3469,7 @@ mod tests {
                 sketch_source: "fn draw() {}".to_string(),
                 diagnostics: Vec::new(),
                 focused_diagnostic: None,
+                history: Vec::new(),
             },
             8192,
         );
@@ -3501,5 +3697,121 @@ mod tests {
         let diff3 = format_code_diff_summary(replace_trail, &original, &cands3[0], 1);
         assert!(diff3.diff_text.contains("-    circle(x, 64.0, 40);"));
         assert!(diff3.diff_text.contains("+    circle(x, 64.0, 40.0);"));
+    }
+
+    #[test]
+    fn prompt_history_keeps_newest_exchanges_and_drops_oldest_within_budget() {
+        let sketch = "use hipparchia::prelude::*;\nfn draw() { circle(64.0, 64.0, 30.0); }\nsketch!(fn draw);\n";
+        let history: Vec<CoachHistoryTurn> = (1..=25)
+            .map(|i| CoachHistoryTurn {
+                user: format!("Question {i}: explain detail {i} about dithering and circles."),
+                assistant: format!(
+                    "<think>internal {i}</think>Answer {i}: {}",
+                    "dither gradient circle detail ".repeat(25)
+                ),
+            })
+            .collect();
+
+        for mode in CoachMode::ALL {
+            let prompt = assemble_prompt_with_budget(
+                &CoachPromptContext {
+                    mode,
+                    question: "What about the circle?".to_string(),
+                    sketch_source: sketch.to_string(),
+                    diagnostics: Vec::new(),
+                    focused_diagnostic: None,
+                    history: history.clone(),
+                },
+                4096,
+            );
+            let budget = prompt_token_budget(4096, mode);
+            assert!(
+                prompt.estimated_tokens <= budget,
+                "mode={mode:?}: estimated {} > budget {budget}",
+                prompt.estimated_tokens
+            );
+            assert!(prompt.history_messages.len() >= 2);
+            assert_eq!(prompt.history_messages.len() % 2, 0);
+            assert!(prompt.history_messages.len() < history.len() * 2);
+
+            let last_u = &prompt.history_messages[prompt.history_messages.len() - 2];
+            let last_a = &prompt.history_messages[prompt.history_messages.len() - 1];
+            assert_eq!(last_u.role, "user");
+            assert_eq!(last_a.role, "assistant");
+            assert!(last_u.content.contains("Question 25:"));
+            assert!(last_a.content.contains("Answer 25:"));
+            assert!(!last_a.content.contains("<think>"));
+            assert!(!prompt
+                .history_messages
+                .iter()
+                .any(|m| m.content.contains("Question 1:")));
+        }
+    }
+
+    #[test]
+    fn stream_local_chat_disables_thinking_for_qwen3_and_sends_history_messages() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = thread::spawn(move || {
+            let mut captured = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                captured.push(read_http_request(&mut stream));
+                let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            captured
+        });
+
+        let prompt = assemble_prompt(&CoachPromptContext {
+            mode: CoachMode::Hint,
+            question: "What about the circle?".to_string(),
+            sketch_source: "fn draw() { circle(64.0, 64.0, 30.0); }".to_string(),
+            diagnostics: Vec::new(),
+            focused_diagnostic: None,
+            history: vec![CoachHistoryTurn {
+                user: "How does dithering work?".to_string(),
+                assistant: "It uses Floyd-Steinberg.".to_string(),
+            }],
+        });
+        let cancel = AtomicBool::new(false);
+        let endpoint = format!("http://{addr}/v1");
+
+        // 1. Thinking-capable model (Qwen3.5): sends chat_template_kwargs + reasoning_effort
+        stream_local_chat(&endpoint, "qwen3.5-2b", &prompt, &cancel, |_| {}).expect("qwen3.5 chat");
+        // 2. Non-thinking model (Qwen2.5-Coder): omits thinking kwargs
+        stream_local_chat(&endpoint, "qwen2.5-coder:1.5b", &prompt, &cancel, |_| {})
+            .expect("qwen2.5 chat");
+
+        let reqs = server.join().expect("server thread");
+        assert!(
+            reqs[0].contains("\"enable_thinking\":false"),
+            "expected enable_thinking:false for qwen3.5, got: {}",
+            reqs[0]
+        );
+        assert!(
+            reqs[0].contains("\"reasoning_effort\":\"none\""),
+            "expected reasoning_effort:none for qwen3.5, got: {}",
+            reqs[0]
+        );
+        assert!(
+            reqs[0].contains("How does dithering work?")
+                && reqs[0].contains("It uses Floyd-Steinberg."),
+            "expected prior history messages in payload"
+        );
+        assert!(
+            !reqs[1].contains("enable_thinking"),
+            "non-thinking model must not receive enable_thinking"
+        );
+        assert!(
+            !reqs[1].contains("reasoning_effort"),
+            "non-thinking model must not receive reasoning_effort"
+        );
     }
 }

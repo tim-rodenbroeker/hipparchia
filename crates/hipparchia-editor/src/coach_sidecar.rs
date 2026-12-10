@@ -95,6 +95,9 @@ pub struct SidecarStartConfig {
     pub model_alias: String,
     pub context_size: u32,
     pub try_gpu_first: bool,
+    /// Optional explicit `-ngl` GPU layer count when GPU offload is active
+    /// (`None` uses 99; lower values reduce GPU/Metal contention with animating sketches).
+    pub gpu_layers: Option<u32>,
     pub health_timeout: Duration,
 }
 
@@ -106,6 +109,7 @@ impl SidecarStartConfig {
             model_alias,
             context_size: DEFAULT_CONTEXT_SIZE,
             try_gpu_first: platform_prefers_gpu(),
+            gpu_layers: None,
             health_timeout: DEFAULT_HEALTH_TIMEOUT,
         }
     }
@@ -286,8 +290,9 @@ fn spawn_and_wait_health(
         .arg(config.context_size.to_string())
         .arg("--no-webui");
 
-    if use_gpu {
-        cmd.arg("-ngl").arg("99");
+    let ngl = config.gpu_layers.unwrap_or(99);
+    if use_gpu && ngl > 0 {
+        cmd.arg("-ngl").arg(ngl.to_string());
     } else {
         cmd.arg("-ngl").arg("0").arg("--device").arg("none");
     }
@@ -817,6 +822,7 @@ fn main() {
             model_alias: "qwen2.5-coder-0.5b".to_string(),
             context_size: 4096,
             try_gpu_first: false,
+            gpu_layers: None,
             health_timeout: Duration::from_secs(10),
         };
         let cancel = AtomicBool::new(false);
@@ -836,6 +842,7 @@ fn main() {
             sketch_source: "fn draw() {}".to_string(),
             diagnostics: Vec::new(),
             focused_diagnostic: None,
+            history: Vec::new(),
         });
         let reply = stream_local_chat(&endpoint, "qwen2.5-coder-0.5b", &prompt, &cancel, |_| {})
             .expect("stream chat");
@@ -861,6 +868,7 @@ fn main() {
             model_alias: "drop-test".to_string(),
             context_size: 2048,
             try_gpu_first: false,
+            gpu_layers: None,
             health_timeout: Duration::from_secs(10),
         };
         let cancel = AtomicBool::new(false);
@@ -887,6 +895,7 @@ fn main() {
             model_alias: "fallback-test".to_string(),
             context_size: 4096,
             try_gpu_first: true,
+            gpu_layers: None,
             health_timeout: Duration::from_secs(10),
         };
         let cancel = AtomicBool::new(false);
@@ -912,6 +921,7 @@ fn main() {
             model_alias: "crash-test".to_string(),
             context_size: 4096,
             try_gpu_first: true,
+            gpu_layers: None,
             health_timeout: Duration::from_secs(5),
         };
         let cancel = AtomicBool::new(false);
@@ -1003,6 +1013,7 @@ fn main() {
                 sketch_source: broken_sketch.to_string(),
                 diagnostics: vec![diag.clone()],
                 focused_diagnostic: Some(diag.clone()),
+                history: Vec::new(),
             });
             let reply = stream_local_chat(&endpoint, model.id, &prompt, &cancel, |_| {})
                 .unwrap_or_else(|e| panic!("{mode:?} chat failed: {e}"));

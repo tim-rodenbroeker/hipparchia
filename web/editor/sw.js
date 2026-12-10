@@ -22,6 +22,8 @@ const SHELL_ASSETS = [
   "./dist/autocomplete.js",
   "./dist/coach.js",
   "./dist/coach_catalogue.js",
+  "./dist/coach_format.js",
+  "./dist/coach_worker.js",
   "./dist/completion_catalogue.js",
   "./dist/deeplink.js",
   "./dist/diagnostics.js",
