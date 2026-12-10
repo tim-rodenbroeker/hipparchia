@@ -3,6 +3,7 @@ import { applyCompletionInsert, buildWgslDiagnostics, extractWgslBlocks, kindBad
 import { assembleCoachPrompt, checkStorageForModel, COACH_WEB_MODELS, defaultCoachModel, detectWebGpuSupport, FakeCoachBackend, findCoachModel, formatSizeMB, isWebLlmRuntimeLoaded, parseAiPolicy, verifyCodeFixWith, WebLlmCoachBackend, } from "./coach.js";
 import { appendSketchMacro, detectMissingSketchMacro, hasMissingMainError, lineColToOffset, offsetToLineCol, parseRustcDiagnostics, } from "./diagnostics.js";
 import { renderHighlightedCodeHtml } from "./syntax.js";
+import { computeClosingCharDedent, computeEnterIndent, } from "./indent.js";
 import { buildExampleUrl, resolveInitialDocument } from "./deeplink.js";
 import { BUNDLED_TEMPLATES, DEFAULT_SKETCH_SOURCE, } from "./templates.js";
 import { ensureServiceWorkerReady } from "./pwa.js";
@@ -2475,6 +2476,19 @@ function toggleLoopAction() {
     }
     updatePlaybackHud();
 }
+function applyTextareaEdit(el, edit) {
+    el.focus();
+    el.setSelectionRange(edit.replaceStart, edit.replaceEnd);
+    const usedExecCommand = typeof document.execCommand === "function" &&
+        document.execCommand("insertText", false, edit.insertText);
+    if (!usedExecCommand) {
+        el.setRangeText(edit.insertText, edit.replaceStart, edit.replaceEnd, "end");
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    el.setSelectionRange(edit.cursor, edit.cursor);
+    syncCodeScroll();
+    updateStatusBar();
+}
 function bindEvents() {
     bindSplitters();
     paneExplorer.addEventListener("pointerdown", () => setFocusedPane("explorer"));
@@ -2602,7 +2616,25 @@ function bindEvents() {
             closeDocPopup();
             return;
         }
-        // Closed popup: never steal Enter; Tab retains normal 4-space indentation
+        // Closed popup: auto-indent on Enter, dedent closing delimiters, Tab retains 4-space indentation
+        if (!ev.isComposing && !codeEl.readOnly && !codeEl.disabled) {
+            if (noMods && ev.key === "Enter") {
+                const edit = computeEnterIndent(codeEl.value, codeEl.selectionStart, codeEl.selectionEnd);
+                ev.preventDefault();
+                applyTextareaEdit(codeEl, edit);
+                return;
+            }
+            if (!ev.ctrlKey &&
+                !ev.metaKey &&
+                (ev.key === "}" || ev.key === ")" || ev.key === "]")) {
+                const edit = computeClosingCharDedent(codeEl.value, codeEl.selectionStart, codeEl.selectionEnd, ev.key);
+                if (edit) {
+                    ev.preventDefault();
+                    applyTextareaEdit(codeEl, edit);
+                    return;
+                }
+            }
+        }
         if (ev.key === "Tab" && noMods) {
             ev.preventDefault();
             const start = codeEl.selectionStart;

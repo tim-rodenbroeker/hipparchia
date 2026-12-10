@@ -9,6 +9,7 @@ pub mod completion_catalogue;
 pub mod diagnostics;
 pub mod gif_export;
 pub mod help;
+pub mod indent;
 pub mod library;
 pub mod output_pane;
 pub mod plugin;

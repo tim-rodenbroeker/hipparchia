@@ -25,6 +25,7 @@ const SHELL_ASSETS = [
   "./dist/completion_catalogue.js",
   "./dist/deeplink.js",
   "./dist/diagnostics.js",
+  "./dist/indent.js",
   "./dist/syntax.js",
   "./dist/templates.js",
   "./dist/pwa.js",

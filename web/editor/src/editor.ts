@@ -46,6 +46,11 @@ import {
   type CompilerDiagnostic,
 } from "./diagnostics.js";
 import { renderHighlightedCodeHtml } from "./syntax.js";
+import {
+  computeClosingCharDedent,
+  computeEnterIndent,
+  type TextEditOp,
+} from "./indent.js";
 import { buildExampleUrl, resolveInitialDocument } from "./deeplink.js";
 import {
   BUNDLED_TEMPLATES,
@@ -2878,6 +2883,21 @@ function toggleLoopAction(): void {
   updatePlaybackHud();
 }
 
+function applyTextareaEdit(el: HTMLTextAreaElement, edit: TextEditOp): void {
+  el.focus();
+  el.setSelectionRange(edit.replaceStart, edit.replaceEnd);
+  const usedExecCommand =
+    typeof document.execCommand === "function" &&
+    document.execCommand("insertText", false, edit.insertText);
+  if (!usedExecCommand) {
+    el.setRangeText(edit.insertText, edit.replaceStart, edit.replaceEnd, "end");
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+  el.setSelectionRange(edit.cursor, edit.cursor);
+  syncCodeScroll();
+  updateStatusBar();
+}
+
 function bindEvents(): void {
   bindSplitters();
 
@@ -3011,7 +3031,38 @@ function bindEvents(): void {
       return;
     }
 
-    // Closed popup: never steal Enter; Tab retains normal 4-space indentation
+    // Closed popup: auto-indent on Enter, dedent closing delimiters, Tab retains 4-space indentation
+    if (!ev.isComposing && !codeEl.readOnly && !codeEl.disabled) {
+      if (noMods && ev.key === "Enter") {
+        const edit = computeEnterIndent(
+          codeEl.value,
+          codeEl.selectionStart,
+          codeEl.selectionEnd,
+        );
+        ev.preventDefault();
+        applyTextareaEdit(codeEl, edit);
+        return;
+      }
+
+      if (
+        !ev.ctrlKey &&
+        !ev.metaKey &&
+        (ev.key === "}" || ev.key === ")" || ev.key === "]")
+      ) {
+        const edit = computeClosingCharDedent(
+          codeEl.value,
+          codeEl.selectionStart,
+          codeEl.selectionEnd,
+          ev.key,
+        );
+        if (edit) {
+          ev.preventDefault();
+          applyTextareaEdit(codeEl, edit);
+          return;
+        }
+      }
+    }
+
     if (ev.key === "Tab" && noMods) {
       ev.preventDefault();
       const start = codeEl.selectionStart;
