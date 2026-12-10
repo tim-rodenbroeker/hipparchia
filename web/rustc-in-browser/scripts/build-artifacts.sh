@@ -321,23 +321,26 @@ with open(bundle_path, "wb") as f:
     for p in payloads:
         f.write(p)
 
-# Export curated repo examples for the demo UI
-example_specs = [
-    ("rectangle", "rectangle.rs (small — 29 lines)"),
-    ("transform", "transform.rs (transforms — 39 lines)"),
-    ("dither", "dither.rs (dither + animation — 37 lines)"),
-    ("circular_spiral", "circular_spiral.rs (trig + loops — 55 lines)"),
-    ("scenes", "scenes.rs (multi-scene — 77 lines)"),
-    ("grid_modulo", "grid_modulo.rs (larger — 88 lines)"),
-]
+# Export all browser-compatible repo examples (skip any requiring external crates
+# not bundled in the browser sysroot, e.g. `::image::`).
+examples_dir = os.path.join(repo_root, "examples")
 examples = []
-for name, label in example_specs:
-    src_path = os.path.join(repo_root, "examples", f"{name}.rs")
+for fname in sorted(os.listdir(examples_dir)):
+    if not fname.endswith(".rs"):
+        continue
+    src_path = os.path.join(examples_dir, fname)
+    if not os.path.isfile(src_path):
+        continue
+    src = open(src_path, "r", encoding="utf-8").read()
+    if "::image::" in src:
+        continue
+    name = fname[:-3]
+    line_count = len(src.splitlines())
     examples.append({
         "id": name,
-        "label": label,
-        "filename": f"{name}.rs",
-        "source": open(src_path, "r", encoding="utf-8").read(),
+        "label": f"{fname} ({line_count} lines)",
+        "filename": fname,
+        "source": src,
     })
 with open(os.path.join(dist_dir, "examples.json"), "w", encoding="utf-8") as f:
     json.dump(examples, f, indent=2)

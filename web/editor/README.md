@@ -2,7 +2,11 @@
 
 Single-page browser editor that joins the in-browser Rust compiler worker (`web/rustc-in-browser`) with the browser WebAssembly runtime (`web/pkg`) in the same monochrome permacomputing terminal UI as `crates/hipparchia-editor`.
 
-## Run Locally
+## Hosted Web Editor
+
+Open the hosted editor directly at **https://timrodenbroeker.github.io/hipparchia/web-editor/**. It can be installed as an app (PWA) from your browser and works offline after the first load once the compiler toolchain is cached.
+
+## Run Locally (Contributors)
 
 One command builds any missing artifacts (reusing `web/build.sh` and `web/rustc-in-browser/scripts/build-artifacts.sh`; large toolchain binaries stay gitignored under `web/rustc-in-browser/dist/`) and serves the editor, runtime, and compiler assets on one localhost port:
 
@@ -23,5 +27,5 @@ Optional environment variables and flags:
 - **Desktop-aligned layout & syntax highlighting:** Monochrome chrome (dark & light via `[THEME:DARK]`/`[THEME:LIGHT]` or `Ctrl/Cmd+I`), nine-color Rust syntax palette toggleable to greyscale styling (`Ctrl/Cmd+Shift+H`), resizable panes, and the desktop status bar.
 - **Files, templates & explorer:** `[OPEN]` local `.rs` files, `[NEW]` starter sketch, `[SAVE]` to persist locally and download `.rs`, `[AUTO:ON]` compile on pause, and a filterable `[EXPLORER]` sidebar (`Ctrl/Cmd+B`, hidden by default) with `MY SKETCHES` (persisted in `localStorage`), `TEMPLATES (5)`, and `EXAMPLES`.
 - **Playback & GIF export:** `[PAUSE]`/`[PLAY]`, `[RESTART]`, `[STEP]`, `[LOOP:ON]`, and `[EXPORT GIF]` (`Ctrl/Cmd+E` / `Alt+E`) using the runtime's `GifRecorder`, downloading the `.gif` and opening the 128 KB budget preview overlay.
-- **Output pane:** `[PROBLEMS (n)]` and `[RAW]` tabs (including `[SKETCH PRINTLN]` output) with clickable diagnostic jumps (`F8` / `Shift+F8`) and fault-tolerant live reload.
+- **Output pane:** `[PROBLEMS (n)]` and `[RAW]` tabs (including `[SKETCH LOG]` output) with clickable diagnostic jumps (`F8` / `Shift+F8`), one-click `[ADD sketch!(...);]` quick fix for missing `main` (`E0601`), and fault-tolerant live reload.
 - **Help overlay:** Press `F1` or `Ctrl/Cmd+/` (or click `[HELP:F1]`) to view all keyboard shortcuts, including browser-safe alternatives where browsers reserve keys (`Alt+N`, `Alt+O`, `Alt+R`, `Alt+1..4`).

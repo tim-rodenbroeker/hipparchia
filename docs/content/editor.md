@@ -123,13 +123,17 @@ Press `F1` or `Ctrl/Cmd+/` at any time to open the built-in Help overlay.
 | `d` / `f` / `r` | Explorer | Duplicate example / Pick folder / Refresh sketches |
 | `j` / `k` or `Up` / `Down`, `Enter`, `Tab` | Output | Select diagnostic, jump to line, switch Problems / Raw |
 
-## Web editor (experimental)
+## Web editor
 
-The repository also includes an experimental single-page browser editor under `web/editor/`. It pairs an in-browser Rust compiler Web Worker (`web/rustc-in-browser/`, using `rustc.wasm` and the `riwl_wasm.wasm` static linker) with the browser WebAssembly sketch runtime (`web/pkg/`, WebGPU with a CPU fallback) in the same monochrome terminal UI as the desktop editor.
+You can also run the [Hipparchia Web Editor](../web-editor/) directly in your browser with no installation required. It pairs an in-browser Rust compiler Web Worker (`web/rustc-in-browser/`, using `rustc.wasm` and the `riwl_wasm.wasm` static linker) with the browser WebAssembly sketch runtime (`web/pkg/`, WebGPU with a CPU fallback) in the same monochrome terminal UI as the desktop editor.
+
+The hosted web editor is installable as an app (PWA) from your browser's address bar or menu and works offline after the first load once the compiler toolchain has been cached.
 
 Because compilation runs entirely inside the browser against a prepacked sysroot (`std` plus `hipparchia-sketch`) with no Cargo resolver, sketches in the web editor are limited to `std` and Hipparchia — no external crates.
 
-The web editor is not hosted online; run it locally from a checkout of the repository. You need `cargo` with the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`), `node` (>= 20), `curl`, `tar`, `zstd`, `xz`, and `python3` (plus `wasm-pack` if passing `--rebuild`):
+### Running locally (for contributors)
+
+To develop or test changes to the web editor from a repository checkout, you need `cargo` with the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`), `node` (>= 20), `curl`, `tar`, `zstd`, `xz`, and `python3` (plus `wasm-pack` if passing `--rebuild`):
 
 ```bash
 ./web/editor/run.sh
