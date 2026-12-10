@@ -797,6 +797,16 @@ fn map_span_to_error(
     }
 }
 
+/// Validate WGSL shader source and declared custom uniforms with `naga` using
+/// the exact same wrapping, built-in helper library, and error mapping as
+/// [`PixelShader::new`].
+pub fn validate_wgsl(
+    user_source: &str,
+    uniforms: &[(String, UniformValue)],
+) -> Result<(), ShaderError> {
+    wrap_and_validate(user_source, uniforms).map(|_| ())
+}
+
 /// Wrap `user_source` with `uniforms` and the built-in helper library, then
 /// parse and validate with `naga`.
 pub(crate) fn wrap_and_validate(

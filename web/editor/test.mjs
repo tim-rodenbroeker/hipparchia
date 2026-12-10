@@ -10,11 +10,31 @@ import {
   parseBoilerplates,
 } from "./sync-templates.mjs";
 import {
+  buildCatalogue,
+  generateRustCatalogue,
+  generateTsCatalogue,
+} from "../../scripts/generate-completions.mjs";
+import {
+  applyCompletionInsert,
+  buildWgslDiagnostics,
+  lookupDocAtCursor,
+  mergeDiagnostics,
+  queryCompletions,
+} from "./dist/autocomplete.js";
+import {
+  RUST_ITEMS,
+  RUST_METHOD_ITEMS,
+  RUST_PATH_ITEMS,
+  WGSL_ITEMS,
+  WGSL_UNIFORMS,
+} from "./dist/completion_catalogue.js";
+import {
   appendSketchMacro,
   detectMissingSketchMacro,
   hasMissingMainError,
   parseRustcDiagnostics,
 } from "./dist/diagnostics.js";
+import { createTokenizerState, tokenizeRustLine } from "./dist/syntax.js";
 import {
   buildExampleUrl,
   findExampleByQuery,
@@ -387,4 +407,181 @@ test("resolveInitialDocument without ?example restores saved active doc and leav
   });
   assert.equal(res.urlExampleId, undefined);
   assert.equal(res.notice, null);
+});
+
+test("completion_catalogue.rs and completion_catalogue.ts match generator verbatim", () => {
+  const catalogue = buildCatalogue();
+  const rustActual = fs.readFileSync(
+    path.join(REPO_ROOT, "crates", "hipparchia-editor", "src", "completion_catalogue.rs"),
+    "utf8",
+  );
+  const tsActual = fs.readFileSync(
+    path.join(__dirname, "src", "completion_catalogue.ts"),
+    "utf8",
+  );
+  assert.equal(
+    rustActual,
+    generateRustCatalogue(catalogue),
+    "completion_catalogue.rs is out of sync; run `node scripts/generate-completions.mjs`",
+  );
+  assert.equal(
+    tsActual,
+    generateTsCatalogue(catalogue),
+    "completion_catalogue.ts is out of sync; run `node scripts/generate-completions.mjs`",
+  );
+
+  // Spot-check prelude functions, enum variants, methods, 69 WGSL helpers, 6 uniforms
+  for (const name of ["rect", "fill", "background", "draw_shader", "PixelShader", "list!", "sketch!"]) {
+    assert.ok(RUST_ITEMS.some((i) => i.label === name), `missing Rust item ${name}`);
+  }
+  assert.ok(RUST_PATH_ITEMS.some((p) => p.owner === "HighlightColor" && p.label === "Red"));
+  assert.ok(RUST_PATH_ITEMS.some((p) => p.owner === "DitherAlgorithm" && p.label === "Bayer"));
+  assert.ok(RUST_PATH_ITEMS.some((p) => p.owner === "PixelShader" && p.label === "new"));
+  assert.ok(RUST_METHOD_ITEMS.some((m) => m.owner === "List" && m.label === "add"));
+  assert.ok(RUST_METHOD_ITEMS.some((m) => m.owner === "ThingList" && m.label === "add_thing"));
+  assert.ok(RUST_METHOD_ITEMS.some((m) => m.owner === "PixelShader" && m.label === "uniform"));
+
+  const wgslHelpers = WGSL_ITEMS.filter((w) => w.kind === "wgsl_fn");
+  assert.equal(wgslHelpers.length, 69, "expected all 69 built-in WGSL helpers");
+  assert.ok(WGSL_ITEMS.some((w) => w.label === "shade" && w.kind === "snippet"));
+  assert.equal(WGSL_UNIFORMS.length, 6, "expected 6 built-in u.* uniforms");
+});
+
+test("web syntax tokenizer tracks multi-line raw strings and highlights WGSL inside PixelShader::new", () => {
+  const plainRaw = [
+    'let s = r#"',
+    'fn not_keyword "quoted"',
+    '"#;',
+    "let x: u32 = 42;",
+  ];
+  const st1 = createTokenizerState();
+  const toks1 = plainRaw.map((line) => tokenizeRustLine(line, st1));
+  assert.equal(toks1[1].length, 1);
+  assert.equal(toks1[1][0].kind, "string");
+  assert.ok(toks1[3].some((t) => t.kind === "type" && t.text === "u32"));
+  assert.ok(toks1[3].some((t) => t.kind === "number" && t.text === "42"));
+
+  const wgslLines = [
+    "let sh = PixelShader::new(",
+    '    r#"',
+    "    // wgsl comment",
+    "    fn shade(uv: vec2f, color: vec4f) -> vec4f {",
+    "        return vec4f(uv, 0.5, 1.0);",
+    "    }",
+    '    "#,',
+    ");",
+  ];
+  const st2 = createTokenizerState();
+  const toks2 = wgslLines.map((line) => tokenizeRustLine(line, st2));
+  assert.ok(toks2[1].some((t) => t.kind === "string" && t.text === 'r#"'));
+  assert.ok(toks2[2].some((t) => t.kind === "comment" && t.text.includes("wgsl comment")));
+  assert.ok(toks2[3].some((t) => t.kind === "type" && t.text === "vec2f"));
+  assert.ok(toks2[4].some((t) => t.kind === "keyword" && t.text === "return"));
+  assert.ok(toks2[4].some((t) => t.kind === "number" && t.text === "0.5"));
+  assert.ok(toks2[6].some((t) => t.kind === "string" && t.text === '"#'));
+});
+
+test("web autocomplete scanner handles self., List/PixelShader methods, ::, WGSL, u., and suppression", () => {
+  const code = [
+    "use hipparchia::prelude::*;",
+    "#[derive(Default)]",
+    "struct Demo {",
+    "    drops: List<f32>,",
+    "    shader: PixelShader,",
+    "}",
+    "impl Sketch for Demo {",
+    "    fn setup(&mut self) {",
+    '        self.shader = PixelShader::new(r#"',
+    "            fn shade(uv: vec2f, color: vec4f) -> vec4f {",
+    "                let n = fbm_",
+    "                let k = u.",
+    "                return color;",
+    "            }",
+    '        "#).uniform("strength", 0.06).uniform("center", [0.5, 0.5]);',
+    "        self.",
+    "        self.drops.",
+    "        self.shader.",
+    "        highlight(HighlightColor::);",
+    '        // rect',
+    '        let txt = "back";',
+    "    }",
+    "}",
+  ].join("\n");
+
+  const qSelf = queryCompletions(code, code.indexOf("self.\n") + 5, false);
+  assert.ok(qSelf && qSelf.items.some((i) => i.label === "drops"));
+  assert.ok(qSelf.items.some((i) => i.label === "shader"));
+
+  const qDrops = queryCompletions(code, code.indexOf("self.drops.") + "self.drops.".length, false);
+  assert.ok(qDrops && qDrops.items.some((i) => i.label === "add"));
+  assert.ok(qDrops.items.some((i) => i.label === "random_item"));
+
+  const qShader = queryCompletions(code, code.indexOf("self.shader.") + "self.shader.".length, false);
+  assert.ok(qShader && qShader.items.some((i) => i.label === "uniform"));
+  assert.ok(qShader.items.some((i) => i.label === "set"));
+
+  const qEnum = queryCompletions(code, code.indexOf("HighlightColor::") + "HighlightColor::".length, false);
+  assert.ok(qEnum && qEnum.items.some((i) => i.label === "Red"));
+  assert.ok(qEnum.items.some((i) => i.label === "Cyan"));
+
+  const qWgsl = queryCompletions(code, code.indexOf("fbm_") + 4, false);
+  assert.ok(qWgsl && qWgsl.items.some((i) => i.label === "fbm_loop2d"));
+  assert.ok(!qWgsl.items.some((i) => i.label === "background"));
+
+  const qU = queryCompletions(code, code.indexOf("u.\n") + 2, false);
+  assert.ok(qU && qU.items.some((i) => i.label === "resolution"));
+  assert.ok(qU.items.some((i) => i.label === "strength" && i.signature === "u.strength: f32"));
+  assert.ok(qU.items.some((i) => i.label === "center" && i.signature === "u.center: vec2f"));
+
+  // Suppress inside comments and regular strings
+  assert.equal(queryCompletions(code, code.indexOf("// rect") + 7, false), null);
+  assert.equal(queryCompletions(code, code.indexOf('"back"') + 5, false), null);
+
+  // Doc lookup & snippet indentation
+  const docRect = lookupDocAtCursor("rect(0.0, 0.0, 10.0, 10.0);", 2);
+  assert.ok(docRect && docRect.signature.includes("fn rect("));
+  const docCustomU = lookupDocAtCursor(
+    'let s = PixelShader::new(r#"fn shade(uv: vec2f, color: vec4f) -> vec4f { return color * u.gain; }"#).uniform("gain", 0.5);',
+    92,
+  );
+  assert.ok(docCustomU && docCustomU.signature === "u.gain: f32");
+
+  const inserted = applyCompletionInsert("        sh", 8, 10, "fn shade(uv: vec2f, color: vec4f) -> vec4f {\n    return color;\n}");
+  assert.equal(
+    inserted.nextCode,
+    "        fn shade(uv: vec2f, color: vec4f) -> vec4f {\n            return color;\n        }",
+  );
+});
+
+test("buildWgslDiagnostics maps WGSL errors to Rust lines and merges with rustc diagnostics", () => {
+  const code = [
+    "use hipparchia::prelude::*;", // line 1
+    "fn setup() {", // line 2
+    '    let _s = PixelShader::new(r#"', // line 3
+    "        fn shade(uv: vec2f, color: vec4f) -> vec4f {", // line 4
+    "            return unknown_ident;", // line 5
+    "        }", // line 6
+    '    "#).uniform("gain", 0.5);', // line 7
+    "}", // line 8
+  ].join("\n");
+
+  let receivedUniforms = "";
+  const wgslDiags = buildWgslDiagnostics(code, "sketch.rs", (_src, uniformsSpec) => {
+    receivedUniforms = uniformsSpec;
+    return { message: "no definition in scope for identifier: 'unknown_ident'", line: 3, column: 20 };
+  });
+  assert.equal(receivedUniforms, "gain:f32");
+  assert.equal(wgslDiags.length, 1);
+  assert.equal(wgslDiags[0].code, "WGSL");
+  assert.equal(wgslDiags[0].line, 5);
+  assert.equal(wgslDiags[0].col, 20);
+  assert.equal(wgslDiags[0].colEnd, 20 + "unknown_ident".length);
+
+  const merged = mergeDiagnostics(
+    [{ severity: "warning", code: "dead_code", message: "unused", label: null, file: "sketch.rs", line: 2, col: 4, colEnd: 9 }],
+    wgslDiags,
+  );
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0].code, "WGSL"); // errors sorted ahead of warnings
+  assert.equal(merged[1].code, "dead_code");
 });

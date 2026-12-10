@@ -1,6 +1,8 @@
 pub mod app;
+pub mod autocomplete;
 pub mod code_editor;
 pub mod compiler;
+pub mod completion_catalogue;
 pub mod diagnostics;
 pub mod gif_export;
 pub mod help;

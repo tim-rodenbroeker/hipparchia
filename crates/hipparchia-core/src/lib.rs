@@ -34,7 +34,7 @@ pub use list::{update_and_draw, List, ListExt, Thing, ThingListExt};
 pub use math::{cos, map, sin, tan};
 pub use modes::{EllipseMode, RectMode};
 pub use random::{next_seed, random, random_max, random_range, random_unit, seed_random};
-pub use shader::{PixelShader, ShaderError, UniformValue};
+pub use shader::{validate_wgsl, PixelShader, ShaderError, UniformValue};
 
 /// Convenience import for sketches: `use hipparchia_core::prelude::*;`
 pub mod prelude {

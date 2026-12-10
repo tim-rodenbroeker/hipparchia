@@ -224,6 +224,23 @@
       </div>
     </div>
 
+    <!-- Monochrome autocomplete & doc lookup popups (fixed, never clipped by code-stage) -->
+    <div id="completion-popup" class="completion-popup" role="listbox" aria-label="Code completions" hidden>
+      <div id="completion-list" class="completion-list"></div>
+      <div id="completion-footer" class="completion-footer">
+        <div id="completion-sig" class="completion-sig"></div>
+        <div id="completion-doc" class="completion-doc"></div>
+      </div>
+    </div>
+
+    <div id="doc-popup" class="doc-popup" role="tooltip" hidden>
+      <div class="doc-popup-header">
+        <span id="doc-popup-category" class="doc-popup-category"></span>
+        <span id="doc-popup-sig" class="doc-popup-sig"></span>
+      </div>
+      <div id="doc-popup-body" class="doc-popup-body"></div>
+    </div>
+
     <script type="module" src="./dist/editor.js"></script>
   </body>
 </html>

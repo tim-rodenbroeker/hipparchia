@@ -66,8 +66,9 @@ rm -f "${PKG_OUT}/wasm/.gitignore" \
       "${PKG_OUT}/wasm/package.json" \
       "${PKG_OUT}/wasm/"*.d.ts
 
-echo "==> 2. Syncing templates and compiling web/pkg and web/editor TypeScript"
+echo "==> 2. Syncing templates & completion catalogues and compiling web/pkg and web/editor TypeScript"
 node "${SCRIPT_DIR}/sync-templates.mjs"
+node "${REPO_ROOT}/scripts/generate-completions.mjs"
 
 npx --yes --package=typescript tsc \
   -p "${WEB_DIR}/tsconfig.json" \

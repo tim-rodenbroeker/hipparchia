@@ -15,8 +15,30 @@ export interface RustToken {
   readonly text: string;
 }
 
+export type ShaderCallState =
+  | "none"
+  | "pixelShader"
+  | "firstColon"
+  | "colonColon"
+  | "new"
+  | "inNewArgs";
+
 export interface TokenizerState {
   blockCommentDepth: number;
+  rawStringHashes: number | null;
+  inWgslRawString: boolean;
+  wgslBlockCommentDepth: number;
+  shaderCallState: ShaderCallState;
+}
+
+export function createTokenizerState(): TokenizerState {
+  return {
+    blockCommentDepth: 0,
+    rawStringHashes: null,
+    inWgslRawString: false,
+    wgslBlockCommentDepth: 0,
+    shaderCallState: "none",
+  };
 }
 
 const RUST_KEYWORDS = new Set([
@@ -80,6 +102,62 @@ const RUST_PRIMITIVE_TYPES = new Set([
   "usize",
 ]);
 
+const WGSL_KEYWORDS = new Set([
+  "alias",
+  "break",
+  "case",
+  "const",
+  "continue",
+  "default",
+  "discard",
+  "else",
+  "false",
+  "fn",
+  "for",
+  "if",
+  "let",
+  "loop",
+  "override",
+  "return",
+  "struct",
+  "switch",
+  "true",
+  "var",
+  "while",
+]);
+
+const WGSL_TYPES = new Set([
+  "bool",
+  "f16",
+  "f32",
+  "i32",
+  "u32",
+  "vec2",
+  "vec3",
+  "vec4",
+  "vec2f",
+  "vec3f",
+  "vec4f",
+  "vec2i",
+  "vec3i",
+  "vec4i",
+  "vec2u",
+  "vec3u",
+  "vec4u",
+  "vec2h",
+  "vec3h",
+  "vec4h",
+  "mat2x2",
+  "mat3x3",
+  "mat4x4",
+  "mat2x2f",
+  "mat3x3f",
+  "mat4x4f",
+  "array",
+  "sampler",
+  "texture_2d",
+]);
+
 function isAsciiWhitespace(ch: number): boolean {
   return ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 12;
 }
@@ -137,6 +215,170 @@ function matchCharLiteral(line: string, start: number): number | null {
   return null;
 }
 
+function matchRawStringOpen(
+  line: string,
+  pos: number,
+): { openEnd: number; hashes: number; isPlainRaw: boolean } | null {
+  const len = line.length;
+  let rIdx: number;
+  let isPlainRaw: boolean;
+  if (pos < len && line.charCodeAt(pos) === 114 /* 'r' */) {
+    rIdx = pos;
+    isPlainRaw = true;
+  } else if (
+    pos + 1 < len &&
+    (line.charCodeAt(pos) === 98 /* 'b' */ || line.charCodeAt(pos) === 99 /* 'c' */) &&
+    line.charCodeAt(pos + 1) === 114 /* 'r' */
+  ) {
+    rIdx = pos + 1;
+    isPlainRaw = false;
+  } else {
+    return null;
+  }
+
+  let j = rIdx + 1;
+  let hashes = 0;
+  while (j < len && line.charCodeAt(j) === 35 /* '#' */) {
+    hashes += 1;
+    j += 1;
+  }
+  if (j < len && line.charCodeAt(j) === 34 /* '"' */) {
+    return { openEnd: j + 1, hashes, isPlainRaw };
+  }
+  return null;
+}
+
+function findRawStringClose(
+  line: string,
+  from: number,
+  hashes: number,
+): { quoteIdx: number; closeEnd: number } | null {
+  const len = line.length;
+  let i = from;
+  while (i < len) {
+    if (line.charCodeAt(i) === 34 /* '"' */) {
+      let k = i + 1;
+      let matched = 0;
+      while (matched < hashes && k < len && line.charCodeAt(k) === 35 /* '#' */) {
+        matched += 1;
+        k += 1;
+      }
+      if (matched === hashes) {
+        return { quoteIdx: i, closeEnd: k };
+      }
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function tokenizeWgslSegment(
+  seg: string,
+  state: TokenizerState,
+  out: RustToken[],
+): void {
+  const len = seg.length;
+  let i = 0;
+
+  while (i < len) {
+    if (state.wgslBlockCommentDepth > 0) {
+      const start = i;
+      while (i < len) {
+        if (i + 1 < len && seg.charCodeAt(i) === 47 && seg.charCodeAt(i + 1) === 42) {
+          state.wgslBlockCommentDepth += 1;
+          i += 2;
+        } else if (i + 1 < len && seg.charCodeAt(i) === 42 && seg.charCodeAt(i + 1) === 47) {
+          state.wgslBlockCommentDepth -= 1;
+          i += 2;
+          if (state.wgslBlockCommentDepth === 0) break;
+        } else {
+          i += 1;
+        }
+      }
+      out.push({ kind: "comment", text: seg.slice(start, i) });
+      continue;
+    }
+
+    const ch = seg.charCodeAt(i);
+    if (isAsciiWhitespace(ch)) {
+      const start = i;
+      while (i < len && isAsciiWhitespace(seg.charCodeAt(i))) {
+        i += 1;
+      }
+      out.push({ kind: "plain", text: seg.slice(start, i) });
+      continue;
+    }
+
+    if (ch === 47 && i + 1 < len && seg.charCodeAt(i + 1) === 47) {
+      out.push({ kind: "comment", text: seg.slice(i) });
+      break;
+    }
+
+    if (ch === 47 && i + 1 < len && seg.charCodeAt(i + 1) === 42) {
+      const start = i;
+      state.wgslBlockCommentDepth = 1;
+      i += 2;
+      while (i < len && state.wgslBlockCommentDepth > 0) {
+        if (i + 1 < len && seg.charCodeAt(i) === 47 && seg.charCodeAt(i + 1) === 42) {
+          state.wgslBlockCommentDepth += 1;
+          i += 2;
+        } else if (i + 1 < len && seg.charCodeAt(i) === 42 && seg.charCodeAt(i + 1) === 47) {
+          state.wgslBlockCommentDepth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      out.push({ kind: "comment", text: seg.slice(start, i) });
+      continue;
+    }
+
+    // WGSL attribute @builtin, @fragment, ...
+    if (ch === 64 /* '@' */) {
+      const start = i;
+      i += 1;
+      while (i < len && isAsciiAlnumOrUnderscore(seg.charCodeAt(i))) {
+        i += 1;
+      }
+      out.push({ kind: "macro", text: seg.slice(start, i) });
+      continue;
+    }
+
+    if (isAsciiDigit(ch)) {
+      const start = i;
+      while (
+        i < len &&
+        (isAsciiAlnumOrUnderscore(seg.charCodeAt(i)) ||
+          (seg.charCodeAt(i) === 46 && i + 1 < len && isAsciiDigit(seg.charCodeAt(i + 1))))
+      ) {
+        i += 1;
+      }
+      out.push({ kind: "number", text: seg.slice(start, i) });
+      continue;
+    }
+
+    if (isAsciiAlpha(ch) || ch === 95) {
+      const start = i;
+      while (i < len && isAsciiAlnumOrUnderscore(seg.charCodeAt(i))) {
+        i += 1;
+      }
+      const ident = seg.slice(start, i);
+      if (WGSL_KEYWORDS.has(ident)) {
+        out.push({ kind: "keyword", text: ident });
+      } else if (WGSL_TYPES.has(ident)) {
+        out.push({ kind: "type", text: ident });
+      } else {
+        out.push({ kind: "plain", text: ident });
+      }
+      continue;
+    }
+
+    const step = seg.codePointAt(i)! > 0xffff ? 2 : 1;
+    out.push({ kind: "punct", text: seg.slice(i, i + step) });
+    i += step;
+  }
+}
+
 /**
  * Single-pass Rust line tokenizer matching `crates/hipparchia-editor/src/syntax.rs`.
  */
@@ -146,6 +388,34 @@ export function tokenizeRustLine(line: string, state: TokenizerState): RustToken
   const out: RustToken[] = [];
 
   while (i < len) {
+    // Inside multi-line raw string r#"..."#
+    if (state.rawStringHashes !== null) {
+      const closed = findRawStringClose(line, i, state.rawStringHashes);
+      if (closed !== null) {
+        if (state.inWgslRawString) {
+          if (closed.quoteIdx > i) {
+            tokenizeWgslSegment(line.slice(i, closed.quoteIdx), state, out);
+          }
+          out.push({ kind: "string", text: line.slice(closed.quoteIdx, closed.closeEnd) });
+        } else {
+          out.push({ kind: "string", text: line.slice(i, closed.closeEnd) });
+        }
+        state.rawStringHashes = null;
+        state.inWgslRawString = false;
+        state.wgslBlockCommentDepth = 0;
+        state.shaderCallState = "none";
+        i = closed.closeEnd;
+      } else {
+        if (state.inWgslRawString) {
+          tokenizeWgslSegment(line.slice(i), state, out);
+        } else {
+          out.push({ kind: "string", text: line.slice(i) });
+        }
+        break;
+      }
+      continue;
+    }
+
     // Inside multi-line /* ... */ block comment
     if (state.blockCommentDepth > 0) {
       const start = i;
@@ -224,7 +494,34 @@ export function tokenizeRustLine(line: string, state: TokenizerState): RustToken
         }
         i += 1;
       }
+      state.shaderCallState = "none";
       out.push({ kind: "macro", text: line.slice(start, i) });
+      continue;
+    }
+
+    // Raw string literal r"...", r#"..."#, br#"..."#, cr#"..."#
+    const rawOpen = matchRawStringOpen(line, i);
+    if (rawOpen !== null) {
+      const isWgsl = rawOpen.isPlainRaw && state.shaderCallState === "inNewArgs";
+      state.shaderCallState = "none";
+      if (isWgsl) {
+        out.push({ kind: "string", text: line.slice(i, rawOpen.openEnd) });
+        state.rawStringHashes = rawOpen.hashes;
+        state.inWgslRawString = true;
+        state.wgslBlockCommentDepth = 0;
+        i = rawOpen.openEnd;
+      } else {
+        const closed = findRawStringClose(line, rawOpen.openEnd, rawOpen.hashes);
+        if (closed !== null) {
+          out.push({ kind: "string", text: line.slice(i, closed.closeEnd) });
+          i = closed.closeEnd;
+        } else {
+          out.push({ kind: "string", text: line.slice(i) });
+          state.rawStringHashes = rawOpen.hashes;
+          state.inWgslRawString = false;
+          break;
+        }
+      }
       continue;
     }
 
@@ -243,6 +540,7 @@ export function tokenizeRustLine(line: string, state: TokenizerState): RustToken
           i += 1;
         }
       }
+      state.shaderCallState = "none";
       out.push({ kind: "string", text: line.slice(start, i) });
       continue;
     }
@@ -250,6 +548,7 @@ export function tokenizeRustLine(line: string, state: TokenizerState): RustToken
     // Char literal 'a' / '\n' vs lifetime 'a
     if (ch === 39 /* '\'' */) {
       const start = i;
+      state.shaderCallState = "none";
       const charEnd = matchCharLiteral(line, i);
       if (charEnd !== null) {
         i = charEnd;
@@ -276,6 +575,7 @@ export function tokenizeRustLine(line: string, state: TokenizerState): RustToken
       ) {
         i += 1;
       }
+      state.shaderCallState = "none";
       out.push({ kind: "number", text: line.slice(start, i) });
       continue;
     }
@@ -289,18 +589,37 @@ export function tokenizeRustLine(line: string, state: TokenizerState): RustToken
       const ident = line.slice(start, i);
       if (i < len && line.charCodeAt(i) === 33 /* '!' */) {
         i += 1;
+        state.shaderCallState = "none";
         out.push({ kind: "macro", text: line.slice(start, i) });
-      } else if (RUST_KEYWORDS.has(ident)) {
-        out.push({ kind: "keyword", text: ident });
-      } else if (isRustType(ident)) {
-        out.push({ kind: "type", text: ident });
       } else {
-        out.push({ kind: "plain", text: ident });
+        if (ident === "PixelShader") {
+          state.shaderCallState = "pixelShader";
+        } else if (state.shaderCallState === "colonColon" && ident === "new") {
+          state.shaderCallState = "new";
+        } else {
+          state.shaderCallState = "none";
+        }
+        if (RUST_KEYWORDS.has(ident)) {
+          out.push({ kind: "keyword", text: ident });
+        } else if (isRustType(ident)) {
+          out.push({ kind: "type", text: ident });
+        } else {
+          out.push({ kind: "plain", text: ident });
+        }
       }
       continue;
     }
 
     // Punctuation / operators
+    if (state.shaderCallState === "pixelShader" && ch === 58 /* ':' */) {
+      state.shaderCallState = "firstColon";
+    } else if (state.shaderCallState === "firstColon" && ch === 58 /* ':' */) {
+      state.shaderCallState = "colonColon";
+    } else if (state.shaderCallState === "new" && ch === 40 /* '(' */) {
+      state.shaderCallState = "inNewArgs";
+    } else {
+      state.shaderCallState = "none";
+    }
     const step = line.codePointAt(i)! > 0xffff ? 2 : 1;
     out.push({ kind: "punct", text: line.slice(i, i + step) });
     i += step;
@@ -382,7 +701,7 @@ export function renderHighlightedCodeHtml(
   highlightedLine: number | null,
 ): string {
   const lines = code.split("\n");
-  const state: TokenizerState = { blockCommentDepth: 0 };
+  const state = createTokenizerState();
 
   const spansByLine = new Map<number, UnderlineSpan[]>();
   for (const d of diagnostics) {
