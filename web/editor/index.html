@@ -34,6 +34,14 @@
 
       <input id="file-open-input" type="file" accept=".rs,text/plain" hidden />
 
+      <div id="editor-notice" class="editor-notice" role="status" aria-live="polite" hidden>
+        <span id="editor-notice-text" class="editor-notice-text"></span>
+        <span class="editor-notice-actions">
+          <button id="btn-notice-open" class="tbtn small" type="button" hidden></button>
+          <button id="btn-notice-dismiss" class="tbtn small" type="button" aria-label="Dismiss notice">[X]</button>
+        </span>
+      </div>
+
       <div id="main-split" class="main-split">
         <aside id="pane-explorer" class="pane pane-explorer is-hidden" aria-label="File explorer" tabindex="-1">
           <div class="explorer-filter-row">

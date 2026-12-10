@@ -14,6 +14,7 @@ import {
   type CompilerDiagnostic,
 } from "./diagnostics.js";
 import { renderHighlightedCodeHtml } from "./syntax.js";
+import { buildExampleUrl, resolveInitialDocument } from "./deeplink.js";
 import {
   BUNDLED_TEMPLATES,
   DEFAULT_SKETCH_SOURCE,
@@ -125,6 +126,12 @@ const btnTheme = document.getElementById("btn-theme") as HTMLButtonElement;
 const btnHelp = document.getElementById("btn-help") as HTMLButtonElement;
 const fileOpenInput = document.getElementById("file-open-input") as HTMLInputElement;
 
+// Editor notice banner
+const editorNoticeEl = document.getElementById("editor-notice") as HTMLElement;
+const editorNoticeTextEl = document.getElementById("editor-notice-text") as HTMLElement;
+const btnNoticeOpen = document.getElementById("btn-notice-open") as HTMLButtonElement;
+const btnNoticeDismiss = document.getElementById("btn-notice-dismiss") as HTMLButtonElement;
+
 // Panes & splitters
 const mainSplit = document.getElementById("main-split") as HTMLElement;
 const paneExplorer = document.getElementById("pane-explorer") as HTMLElement;
@@ -225,6 +232,8 @@ let syntaxMode: SyntaxMode = "color";
 let examples: ExampleEntry[] = [];
 let userSketches: UserSketchEntry[] = [];
 let activeDoc: ActiveDocument | null = null;
+let editorNoticeText: string | null = null;
+let editorNoticeSketchId: string | null = null;
 
 // Explorer tree state
 let explorerMyOpen = true;
@@ -349,16 +358,75 @@ function sanitizeStem(raw: string): string {
   return out || "sketch";
 }
 
-function nextAvailableFilename(baseStem: string): string {
+function nextAvailableFilenameFromSet(
+  baseStem: string,
+  existingLower: ReadonlySet<string>,
+): string {
   const stem = sanitizeStem(baseStem);
-  const existing = new Set(userSketches.map((s) => s.filename.toLowerCase()));
   const first = `${stem}.rs`;
-  if (!existing.has(first.toLowerCase())) return first;
+  if (!existingLower.has(first.toLowerCase())) return first;
   let idx = 2;
-  while (existing.has(`${stem}_${idx}.rs`.toLowerCase())) {
+  while (existingLower.has(`${stem}_${idx}.rs`.toLowerCase())) {
     idx += 1;
   }
   return `${stem}_${idx}.rs`;
+}
+
+function nextAvailableFilename(baseStem: string): string {
+  const existing = new Set(userSketches.map((s) => s.filename.toLowerCase()));
+  return nextAvailableFilenameFromSet(baseStem, existing);
+}
+
+function hideEditorNotice(): void {
+  editorNoticeText = null;
+  editorNoticeSketchId = null;
+  editorNoticeEl.hidden = true;
+  editorNoticeTextEl.textContent = "";
+  btnNoticeOpen.hidden = true;
+  btnNoticeOpen.textContent = "";
+  applyCanvasSize();
+}
+
+function showEditorNotice(
+  message: string,
+  openSketch?: { id: string; filename: string } | null,
+): void {
+  editorNoticeText = message;
+  editorNoticeTextEl.textContent = message;
+  editorNoticeTextEl.title = message;
+  if (openSketch) {
+    editorNoticeSketchId = openSketch.id;
+    btnNoticeOpen.textContent = `[OPEN ${openSketch.filename}]`;
+    btnNoticeOpen.title = `Switch to ${openSketch.filename} in MY SKETCHES`;
+    btnNoticeOpen.hidden = false;
+  } else {
+    editorNoticeSketchId = null;
+    btnNoticeOpen.hidden = true;
+    btnNoticeOpen.textContent = "";
+  }
+  editorNoticeEl.hidden = false;
+  applyCanvasSize();
+}
+
+function syncBrowserUrl(exampleId: string | null): void {
+  try {
+    const nextHref = buildExampleUrl(window.location.href, exampleId);
+    if (nextHref !== window.location.href) {
+      window.history.replaceState(null, "", nextHref);
+    }
+  } catch {
+    // Ignore restricted history environments.
+  }
+}
+
+function isPageReload(): boolean {
+  try {
+    const entries = performance.getEntriesByType("navigation");
+    const first = entries[0] as PerformanceNavigationTiming | undefined;
+    return first?.type === "reload";
+  } catch {
+    return false;
+  }
 }
 
 function currentFilename(): string {
@@ -1225,9 +1293,18 @@ function persistActiveDocPointer(): void {
   }
 }
 
-function loadDocumentIntoEditor(doc: ActiveDocument, source: string, shouldCompile: boolean): void {
+function loadDocumentIntoEditor(
+  doc: ActiveDocument,
+  source: string,
+  shouldCompile: boolean,
+  syncUrl = true,
+): void {
   activeDoc = doc;
   persistActiveDocPointer();
+  if (syncUrl) {
+    hideEditorNotice();
+    syncBrowserUrl(doc.kind === "example" ? doc.example.id : null);
+  }
   codeEl.value = source;
   codeEl.scrollTop = 0;
   codeEl.scrollLeft = 0;
@@ -1248,17 +1325,28 @@ function loadDocumentIntoEditor(doc: ActiveDocument, source: string, shouldCompi
   }
 }
 
-function selectExampleById(id: string, shouldCompile = true): void {
+function selectExampleById(id: string, shouldCompile = true, syncUrl = true): void {
   const ex = examples.find((e) => e.id === id) ?? examples[0];
   if (!ex) return;
   const saved = storageGet(`code.${ex.id}`);
-  loadDocumentIntoEditor({ kind: "example", example: ex }, saved ?? ex.source, shouldCompile);
+  loadDocumentIntoEditor({ kind: "example", example: ex }, saved ?? ex.source, shouldCompile, syncUrl);
 }
 
-function selectUserSketchById(id: string, shouldCompile = true): void {
+function selectUserSketchById(id: string, shouldCompile = true, syncUrl = true): void {
   const sk = userSketches.find((s) => s.id === id);
   if (!sk) return;
-  loadDocumentIntoEditor({ kind: "user", sketch: sk }, sk.source, shouldCompile);
+  loadDocumentIntoEditor({ kind: "user", sketch: sk }, sk.source, shouldCompile, syncUrl);
+}
+
+function insertPreservedUserSketch(filename: string, source: string): UserSketchEntry {
+  const entry: UserSketchEntry = {
+    id: `sk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    filename,
+    source,
+  };
+  userSketches.push(entry);
+  userSketches.sort((a, b) => a.filename.toLowerCase().localeCompare(b.filename.toLowerCase()));
+  return entry;
 }
 
 function createUserSketch(baseStem: string, source: string, exactFilename?: string): UserSketchEntry {
@@ -2169,6 +2257,14 @@ function bindEvents(): void {
   btnTheme.addEventListener("click", toggleTheme);
   btnHelp.addEventListener("click", () => setHelpOpen(!helpOpen));
   btnStatusHelp.addEventListener("click", () => setHelpOpen(!helpOpen));
+  btnNoticeDismiss.addEventListener("click", hideEditorNotice);
+  btnNoticeOpen.addEventListener("click", () => {
+    const id = editorNoticeSketchId;
+    hideEditorNotice();
+    if (id) {
+      selectUserSketchById(id, true, true);
+    }
+  });
 
   fileOpenInput.addEventListener("change", async () => {
     const file = fileOpenInput.files?.[0];
@@ -2327,33 +2423,64 @@ async function loadExamples(): Promise<void> {
     throw new Error(`HTTP ${resp.status} loading examples.json`);
   }
   examples = (await resp.json()) as ExampleEntry[];
+
+  const resolution = resolveInitialDocument({
+    search: window.location.search,
+    isReload: isPageReload(),
+    examples,
+    userSketches,
+    savedActiveDoc: storageGet("activeDoc"),
+    savedActiveExample: storageGet("activeExample"),
+    getSavedExampleCode: (id) => storageGet(`code.${id}`),
+    allocateFilename: nextAvailableFilenameFromSet,
+  });
+
+  // Save preserved edits into MY SKETCHES before clearing any example overrides.
+  const newlySavedByFilename = new Map<string, UserSketchEntry>();
+  if (resolution.sketchesToSave.length > 0) {
+    for (const item of resolution.sketchesToSave) {
+      const entry = insertPreservedUserSketch(item.filename, item.source);
+      newlySavedByFilename.set(entry.filename, entry);
+    }
+    saveUserSketches();
+  }
+  for (const id of resolution.clearExampleCodeIds) {
+    storageRemove(`code.${id}`);
+  }
+
   rebuildQuickSelect();
 
-  const savedDoc = storageGet("activeDoc");
-  if (savedDoc?.startsWith("user:")) {
-    const id = savedDoc.slice(5);
-    if (userSketches.some((s) => s.id === id)) {
-      selectUserSketchById(id, false);
-      return;
-    }
-  } else if (savedDoc?.startsWith("example:")) {
-    const id = savedDoc.slice(8);
-    if (examples.some((e) => e.id === id)) {
-      selectExampleById(id, false);
-      return;
+  if (resolution.target) {
+    const target = resolution.target;
+    if (target.kind === "user") {
+      const sk = userSketches.find((s) => s.id === target.sketchId);
+      if (sk) {
+        loadDocumentIntoEditor({ kind: "user", sketch: sk }, target.source, false, false);
+      }
+    } else {
+      const ex = examples.find((e) => e.id === target.exampleId);
+      if (ex) {
+        loadDocumentIntoEditor({ kind: "example", example: ex }, target.source, false, false);
+      }
     }
   }
 
-  const savedExample = storageGet("activeExample");
-  const defaultExampleId = examples.some((e) => e.id === "rectangle")
-    ? "rectangle"
-    : examples[0]?.id;
-  const initialId =
-    savedExample && examples.some((e) => e.id === savedExample)
-      ? savedExample
-      : defaultExampleId;
-  if (initialId) {
-    selectExampleById(initialId, false);
+  if (resolution.urlExampleId !== undefined) {
+    syncBrowserUrl(resolution.urlExampleId);
+  }
+
+  if (resolution.notice) {
+    let openSketch: { id: string; filename: string } | null = null;
+    if (resolution.recoverableSketch) {
+      const sketchId =
+        resolution.recoverableSketch.existingUserSketchId ??
+        newlySavedByFilename.get(resolution.recoverableSketch.filename)?.id ??
+        null;
+      if (sketchId) {
+        openSketch = { id: sketchId, filename: resolution.recoverableSketch.filename };
+      }
+    }
+    showEditorNotice(resolution.notice, openSketch);
   }
 }
 
@@ -2404,6 +2531,8 @@ declare global {
         sketchLogs: string[];
         frameHash: string | null;
         nonBlackPixels: number;
+        notice: string | null;
+        userSketchFilenames: string[];
       };
       selectExample: (id: string) => void;
       setCode: (src: string) => void;
@@ -2451,6 +2580,8 @@ window.__hipparchiaEditor = {
       sketchLogs: [...sketchLogs],
       frameHash: lastFrame ? hashRgba(lastFrame.rgba) : null,
       nonBlackPixels,
+      notice: editorNoticeText,
+      userSketchFilenames: userSketches.map((s) => s.filename),
     };
   },
   selectExample: (id: string) => selectExampleById(id, true),

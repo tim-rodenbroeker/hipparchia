@@ -1,17 +1,26 @@
 {{ define "main" }}
+{{- $name := .Params.name | default .File.ContentBaseName }}
+{{- $res := resources.Get (printf "sketches/%s.rs" $name) }}
+{{- $inWebEditor := and $res (not (strings.Contains $res.Content "::image::")) }}
 <article>
   <h1>{{ .Title }}</h1>
   <p>{{ .Description }}</p>
   <p>
     <img class="example-gif" src="{{ (urls.Parse $.Site.BaseURL).Path }}{{ strings.TrimPrefix "/" .Params.gif }}" alt="{{ .Title }}" width="256" height="256">
   </p>
+  {{- if $inWebEditor }}
+  <p class="example-actions">
+    <a class="example-editor-link" href="{{ printf "web-editor/?example=%s" ($name | urlquery) | relURL }}">Open in Web Editor</a>
+  </p>
+  {{- end }}
   <p>Run with <code>{{ .Params.run }}</code> — writes <code>{{ .Params.gif_name }}</code> into the working directory.</p>
   {{- with .Content }}
   {{ . }}
   {{- end }}
   <h2>Code</h2>
-  <p>File: <code>examples/{{ .Params.name }}.rs</code></p>
-  {{- $res := resources.Get (printf "sketches/%s.rs" .Params.name) }}
-  {{- highlight $res.Content "rust" "" }}
+  <p>File: <code>examples/{{ $name }}.rs</code></p>
+  {{- with $res }}
+  {{- highlight .Content "rust" "" }}
+  {{- end }}
 </article>
 {{ end }}
