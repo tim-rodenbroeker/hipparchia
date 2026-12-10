@@ -7,7 +7,7 @@ description: "Start writing Hipparchia sketches with the standalone Hipparchia E
 
 The fastest way to start is the standalone **Hipparchia Editor** — it bundles its own Rust toolchain, so you do not need to install Rust separately.
 
-1. Download the installer for macOS, Windows, or Linux from [GitHub release v0.1.0](https://github.com/timrodenbroeker/hipparchia/releases/tag/v0.1.0).
+1. Download the installer for macOS, Windows, or Linux from [GitHub releases](https://github.com/timrodenbroeker/hipparchia/releases/latest).
 2. Open the app — it opens directly with a starter sketch.
 3. Edit the code and press `Ctrl/Cmd+S` to compile and see the live preview update beside the editor.
 

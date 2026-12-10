@@ -59,7 +59,3 @@ disableKinds = ["taxonomy", "term"]
   name = "Boilerplates"
   url = "/boilerplates/"
   weight = 6
-[[menu.main]]
-  name = "Web Editor"
-  url = "/web-editor/"
-  weight = 7
