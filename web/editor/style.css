@@ -1401,6 +1401,33 @@ body {
   word-break: break-word;
 }
 
+.coach-error-details {
+  margin-top: 6px;
+  border-top: 1px solid var(--muted);
+  padding-top: 4px;
+}
+
+.coach-error-details summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: var(--small-font-size);
+  user-select: none;
+}
+
+.coach-error-details summary:hover {
+  color: var(--fg);
+}
+
+.coach-error-raw {
+  margin: 4px 0 0 0;
+  font-family: var(--font-mono);
+  font-size: var(--small-font-size);
+  line-height: 1.35;
+  color: var(--muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .coach-intro {
   white-space: pre-wrap;
   word-break: break-word;
@@ -1415,6 +1442,29 @@ body {
   white-space: pre-wrap;
   word-break: break-word;
   user-select: text;
+}
+
+.coach-diff-hunk {
+  color: var(--muted);
+}
+
+.coach-diff-line.is-context {
+  color: var(--muted);
+}
+
+.coach-diff-line.is-del {
+  display: inline-block;
+  width: 100%;
+  background: var(--surface);
+  color: var(--muted);
+}
+
+.coach-diff-line.is-add {
+  display: inline-block;
+  width: 100%;
+  background: var(--surface);
+  color: var(--fg);
+  font-weight: 700;
 }
 
 .coach-refs {

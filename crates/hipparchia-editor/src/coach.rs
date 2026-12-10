@@ -27,6 +27,13 @@ pub const DEFAULT_COACH_ENDPOINT: &str = "http://localhost:11434/v1";
 /// Default suggested model name (any model served by the local endpoint works).
 pub const DEFAULT_COACH_MODEL: &str = "qwen2.5-coder:1.5b";
 
+/// Conservative default context window for desktop local model servers
+/// (Ollama default `num_ctx` / `llama-server` `-c 4096`).
+pub const DEFAULT_COACH_CONTEXT_WINDOW: usize = 4096;
+
+/// Overhead reserved for chat-template role tags and separators.
+pub const CHAT_FRAMING_OVERHEAD_TOKENS: usize = 64;
+
 /// Interaction modes in the Coach panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CoachMode {
@@ -56,13 +63,85 @@ impl CoachMode {
                 "Mode: HINT. Give a concise, beginner-friendly nudge in 2-4 sentences pointing the learner toward the cause and the relevant Hipparchia function or concept. Include the exact reference page URL from the provided Hipparchia Reference snippets. Do NOT provide the full fixed sketch or complete solution code."
             }
             Self::Explain => {
-                "Mode: EXPLAIN. Explain clearly in beginner-friendly terms what the compiler error or Hipparchia concept means and why it happens, grounded in the Hipparchia API card and reference snippets below. Mention the relevant Hipparchia reference link. Keep any illustration tiny and avoid advanced Rust idioms."
+                "Mode: EXPLAIN. Answer in plain prose only: explain in beginner-friendly terms what the compiler error or Hipparchia concept means and why it happens, grounded in the Hipparchia API card and reference snippets below. Mention the relevant Hipparchia reference link. Do NOT include any fenced code blocks or rewritten sketch code (short inline identifier names in backticks are fine)."
             }
             Self::Code => {
-                "Mode: CODE. Provide a minimal, beginner-friendly fix using idiomatic Hipparchia APIs from the API card below. Put the complete corrected Rust sketch inside a single fenced ```rust ... ``` code block so the editor can verify that it compiles. Briefly state what changed."
+                "Mode: CODE. Fix ONLY the broken line(s) using real Hipparchia APIs from the API card below. Reply with one short sentence stating what changed, then put ONLY the corrected line(s) (or corrected function) inside a single fenced ```rust ... ``` code block on its own lines. Do NOT repeat unchanged parts of the sketch or invent extra structs."
             }
         }
     }
+
+    /// Output tokens reserved for the model's reply in each Coach mode.
+    pub const fn reserved_output_tokens(self) -> usize {
+        match self {
+            Self::Hint => 384,
+            Self::Explain => 640,
+            Self::Code => 1024,
+        }
+    }
+}
+
+/// Conservative token estimator for Rust/WGSL code + English prompts.
+///
+/// Dense Rust/WGSL prompts tokenize around ~2.8-2.9 chars/token in Qwen/Llama
+/// BPE tokenizers, so `ceil(bytes * 3 / 8)` (~2.67 chars/token) stays
+/// conservatively above the real token count.
+pub fn estimate_tokens(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    (text.len() * 3).div_ceil(8)
+}
+
+/// Maximum estimated prompt tokens allowed for a request given `context_window`
+/// and `mode`, leaving room for the reply plus chat-template framing.
+pub fn prompt_token_budget(context_window: usize, mode: CoachMode) -> usize {
+    let ctx = context_window.max(512);
+    let reserve = mode.reserved_output_tokens().min(ctx / 3);
+    let framing = CHAT_FRAMING_OVERHEAD_TOKENS.min(ctx / 8);
+    ctx.saturating_sub(reserve).saturating_sub(framing).max(128)
+}
+
+fn max_bytes_for_tokens(max_tokens: usize) -> usize {
+    (max_tokens * 8) / 3
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn truncate_to_token_budget(text: &str, max_tokens: usize) -> String {
+    if max_tokens == 0 || text.is_empty() {
+        return String::new();
+    }
+    if estimate_tokens(text) <= max_tokens {
+        return text.to_string();
+    }
+    let max_bytes = max_bytes_for_tokens(max_tokens);
+    if max_bytes <= 4 {
+        let end = floor_char_boundary(text, max_bytes);
+        return text[..end].to_string();
+    }
+    let suffix = "...";
+    let limit = max_bytes.saturating_sub(suffix.len()).max(1);
+    let end = floor_char_boundary(text, limit);
+    let mut cut = &text[..end];
+    if let Some(nl) = cut.rfind('\n') {
+        if nl >= (limit * 6) / 10 {
+            cut = &cut[..nl];
+        }
+    } else if let Some(sp) = cut.rfind(' ') {
+        if sp >= (limit * 7) / 10 {
+            cut = &cut[..sp];
+        }
+    }
+    format!("{}{suffix}", cut.trim_end())
 }
 
 /// Inputs used to assemble a grounded Coach chat request.
@@ -81,6 +160,13 @@ pub struct AssembledPrompt {
     pub system_prompt: String,
     pub user_prompt: String,
     pub retrieved_docs: Vec<&'static CoachRefDoc>,
+    pub context_window: usize,
+    pub prompt_budget: usize,
+    pub estimated_tokens: usize,
+    pub sketch_trimmed: bool,
+    pub api_card_trimmed: bool,
+    pub original_sketch: String,
+    pub primary_error_line: Option<usize>,
 }
 
 /// Outcome of running the editor's compiler on a CODE-mode suggestion.
@@ -201,15 +287,503 @@ fn is_ipv4_loopback(host: &str) -> bool {
     first == 127 && parts[1..].iter().all(|p| p.parse::<u8>().is_ok())
 }
 
-/// Beginner-friendly instructions shown when the configured local server is unreachable.
-pub fn unreachable_server_message(endpoint: &str, detail: &str) -> String {
-    format!(
-        "No local model server reachable at {endpoint} ({detail}).\n\n\
-         Start one locally, then click [RETRY]:\n\
-         - Ollama:    ollama serve && ollama pull {DEFAULT_COACH_MODEL}\n\
-         - LM Studio: Enable Local Server (port 1234), set endpoint http://localhost:1234/v1\n\
-         - llama.cpp: llama-server -m <model.gguf> --port 8080, set endpoint http://localhost:8080/v1"
-    )
+/// Plain user-facing Coach error summary paired with optional raw details.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoachErrorDisplay {
+    pub summary: String,
+    pub details: Option<String>,
+}
+
+/// Maps raw local-server / engine errors into a short plain message while
+/// preserving the raw error string for the expandable details section.
+pub fn format_coach_error(raw: &str) -> CoachErrorDisplay {
+    let details_trimmed = raw.trim();
+    let lower = details_trimmed.to_ascii_lowercase();
+
+    let summary = if lower.contains("contextwindowsizeexceedederror")
+        || lower.contains("context window size")
+        || lower.contains("exceeds the available context")
+        || lower.contains("maximum context length")
+        || lower.contains("prompt is too long")
+        || lower.contains("too many tokens")
+        || lower.contains("n_ctx")
+    {
+        "This request is too large for the current model's context window. Try a shorter question, switch to HINT mode, or increase the server's context size."
+    } else if lower.contains("no local model server reachable")
+        || lower.contains("connection refused")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("dns failed")
+    {
+        "Cannot reach the local model server. Start Ollama, LM Studio, or llama-server, then click [RETRY]."
+    } else if lower.contains("out of memory")
+        || lower.contains("oom")
+        || lower.contains("allocation failed")
+        || lower.contains("device lost")
+    {
+        "The local model ran out of memory for this request. Try a smaller model or shorter sketch."
+    } else if lower.contains("http 404")
+        || lower.contains("model") && lower.contains("not found")
+        || lower.contains("no model selected")
+    {
+        "The selected model was not found on the local server. Check that it is pulled/loaded and click [REFRESH]."
+    } else if lower.contains("refusing to send sketch code")
+        || lower.contains("only local http://")
+        || lower.contains("cannot be empty")
+    {
+        details_trimmed
+    } else {
+        "The local model server returned an error. Check your server or switch models."
+    };
+
+    let details = if details_trimmed.is_empty() || details_trimmed == summary {
+        None
+    } else {
+        Some(details_trimmed.to_string())
+    };
+
+    CoachErrorDisplay {
+        summary: summary.to_string(),
+        details,
+    }
+}
+
+fn trim_dangling_lead_in_line(line: &str) -> Option<String> {
+    let trimmed = line.trim_end();
+    if !trimmed.ends_with(':') {
+        return Some(line.to_string());
+    }
+    let bytes = trimmed.as_bytes();
+    let mut last_sentence_end: Option<usize> = None;
+    for i in 0..bytes.len().saturating_sub(1) {
+        if matches!(bytes[i], b'.' | b'!' | b'?') && bytes[i + 1].is_ascii_whitespace() {
+            last_sentence_end = Some(i);
+        }
+    }
+    if let Some(idx) = last_sentence_end {
+        let kept = trimmed[..=idx].trim_end();
+        if !kept.is_empty() {
+            return Some(kept.to_string());
+        }
+    }
+    None
+}
+
+fn parse_line_number_token(tok: &str) -> Option<usize> {
+    let base = tok.trim().split(':').next().unwrap_or("").trim();
+    let num = base.parse::<usize>().ok()?;
+    (num >= 1).then_some(num)
+}
+
+fn parse_replace_directive(line: &str) -> Option<(usize, usize)> {
+    let trimmed = line
+        .trim()
+        .trim_end_matches(':')
+        .trim()
+        .trim_matches('`')
+        .trim();
+    let rest = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("replace") {
+        trimmed[7..].trim()
+    } else {
+        return None;
+    };
+    let rest = if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("lines") {
+        rest[5..].trim()
+    } else if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("line") {
+        rest[4..].trim()
+    } else {
+        rest
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some(single) = parse_line_number_token(rest) {
+        return Some((single, single));
+    }
+    for sep in ["...", "..=", "..", "-", " to ", " TO "] {
+        if let Some((a, b)) = rest.split_once(sep) {
+            let start = parse_line_number_token(a)?;
+            let end = parse_line_number_token(b)?;
+            if end >= start {
+                return Some((start, end));
+            }
+        }
+    }
+    None
+}
+
+fn normalize_inline_fences(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if let Some(fence_idx) = line.find("```") {
+            if fence_idx > 0 {
+                let before = line[..fence_idx].trim_end();
+                if !before.is_empty() {
+                    out.push(before.to_string());
+                }
+                out.push(line[fence_idx..].to_string());
+                continue;
+            }
+        }
+        out.push(line.to_string());
+    }
+    out.join("\n")
+}
+
+/// Strips fenced code blocks from EXPLAIN mode output while preserving prose
+/// and inline backtick identifiers. Drops dangling lead-in lines ending with `:`
+/// that immediately announced a removed code block, as well as `REPLACE` headers.
+pub fn strip_code_blocks_for_explain(text: &str) -> String {
+    let normalized = normalize_inline_fences(text);
+    let mut out: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    for line in normalized.lines() {
+        if line.trim_start().starts_with("```") {
+            if !in_fence {
+                while out.last().is_some_and(|l| l.trim().is_empty()) {
+                    out.pop();
+                }
+                while out
+                    .last()
+                    .is_some_and(|l| parse_replace_directive(l).is_some())
+                {
+                    out.pop();
+                    while out.last().is_some_and(|l| l.trim().is_empty()) {
+                        out.pop();
+                    }
+                }
+                if let Some(prev) = out.pop() {
+                    if let Some(cleaned) = trim_dangling_lead_in_line(&prev) {
+                        out.push(cleaned);
+                    }
+                }
+            }
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            if parse_replace_directive(line).is_some() {
+                continue;
+            }
+            out.push(line.to_string());
+        }
+    }
+    let joined = out.join("\n");
+    let mut collapsed = String::with_capacity(joined.len());
+    let mut blank_run = 0usize;
+    for line in joined.lines() {
+        if line.trim().is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !collapsed.is_empty() {
+                collapsed.push('\n');
+            }
+        } else {
+            if !collapsed.is_empty() {
+                collapsed.push('\n');
+            }
+            collapsed.push_str(line);
+            blank_run = 0;
+        }
+    }
+    collapsed.trim().to_string()
+}
+
+/// Formats an EXPLAIN response as prose-only text.
+pub fn format_explain_response(raw: &str, finished: bool) -> String {
+    let stripped = strip_code_blocks_for_explain(raw);
+    if stripped.is_empty() && finished && !raw.trim().is_empty() {
+        return "The model returned only a code block instead of an explanation. Switch to CODE mode to see a suggested fix.".to_string();
+    }
+    stripped
+}
+
+/// Extracts a short prose rationale from a CODE response (stripping fenced code
+/// blocks and `REPLACE` headers) so failed CODE attempts never dump whole-file listings.
+pub fn format_code_rationale(raw: &str) -> String {
+    let stripped = strip_code_blocks_for_explain(raw);
+    if stripped.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<&str> = stripped
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if lines.len() <= 3 {
+        stripped
+    } else {
+        lines[..3].join("\n")
+    }
+}
+
+/// Line classification in a unified-style monochrome diff hunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffLineKind {
+    Context,
+    Del,
+    Add,
+}
+
+/// A single line inside a [`DiffHunk`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    pub text: String,
+}
+
+/// A contiguous changed region with surrounding unchanged context lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffHunk {
+    pub header: String,
+    pub old_start: usize,
+    pub old_count: usize,
+    pub new_start: usize,
+    pub new_count: usize,
+    pub lines: Vec<DiffLine>,
+}
+
+/// Display data for a verified CODE fix: brief prose plus changed hunks only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeDiffSummary {
+    pub prose: String,
+    pub hunks: Vec<DiffHunk>,
+    pub diff_text: String,
+}
+
+fn split_lines_for_diff(source: &str) -> Vec<&str> {
+    let trimmed = source.strip_suffix('\n').unwrap_or(source);
+    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+    if trimmed.is_empty() && source.is_empty() {
+        return Vec::new();
+    }
+    trimmed
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect()
+}
+
+/// Computes minimal unified-style line diff hunks between `original` and
+/// `updated` with `context_lines` unchanged lines around each change.
+pub fn compute_line_diff(original: &str, updated: &str, context_lines: usize) -> Vec<DiffHunk> {
+    let a = split_lines_for_diff(original);
+    let b = split_lines_for_diff(updated);
+
+    let mut prefix = 0usize;
+    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < a.len() - prefix
+        && suffix < b.len() - prefix
+        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let a_mid = &a[prefix..a.len() - suffix];
+    let b_mid = &b[prefix..b.len() - suffix];
+    if a_mid.is_empty() && b_mid.is_empty() {
+        return Vec::new();
+    }
+
+    struct Op<'a> {
+        kind: DiffLineKind,
+        text: &'a str,
+        old_line: usize,
+        new_line: usize,
+    }
+
+    let mut ops: Vec<Op<'_>> = Vec::with_capacity(a.len() + b.len());
+    for (idx, &line) in a[..prefix].iter().enumerate() {
+        ops.push(Op {
+            kind: DiffLineKind::Context,
+            text: line,
+            old_line: idx + 1,
+            new_line: idx + 1,
+        });
+    }
+
+    let m = a_mid.len();
+    let n = b_mid.len();
+    if m.saturating_mul(n) <= 600_000 {
+        let cols = n + 1;
+        let mut dp = vec![0u32; (m + 1) * cols];
+        for i in (0..m).rev() {
+            let row = i * cols;
+            let next_row = (i + 1) * cols;
+            for j in (0..n).rev() {
+                if a_mid[i] == b_mid[j] {
+                    dp[row + j] = dp[next_row + j + 1] + 1;
+                } else {
+                    dp[row + j] = dp[next_row + j].max(dp[row + j + 1]);
+                }
+            }
+        }
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < m && j < n {
+            if a_mid[i] == b_mid[j] {
+                ops.push(Op {
+                    kind: DiffLineKind::Context,
+                    text: a_mid[i],
+                    old_line: prefix + i + 1,
+                    new_line: prefix + j + 1,
+                });
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+                ops.push(Op {
+                    kind: DiffLineKind::Del,
+                    text: a_mid[i],
+                    old_line: prefix + i + 1,
+                    new_line: prefix + j + 1,
+                });
+                i += 1;
+            } else {
+                ops.push(Op {
+                    kind: DiffLineKind::Add,
+                    text: b_mid[j],
+                    old_line: prefix + i + 1,
+                    new_line: prefix + j + 1,
+                });
+                j += 1;
+            }
+        }
+        while i < m {
+            ops.push(Op {
+                kind: DiffLineKind::Del,
+                text: a_mid[i],
+                old_line: prefix + i + 1,
+                new_line: prefix + j + 1,
+            });
+            i += 1;
+        }
+        while j < n {
+            ops.push(Op {
+                kind: DiffLineKind::Add,
+                text: b_mid[j],
+                old_line: prefix + i + 1,
+                new_line: prefix + j + 1,
+            });
+            j += 1;
+        }
+    } else {
+        for (i, &line) in a_mid.iter().enumerate() {
+            ops.push(Op {
+                kind: DiffLineKind::Del,
+                text: line,
+                old_line: prefix + i + 1,
+                new_line: prefix + 1,
+            });
+        }
+        for (j, &line) in b_mid.iter().enumerate() {
+            ops.push(Op {
+                kind: DiffLineKind::Add,
+                text: line,
+                old_line: prefix + m + 1,
+                new_line: prefix + j + 1,
+            });
+        }
+    }
+
+    for k in 0..suffix {
+        let old_idx = a.len() - suffix + k;
+        let new_idx = b.len() - suffix + k;
+        ops.push(Op {
+            kind: DiffLineKind::Context,
+            text: a[old_idx],
+            old_line: old_idx + 1,
+            new_line: new_idx + 1,
+        });
+    }
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for (idx, op) in ops.iter().enumerate() {
+        if op.kind == DiffLineKind::Context {
+            continue;
+        }
+        let start = idx.saturating_sub(context_lines);
+        let end = (idx + context_lines).min(ops.len().saturating_sub(1));
+        if let Some(last) = ranges.last_mut() {
+            if start <= last.1 + 1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        ranges.push((start, end));
+    }
+
+    ranges
+        .into_iter()
+        .map(|(start, end)| {
+            let slice = &ops[start..=end];
+            let old_start = slice.first().map(|o| o.old_line).unwrap_or(1);
+            let new_start = slice.first().map(|o| o.new_line).unwrap_or(1);
+            let mut old_count = 0usize;
+            let mut new_count = 0usize;
+            let lines = slice
+                .iter()
+                .map(|op| {
+                    if op.kind != DiffLineKind::Add {
+                        old_count += 1;
+                    }
+                    if op.kind != DiffLineKind::Del {
+                        new_count += 1;
+                    }
+                    DiffLine {
+                        kind: op.kind,
+                        text: op.text.to_string(),
+                    }
+                })
+                .collect();
+            let header = format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@");
+            DiffHunk {
+                header,
+                old_start,
+                old_count,
+                new_start,
+                new_count,
+                lines,
+            }
+        })
+        .collect()
+}
+
+/// Renders diff hunks as monochrome unified diff text (`+`, `-`, ` ` markers).
+pub fn format_line_diff(hunks: &[DiffHunk]) -> String {
+    if hunks.is_empty() {
+        return "(No lines changed.)".to_string();
+    }
+    let mut out = Vec::new();
+    for h in hunks {
+        out.push(h.header.clone());
+        for l in &h.lines {
+            let marker = match l.kind {
+                DiffLineKind::Add => '+',
+                DiffLineKind::Del => '-',
+                DiffLineKind::Context => ' ',
+            };
+            out.push(format!("{marker}{}", l.text));
+        }
+    }
+    out.join("\n")
+}
+
+/// Builds the CODE-mode display summary: brief prose outside the code block
+/// plus only the changed hunks between `original_source` and `verified_code`.
+pub fn format_code_diff_summary(
+    raw_response: &str,
+    original_source: &str,
+    verified_code: &str,
+    context_lines: usize,
+) -> CodeDiffSummary {
+    let prose = strip_code_blocks_for_explain(raw_response);
+    let hunks = compute_line_diff(original_source, verified_code, context_lines);
+    let diff_text = format_line_diff(&hunks);
+    CodeDiffSummary {
+        prose,
+        hunks,
+        diff_text,
+    }
 }
 
 /// Tokenizes text for BM25 indexing and querying (splits identifiers on punctuation,
@@ -431,11 +1005,43 @@ pub fn retrieve_reference_docs(query: &str, top_k: usize) -> Vec<&'static CoachR
         .collect()
 }
 
-/// Assembles the grounded system + user prompt for a Coach turn.
+/// Beginner-friendly instructions shown when the configured local server is unreachable.
+pub fn unreachable_server_message(endpoint: &str, detail: &str) -> String {
+    format!(
+        "No local model server reachable at {endpoint} ({detail}).\n\n\
+         Start one locally, then click [RETRY]:\n\
+         - Ollama:    ollama serve && ollama pull {DEFAULT_COACH_MODEL}\n\
+         - LM Studio: Enable Local Server (port 1234), set endpoint http://localhost:1234/v1\n\
+         - llama.cpp: llama-server -m <model.gguf> --port 8080, set endpoint http://localhost:8080/v1"
+    )
+}
+
+/// Assembles the grounded system + user prompt for a Coach turn using
+/// [`DEFAULT_COACH_CONTEXT_WINDOW`].
 ///
 /// Uses standard OpenAI chat roles (`system` / `user`) with zero model-specific
 /// template tokens so the local server applies the active model's chat template.
 pub fn assemble_prompt(ctx: &CoachPromptContext) -> AssembledPrompt {
+    assemble_prompt_with_budget(ctx, DEFAULT_COACH_CONTEXT_WINDOW)
+}
+
+/// Assembles the grounded system + user prompt strictly within a token budget
+/// derived from `context_window` minus the mode's reserved output allowance.
+///
+/// Priority order:
+/// 1. System + mode instructions and user question/task footer
+/// 2. Compiler/shader diagnostics
+/// 3. Sketch source (error region + structural signatures when trimmed)
+/// 4. Hipparchia API card (trimmed to relevant identifiers when tight)
+/// 5. Retrieved reference pages (fewer / shorter when tight)
+pub fn assemble_prompt_with_budget(
+    ctx: &CoachPromptContext,
+    context_window: usize,
+) -> AssembledPrompt {
+    let context_window = context_window.max(512);
+    let budget = prompt_token_budget(context_window, ctx.mode);
+    let sketch_lines: Vec<&str> = ctx.sketch_source.lines().collect();
+
     let mut retrieval_query = String::new();
     if !ctx.question.trim().is_empty() {
         retrieval_query.push_str(ctx.question.trim());
@@ -448,84 +1054,713 @@ pub fn assemble_prompt(ctx: &CoachPromptContext) -> AssembledPrompt {
         append_diagnostic_query_text(diag, &ctx.sketch_source, &mut retrieval_query);
     }
     if retrieval_query.trim().is_empty() {
-        // Fallback: retrieve docs relevant to the sketch itself.
         retrieval_query.push_str(&ctx.sketch_source);
     }
+    let candidate_docs = retrieve_reference_docs(&retrieval_query, 3);
 
-    let retrieved_docs = retrieve_reference_docs(&retrieval_query, 3);
-
-    let mut system_prompt = String::new();
-    system_prompt.push_str(
-        "You are the local Hipparchia Coach inside the Hipparchia creative-coding editor.\n",
+    // Priority 1: System + mode instructions + user question/task footer
+    let sys_base = format!(
+        "You are the local Hipparchia Coach inside the Hipparchia creative-coding editor.\n{}\nOnly use real Hipparchia APIs from the API card below. Never invent Processing/p5.js functions (like createCanvas or background(r,g,b)) or GLSL syntax.",
+        ctx.mode.system_instruction()
     );
-    system_prompt.push_str(ctx.mode.system_instruction());
-    system_prompt.push_str(
-        "\nOnly use real Hipparchia APIs from the API card below. Never invent Processing/p5.js functions (like createCanvas or background(r,g,b)) or GLSL syntax.\n\n",
-    );
-    system_prompt.push_str(COACH_API_CARD);
-
-    if !retrieved_docs.is_empty() {
-        system_prompt.push_str("\n\nRelevant Hipparchia Reference pages:\n");
-        for doc in &retrieved_docs {
-            system_prompt.push_str(&format!(
-                "\n### {} [{}] ({})\n{}\n",
-                doc.title, doc.category, doc.url, doc.description
-            ));
-            if !doc.arguments.is_empty() {
-                system_prompt.push_str(&format!("Arguments: {}\n", doc.arguments));
-            }
-            if !doc.body.is_empty() {
-                system_prompt.push_str(doc.body);
-                system_prompt.push('\n');
-            }
-        }
-    }
-
-    let mut user_prompt = String::new();
-    if let Some(diag) = &ctx.focused_diagnostic {
-        user_prompt.push_str("Focused diagnostic:\n");
-        user_prompt.push_str(&format_diagnostic_for_prompt(diag));
-        user_prompt.push_str("\n\n");
-    }
-
-    if !ctx.diagnostics.is_empty() {
-        user_prompt.push_str("Current compiler/shader diagnostics:\n");
-        for diag in ctx.diagnostics.iter().take(8) {
-            user_prompt.push_str("- ");
-            user_prompt.push_str(&format_diagnostic_for_prompt(diag));
-            user_prompt.push('\n');
-        }
-        user_prompt.push('\n');
-    }
-
-    user_prompt.push_str("Current sketch (with 1-based line numbers):\n```rust\n");
-    for (idx, line) in ctx.sketch_source.lines().enumerate() {
-        user_prompt.push_str(&format!("{:>3} | {line}\n", idx + 1));
-    }
-    user_prompt.push_str("```\n\n");
 
     let trimmed_q = ctx.question.trim();
-    if trimmed_q.is_empty() {
+    let raw_footer = if trimmed_q.is_empty() {
         match ctx.mode {
-            CoachMode::Hint => user_prompt.push_str(
-                "Give me a short hint for the current error or sketch, plus the relevant reference link.",
-            ),
-            CoachMode::Explain => user_prompt
-                .push_str("Explain the current error clearly and why it happens in Hipparchia."),
-            CoachMode::Code => user_prompt.push_str(
-                "Provide a minimal compiling fix for the current sketch in a single ```rust code block.",
-            ),
+            CoachMode::Hint => {
+                "Give me a short hint for the current error or sketch, plus the relevant reference link."
+                    .to_string()
+            }
+            CoachMode::Explain => {
+                "Explain the current error clearly and why it happens in Hipparchia.".to_string()
+            }
+            CoachMode::Code => {
+                "Fix the error on the failing line and reply with one short sentence plus ONLY the fixed line(s) inside a ```rust code block."
+                    .to_string()
+            }
         }
     } else {
-        user_prompt.push_str("Question: ");
-        user_prompt.push_str(trimmed_q);
+        format!("Question: {trimmed_q}")
+    };
+    let max_footer_tokens = (budget / 4).clamp(48, 384);
+    let user_footer = truncate_to_token_budget(&raw_footer, max_footer_tokens);
+
+    let mut remaining = budget
+        .saturating_sub(estimate_tokens(&sys_base))
+        .saturating_sub(estimate_tokens(&user_footer))
+        .saturating_sub(4);
+
+    // Priority 2: Diagnostics (focused first, then up to 8 diagnostics)
+    let mut diagnostics_text = String::new();
+    if let Some(diag) = &ctx.focused_diagnostic {
+        if remaining > 16 {
+            let focused_cap = (remaining / 2).max(96).min(remaining);
+            let block = truncate_to_token_budget(
+                &format!(
+                    "Focused diagnostic:\n{}\n\n",
+                    format_diagnostic_for_prompt(diag, &sketch_lines)
+                ),
+                focused_cap,
+            );
+            let cost = estimate_tokens(&block);
+            if cost <= remaining {
+                diagnostics_text.push_str(&block);
+                remaining -= cost;
+            }
+        }
+    }
+    if !ctx.diagnostics.is_empty() && remaining > 24 {
+        let diag_header = "Current compiler/shader diagnostics:\n";
+        let mut diag_block = diag_header.to_string();
+        let mut added = 0usize;
+        let diag_max = ((budget * 35) / 100).max(128).min(remaining);
+        for diag in ctx.diagnostics.iter().take(8) {
+            let line = format!("- {}\n", format_diagnostic_for_prompt(diag, &sketch_lines));
+            let mut next = diag_block.clone();
+            next.push_str(&line);
+            if estimate_tokens(&format!("{next}\n")) <= diag_max {
+                diag_block = next;
+                added += 1;
+            } else if added == 0 {
+                let clipped = truncate_to_token_budget(
+                    &line,
+                    diag_max
+                        .saturating_sub(estimate_tokens(diag_header))
+                        .saturating_sub(2)
+                        .max(16),
+                );
+                if !clipped.is_empty() {
+                    diag_block.push_str(&clipped);
+                    diag_block.push('\n');
+                    added += 1;
+                }
+                break;
+            } else {
+                break;
+            }
+        }
+        if added > 0 {
+            diag_block.push('\n');
+            let cost = estimate_tokens(&diag_block);
+            if cost <= remaining {
+                diagnostics_text.push_str(&diag_block);
+                remaining -= cost;
+            }
+        }
     }
 
+    // Priority 3: Sketch (full if fits, else error region + structural signatures)
+    let full_sketch_est =
+        estimate_tokens(&ctx.sketch_source) + sketch_lines.len().saturating_mul(3) + 24;
+    let sketch_budget = if full_sketch_est > remaining && remaining > 260 {
+        let api_reserve = (remaining / 5).min(320);
+        remaining.saturating_sub(api_reserve).max(128)
+    } else {
+        remaining
+    };
+    let (sketch_text, sketch_trimmed) =
+        format_sketch_within_budget(&sketch_lines, ctx, sketch_budget);
+    remaining = remaining.saturating_sub(estimate_tokens(&sketch_text));
+
+    // Priority 4: API card (full if fits, else trimmed to identifiers in sketch/diagnostics/question)
+    let mut api_card_text = String::new();
+    let mut api_card_trimmed = false;
+    let full_card_cost = estimate_tokens(&format!("\n\n{COACH_API_CARD}"));
+    if full_card_cost <= remaining {
+        api_card_text = COACH_API_CARD.to_string();
+        remaining -= full_card_cost;
+    } else if remaining > 24 {
+        let mut idents = HashSet::new();
+        collect_identifiers(&ctx.sketch_source, &mut idents);
+        collect_identifiers(&ctx.question, &mut idents);
+        if let Some(diag) = &ctx.focused_diagnostic {
+            collect_identifiers(&format_diagnostic_for_prompt(diag, &sketch_lines), &mut idents);
+        }
+        for diag in ctx.diagnostics.iter().take(8) {
+            collect_identifiers(&format_diagnostic_for_prompt(diag, &sketch_lines), &mut idents);
+        }
+        let trimmed_card = build_trimmed_api_card(&idents, remaining.saturating_sub(2));
+        if !trimmed_card.is_empty() {
+            let cost = estimate_tokens(&format!("\n\n{trimmed_card}"));
+            if cost <= remaining {
+                api_card_text = trimmed_card;
+                api_card_trimmed = true;
+                remaining -= cost;
+            }
+        }
+    } else {
+        api_card_trimmed = true;
+    }
+
+    // Priority 5: Retrieved reference pages (fewer / shorter when tight)
+    let mut retrieved_docs: Vec<&'static CoachRefDoc> = Vec::new();
+    let mut doc_blocks: Vec<String> = Vec::new();
+    let docs_heading = "\n\nRelevant Hipparchia Reference pages:";
+    let heading_cost = estimate_tokens(docs_heading);
+    if !candidate_docs.is_empty() && remaining > heading_cost + 24 {
+        let mut docs_remaining = remaining - heading_cost;
+        for doc in candidate_docs {
+            if docs_remaining < 28 {
+                break;
+            }
+            let full_doc = format_ref_doc_full(doc);
+            let full_cost = estimate_tokens(&full_doc);
+            if full_cost <= docs_remaining {
+                doc_blocks.push(full_doc);
+                retrieved_docs.push(doc);
+                docs_remaining -= full_cost;
+            } else {
+                let compact_doc = format_ref_doc_compact(doc, docs_remaining);
+                let compact_cost = estimate_tokens(&compact_doc);
+                if !compact_doc.is_empty() && compact_cost <= docs_remaining {
+                    doc_blocks.push(compact_doc);
+                    retrieved_docs.push(doc);
+                }
+                break;
+            }
+        }
+    }
+
+    let mut system_prompt = sys_base.clone();
+    if !api_card_text.is_empty() {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(&api_card_text);
+    }
+    if !doc_blocks.is_empty() {
+        system_prompt.push_str("\n\nRelevant Hipparchia Reference pages:\n");
+        for block in &doc_blocks {
+            system_prompt.push_str(block);
+            system_prompt.push('\n');
+        }
+    }
+
+    let mut user_prompt = format!("{diagnostics_text}{sketch_text}{user_footer}");
+
+    // Final hard guard: never exceed `budget`.
+    let total_tokens = estimate_tokens(&system_prompt) + estimate_tokens(&user_prompt);
+    if total_tokens > budget {
+        let excess = total_tokens - budget;
+        let sys_tok = estimate_tokens(&system_prompt);
+        let sys_base_tok = estimate_tokens(&sys_base);
+        if sys_tok.saturating_sub(excess) >= sys_base_tok {
+            system_prompt = truncate_to_token_budget(&system_prompt, sys_tok - excess);
+        } else {
+            system_prompt = sys_base;
+            let user_allowed = budget.saturating_sub(estimate_tokens(&system_prompt)).max(32);
+            user_prompt = truncate_to_token_budget(&user_prompt, user_allowed);
+        }
+    }
+
+    let primary_error_line = ctx
+        .focused_diagnostic
+        .as_ref()
+        .map(|d| d.line_start)
+        .or_else(|| ctx.diagnostics.first().map(|d| d.line_start));
+    let estimated_tokens = estimate_tokens(&system_prompt) + estimate_tokens(&user_prompt);
     AssembledPrompt {
         system_prompt,
         user_prompt,
         retrieved_docs,
+        context_window,
+        prompt_budget: budget,
+        estimated_tokens,
+        sketch_trimmed,
+        api_card_trimmed,
+        original_sketch: ctx.sketch_source.clone(),
+        primary_error_line,
     }
+}
+
+fn collect_identifiers(text: &str, out: &mut HashSet<String>) {
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            if cur.is_empty() && ch.is_ascii_digit() {
+                continue;
+            }
+            cur.push(ch.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            if cur.len() >= 2 {
+                out.insert(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+        }
+    }
+    if cur.len() >= 2 {
+        out.insert(cur);
+    }
+}
+
+fn is_signature_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() || t.starts_with("//") {
+        return false;
+    }
+    t.starts_with("use ")
+        || t.starts_with("#[derive")
+        || t.starts_with("struct ")
+        || t.starts_with("pub struct ")
+        || t.starts_with("enum ")
+        || t.starts_with("pub enum ")
+        || t.starts_with("type ")
+        || t.starts_with("pub type ")
+        || t.starts_with("const ")
+        || t.starts_with("pub const ")
+        || t.starts_with("static ")
+        || t.starts_with("impl ")
+        || t.starts_with("fn ")
+        || t.starts_with("pub fn ")
+        || t.starts_with("sketch!(")
+}
+
+fn render_numbered_lines(
+    lines: &[&str],
+    kept: &std::collections::BTreeSet<usize>,
+    num_width: usize,
+    header: &str,
+) -> String {
+    let pad_gap = " ".repeat(num_width);
+    let mut out = format!("{header}\n```rust\n");
+    let mut prev: Option<usize> = None;
+    for &idx in kept {
+        match prev {
+            Some(p) if idx > p + 1 => {
+                if idx == p + 2 {
+                    let mid = p + 1;
+                    out.push_str(&format!("{:>num_width$} | {}\n", mid + 1, lines[mid]));
+                } else {
+                    out.push_str(&format!("{pad_gap} | // ... (lines {}-{idx} omitted)\n", p + 2));
+                }
+            }
+            None if idx > 0 => {
+                out.push_str(&format!("{pad_gap} | // ... (lines 1-{idx} omitted)\n"));
+            }
+            _ => {}
+        }
+        out.push_str(&format!("{:>num_width$} | {}\n", idx + 1, lines[idx]));
+        prev = Some(idx);
+    }
+    if let Some(p) = prev {
+        if p + 1 < lines.len() {
+            out.push_str(&format!(
+                "{pad_gap} | // ... (lines {}-{} omitted)\n",
+                p + 2,
+                lines.len()
+            ));
+        }
+    }
+    out.push_str("```\n\n");
+    out
+}
+
+fn format_sketch_within_budget(
+    sketch_lines: &[&str],
+    ctx: &CoachPromptContext,
+    budget_tokens: usize,
+) -> (String, bool) {
+    let num_width = sketch_lines.len().to_string().len().max(3);
+    let mut full = String::from("Current sketch (with 1-based line numbers):\n```rust\n");
+    for (idx, line) in sketch_lines.iter().enumerate() {
+        full.push_str(&format!("{:>num_width$} | {line}\n", idx + 1));
+    }
+    full.push_str("```\n\n");
+    if estimate_tokens(&full) <= budget_tokens {
+        return (full, false);
+    }
+
+    let trimmed_header =
+        "Current sketch (trimmed to fit context; showing error region and signatures, 1-based line numbers):";
+    if budget_tokens <= 24 || sketch_lines.is_empty() {
+        return (truncate_to_token_budget(&full, budget_tokens), true);
+    }
+
+    let mut anchors: Vec<usize> = Vec::new();
+    let mut push_anchor = |line1: usize| {
+        if line1 >= 1 && line1 <= sketch_lines.len() {
+            let idx = line1 - 1;
+            if !anchors.contains(&idx) {
+                anchors.push(idx);
+            }
+        }
+    };
+    if let Some(diag) = &ctx.focused_diagnostic {
+        push_anchor(diag.line_start);
+    }
+    for diag in ctx.diagnostics.iter().take(8) {
+        push_anchor(diag.line_start);
+    }
+    if anchors.is_empty() {
+        let mut q_idents = HashSet::new();
+        collect_identifiers(&ctx.question, &mut q_idents);
+        for (i, line) in sketch_lines.iter().enumerate() {
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("fn draw")
+                || lower.contains("fn setup")
+                || q_idents.iter().any(|id| id.len() >= 3 && lower.contains(id))
+            {
+                anchors.push(i);
+            }
+            if anchors.len() >= 6 {
+                break;
+            }
+        }
+        if anchors.is_empty() {
+            anchors.push(0);
+        }
+    }
+
+    let mut kept = std::collections::BTreeSet::new();
+    let try_add = |idx: usize, kept: &mut std::collections::BTreeSet<usize>| -> bool {
+        if idx >= sketch_lines.len() {
+            return false;
+        }
+        if kept.contains(&idx) {
+            return true;
+        }
+        kept.insert(idx);
+        let candidate = render_numbered_lines(sketch_lines, kept, num_width, trimmed_header);
+        if estimate_tokens(&candidate) <= budget_tokens {
+            true
+        } else {
+            kept.remove(&idx);
+            false
+        }
+    };
+
+    for &a in &anchors {
+        try_add(a, &mut kept);
+    }
+    for &a in anchors.iter().take(3) {
+        for delta in 1..=2 {
+            if let Some(prev) = a.checked_sub(delta) {
+                try_add(prev, &mut kept);
+            }
+            try_add(a + delta, &mut kept);
+        }
+    }
+
+    for (i, line) in sketch_lines.iter().enumerate() {
+        if is_signature_line(line) {
+            try_add(i, &mut kept);
+        }
+    }
+
+    let max_radius = sketch_lines.len().max(1);
+    for r in 1..=max_radius {
+        let mut added_any = false;
+        for &a in &anchors {
+            if let Some(prev) = a.checked_sub(r) {
+                if !kept.contains(&prev) && try_add(prev, &mut kept) {
+                    added_any = true;
+                }
+            }
+            let next = a + r;
+            if next < sketch_lines.len() && !kept.contains(&next) && try_add(next, &mut kept) {
+                added_any = true;
+            }
+        }
+        if !added_any {
+            let any_in_range = anchors
+                .iter()
+                .any(|&a| a >= r || a + r < sketch_lines.len());
+            if !any_in_range || r > 8 {
+                break;
+            }
+        }
+    }
+
+    if kept.is_empty() {
+        let anchor_idx = anchors.first().copied().unwrap_or(0);
+        let single_line = format!(
+            "{:>num_width$} | {}",
+            anchor_idx + 1,
+            sketch_lines.get(anchor_idx).copied().unwrap_or("")
+        );
+        let wrapper = format!("{trimmed_header}\n```rust\n");
+        let closer = "\n```\n\n";
+        let line_budget = budget_tokens
+            .saturating_sub(estimate_tokens(&wrapper))
+            .saturating_sub(estimate_tokens(closer))
+            .max(8);
+        return (
+            format!(
+                "{wrapper}{}{closer}",
+                truncate_to_token_budget(&single_line, line_budget)
+            ),
+            true,
+        );
+    }
+
+    let rendered = render_numbered_lines(sketch_lines, &kept, num_width, trimmed_header);
+    if estimate_tokens(&rendered) <= budget_tokens {
+        (rendered, true)
+    } else {
+        (truncate_to_token_budget(&rendered, budget_tokens), true)
+    }
+}
+
+fn is_core_prelude_symbol(sym: &str) -> bool {
+    matches!(
+        sym,
+        "size" | "background" | "fill" | "stroke" | "no_fill" | "no_stroke" | "rect" | "circle" | "sketch"
+    )
+}
+
+fn is_shader_hint_ident(sym: &str) -> bool {
+    matches!(
+        sym,
+        "pixelshader"
+            | "pixel_shader"
+            | "draw_shader"
+            | "shade"
+            | "wgsl"
+            | "uniform"
+            | "uniformvalue"
+            | "vec2f"
+            | "vec3f"
+            | "vec4f"
+            | "canvas"
+            | "shader"
+    )
+}
+
+fn extract_entry_identifiers(entry: &str) -> Vec<String> {
+    let mut set = HashSet::new();
+    collect_identifiers(entry, &mut set);
+    set.into_iter()
+        .filter(|lower| {
+            !matches!(
+                lower.as_str(),
+                "fn" | "const"
+                    | "type"
+                    | "mut"
+                    | "self"
+                    | "impl"
+                    | "f32"
+                    | "u8"
+                    | "u16"
+                    | "u32"
+                    | "u64"
+                    | "i32"
+                    | "bool"
+                    | "usize"
+                    | "str"
+                    | "wgsl"
+            )
+        })
+        .collect()
+}
+
+fn build_trimmed_api_card(relevant_idents: &HashSet<String>, budget_tokens: usize) -> String {
+    if budget_tokens <= 20 {
+        return String::new();
+    }
+    let lines: Vec<&str> = COACH_API_CARD.lines().collect();
+    let mut header_lines: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+    while idx < lines.len() && !lines[idx].trim().is_empty() {
+        header_lines.push(lines[idx].to_string());
+        idx += 1;
+    }
+    if let Some(first) = header_lines.first_mut() {
+        *first = "Hipparchia API Card (trimmed to relevant APIs):".to_string();
+    }
+
+    let mentions_shader = relevant_idents.iter().any(|id| is_shader_hint_ident(id));
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut used_tokens = 0usize;
+    let try_push = |line: String, out: &mut Vec<String>, used: &mut usize| -> bool {
+        let cost = if out.is_empty() {
+            estimate_tokens(&line)
+        } else {
+            estimate_tokens(&format!("\n{line}"))
+        };
+        if *used + cost > budget_tokens {
+            return false;
+        }
+        out.push(line);
+        *used += cost;
+        true
+    };
+
+    for hl in header_lines {
+        if !try_push(hl.clone(), &mut out_lines, &mut used_tokens) {
+            return if out_lines.is_empty() {
+                truncate_to_token_budget(&hl, budget_tokens)
+            } else {
+                out_lines.join("\n")
+            };
+        }
+    }
+
+    let mut matched_sections: Vec<(String, Vec<String>)> = Vec::new();
+    let mut fallback_prelude: Vec<String> = Vec::new();
+    let mut current_section = String::new();
+    let mut current_entries: Vec<String> = Vec::new();
+
+    for &line in &lines[idx..] {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if !line.starts_with("- ") {
+            if !current_section.is_empty() && !current_entries.is_empty() {
+                matched_sections.push((
+                    std::mem::take(&mut current_section),
+                    std::mem::take(&mut current_entries),
+                ));
+            }
+            current_section = line.to_string();
+            current_entries.clear();
+            continue;
+        }
+
+        let is_wgsl_section = current_section.starts_with("WGSL ");
+        if is_wgsl_section && !mentions_shader {
+            continue;
+        }
+
+        if line.contains("; ") {
+            if let Some(colon_idx) = line.find(": ") {
+                let prefix = &line[..colon_idx + 2];
+                let owner_part = line[2..colon_idx].trim().to_ascii_lowercase();
+                let kept_items: Vec<&str> = line[colon_idx + 2..]
+                    .split("; ")
+                    .filter(|item| {
+                        let primary: String = item
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect::<String>()
+                            .to_ascii_lowercase();
+                        primary.len() >= 2 && relevant_idents.contains(&primary)
+                    })
+                    .collect();
+                if !kept_items.is_empty() {
+                    current_entries.push(format!("{prefix}{}", kept_items.join("; ")));
+                } else if !is_wgsl_section && relevant_idents.contains(&owner_part) {
+                    current_entries.push(line.to_string());
+                }
+                continue;
+            }
+        }
+
+        if is_wgsl_section {
+            current_entries.push(line.to_string());
+            continue;
+        }
+
+        let idents = extract_entry_identifiers(line);
+        if idents.iter().any(|id| relevant_idents.contains(id)) {
+            current_entries.push(line.to_string());
+        } else if current_section.starts_with("Rust prelude")
+            && idents.iter().any(|id| is_core_prelude_symbol(id))
+        {
+            fallback_prelude.push(line.to_string());
+        }
+    }
+    if !current_section.is_empty() && !current_entries.is_empty() {
+        matched_sections.push((current_section, current_entries));
+    }
+
+    let already_has_prelude = matched_sections
+        .iter()
+        .any(|(title, _)| title.starts_with("Rust prelude"));
+
+    for (title, entries) in matched_sections {
+        if !try_push(String::new(), &mut out_lines, &mut used_tokens)
+            || !try_push(title, &mut out_lines, &mut used_tokens)
+        {
+            break;
+        }
+        for entry in entries {
+            if !try_push(entry, &mut out_lines, &mut used_tokens) {
+                break;
+            }
+        }
+    }
+
+    if !fallback_prelude.is_empty() && used_tokens + 32 < budget_tokens {
+        let can_add = if already_has_prelude {
+            true
+        } else {
+            try_push(String::new(), &mut out_lines, &mut used_tokens)
+                && try_push(
+                    "Rust prelude (core):".to_string(),
+                    &mut out_lines,
+                    &mut used_tokens,
+                )
+        };
+        if can_add {
+            for entry in fallback_prelude {
+                if !try_push(entry, &mut out_lines, &mut used_tokens) {
+                    break;
+                }
+            }
+        }
+    }
+
+    out_lines.join("\n")
+}
+
+fn close_unclosed_fence(text: &str) -> String {
+    let mut in_fence = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+        }
+    }
+    if in_fence {
+        format!("{text}\n```")
+    } else {
+        text.to_string()
+    }
+}
+
+fn format_ref_doc_full(doc: &CoachRefDoc) -> String {
+    let mut s = format!(
+        "\n### {} [{}] ({})\n{}",
+        doc.title, doc.category, doc.url, doc.description
+    );
+    if !doc.arguments.is_empty() {
+        s.push_str(&format!("\nArguments: {}", doc.arguments));
+    }
+    if !doc.body.is_empty() {
+        s.push('\n');
+        s.push_str(&close_unclosed_fence(doc.body));
+    }
+    s
+}
+
+fn format_ref_doc_compact(doc: &CoachRefDoc, max_tokens: usize) -> String {
+    let header = format!(
+        "\n### {} [{}] ({})\n{}",
+        doc.title, doc.category, doc.url, doc.description
+    );
+    let with_args = if doc.arguments.is_empty() {
+        header.clone()
+    } else {
+        format!("{header}\nArguments: {}", doc.arguments)
+    };
+    if estimate_tokens(&with_args) <= max_tokens {
+        if !doc.body.is_empty() {
+            let body_budget = max_tokens
+                .saturating_sub(estimate_tokens(&with_args))
+                .saturating_sub(8);
+            if body_budget >= 24 {
+                let excerpt = close_unclosed_fence(&truncate_to_token_budget(doc.body, body_budget));
+                let combined = format!("{with_args}\n{excerpt}");
+                if !excerpt.is_empty() && estimate_tokens(&combined) <= max_tokens {
+                    return combined;
+                }
+            }
+        }
+        return with_args;
+    }
+    if estimate_tokens(&header) <= max_tokens {
+        return header;
+    }
+    truncate_to_token_budget(&header, max_tokens)
 }
 
 fn append_diagnostic_query_text(
@@ -550,7 +1785,7 @@ fn append_diagnostic_query_text(
     out.push('\n');
 }
 
-fn format_diagnostic_for_prompt(diag: &CompilerDiagnostic) -> String {
+fn format_diagnostic_for_prompt(diag: &CompilerDiagnostic, sketch_lines: &[&str]) -> String {
     let mut s = format!(
         "[{}] line {}:{} {}",
         diag.severity.label().to_uppercase(),
@@ -568,14 +1803,21 @@ fn format_diagnostic_for_prompt(diag: &CompilerDiagnostic) -> String {
         s.push_str(" | ");
         s.push_str(note);
     }
+    if let Some(src_line) = sketch_lines.get(diag.line_start.saturating_sub(1)) {
+        let trimmed = src_line.trim();
+        if !trimmed.is_empty() {
+            s.push_str(&format!(" (code: `{trimmed}`)"));
+        }
+    }
     s
 }
 
 /// Extracts fenced code blocks from a Markdown response, prioritizing `rust`/`rs` blocks first.
 pub fn extract_rust_code_blocks(markdown: &str) -> Vec<String> {
+    let normalized = normalize_inline_fences(markdown);
     let mut rust_blocks = Vec::new();
     let mut generic_blocks = Vec::new();
-    let mut lines = markdown.lines().peekable();
+    let mut lines = normalized.lines().peekable();
 
     while let Some(line) = lines.next() {
         let trimmed = line.trim();
@@ -638,24 +1880,333 @@ fn split_line_number_prefix(line: &str) -> Option<&str> {
     Some(after.strip_prefix(' ').unwrap_or(after))
 }
 
+/// Context used to splice targeted `REPLACE` / function / error-line CODE fixes
+/// back into the active sketch before running the compile gate.
+#[derive(Debug, Clone)]
+pub struct CodeSpliceContext<'a> {
+    pub original_source: &'a str,
+    pub error_line: Option<usize>,
+}
+
+struct ReplacePatch {
+    start_line: usize,
+    end_line: usize,
+    code: String,
+}
+
+fn leading_spaces(line: &str) -> &str {
+    let len = line
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count();
+    &line[..len]
+}
+
+fn reindent_block_to_match(code: &str, target_indent: &str) -> String {
+    if target_indent.is_empty() {
+        return code.to_string();
+    }
+    let lines: Vec<&str> = code.split('\n').collect();
+    let Some(first_non_empty) = lines.iter().find(|l| !l.trim().is_empty()) else {
+        return code.to_string();
+    };
+    if !leading_spaces(first_non_empty).is_empty() {
+        return code.to_string();
+    }
+    lines
+        .into_iter()
+        .map(|l| {
+            if l.trim().is_empty() {
+                l.to_string()
+            } else {
+                format!("{target_indent}{l}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn extract_replace_patches(markdown: &str) -> Vec<ReplacePatch> {
+    let normalized = normalize_inline_fences(markdown);
+    let mut patches = Vec::new();
+    let lines: Vec<&str> = normalized.lines().collect();
+    let mut i = 0usize;
+    let mut pending_range: Option<(usize, usize)> = None;
+
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if let Some(range) = parse_replace_directive(trimmed) {
+            pending_range = Some(range);
+            i += 1;
+            continue;
+        }
+        if let Some(lang_raw) = trimmed.strip_prefix("```") {
+            let lang = lang_raw
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            i += 1;
+            let mut body = Vec::new();
+            while i < lines.len() && !lines[i].trim().starts_with("```") {
+                body.push(lines[i]);
+                i += 1;
+            }
+            if i < lines.len() {
+                i += 1;
+            }
+            if let Some((start_line, end_line)) = pending_range {
+                if lang == "rust" || lang == "rs" || lang.is_empty() {
+                    let cleaned = strip_line_number_prefixes(&body.join("\n"));
+                    if !cleaned.trim().is_empty() {
+                        patches.push(ReplacePatch {
+                            start_line,
+                            end_line,
+                            code: cleaned,
+                        });
+                    }
+                }
+            }
+            pending_range = None;
+            continue;
+        }
+        if !trimmed.is_empty() {
+            pending_range = None;
+        }
+        i += 1;
+    }
+    patches
+}
+
+fn apply_replace_patches(original_source: &str, patches: &[ReplacePatch]) -> Option<String> {
+    if patches.is_empty() {
+        return None;
+    }
+    let orig_lines = split_lines_for_diff(original_source);
+    if orig_lines.is_empty() {
+        return None;
+    }
+    let mut indices: Vec<usize> = (0..patches.len()).collect();
+    indices.sort_by(|&a, &b| patches[b].start_line.cmp(&patches[a].start_line));
+
+    let mut next_lines: Vec<String> = orig_lines.iter().map(|s| (*s).to_string()).collect();
+    let mut prev_start = usize::MAX;
+    for idx in indices {
+        let p = &patches[idx];
+        if p.code.contains("sketch!(") && (p.end_line - p.start_line) < orig_lines.len() / 2 {
+            return None;
+        }
+        if p.start_line < 1 || p.end_line > next_lines.len() || p.end_line >= prev_start {
+            return None;
+        }
+        let target_indent = leading_spaces(&next_lines[p.start_line - 1]).to_string();
+        let trimmed_code = p.code.strip_suffix('\n').unwrap_or(&p.code);
+        let indented = reindent_block_to_match(trimmed_code, &target_indent);
+        let repl: Vec<String> = indented.split('\n').map(str::to_string).collect();
+        next_lines.splice((p.start_line - 1)..p.end_line, repl);
+        prev_start = p.start_line;
+    }
+    Some(format!("{}\n", next_lines.join("\n")))
+}
+
+fn extract_fn_name(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let rest = trimmed
+        .strip_prefix("pub fn ")
+        .or_else(|| trimmed.strip_prefix("fn "))?;
+    let name_len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    if name_len == 0 {
+        return None;
+    }
+    let after = rest[name_len..].trim_start();
+    after.starts_with('(').then_some(&rest[..name_len])
+}
+
+fn splice_function_into_sketch(original_source: &str, snippet: &str) -> Option<String> {
+    if snippet.contains("sketch!(") {
+        return None;
+    }
+    let first_line = snippet.lines().find(|l| !l.trim().is_empty())?;
+    let fn_name = extract_fn_name(first_line)?;
+    let orig_lines = split_lines_for_diff(original_source);
+    let start_idx = orig_lines
+        .iter()
+        .position(|l| extract_fn_name(l) == Some(fn_name))?;
+
+    let mut depth = 0usize;
+    let mut saw_open = false;
+    let mut end_idx = None;
+    for (i, line) in orig_lines.iter().enumerate().skip(start_idx) {
+        for ch in line.chars() {
+            if ch == '{' {
+                depth += 1;
+                saw_open = true;
+            } else if ch == '}' {
+                depth = depth.saturating_sub(1);
+                if saw_open && depth == 0 {
+                    end_idx = Some(i);
+                    break;
+                }
+            }
+        }
+        if end_idx.is_some() {
+            break;
+        }
+    }
+    let end_idx = end_idx?;
+
+    let target_indent = leading_spaces(orig_lines[start_idx]);
+    let indented = reindent_block_to_match(snippet.trim_end(), target_indent);
+    let mut next_lines: Vec<String> = orig_lines[..start_idx]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    next_lines.extend(indented.split('\n').map(str::to_string));
+    next_lines.extend(orig_lines[end_idx + 1..].iter().map(|s| (*s).to_string()));
+    Some(format!("{}\n", next_lines.join("\n")))
+}
+
+fn splice_statement_at_error_line(
+    original_source: &str,
+    snippet: &str,
+    error_line: usize,
+) -> Option<String> {
+    if snippet.contains("sketch!(")
+        || snippet.lines().any(|l| {
+            let t = l.trim_start();
+            t.starts_with("use ")
+                || t.starts_with("struct ")
+                || t.starts_with("enum ")
+                || t.starts_with("impl ")
+                || t.starts_with("fn ")
+                || t.starts_with("pub fn ")
+        })
+    {
+        return None;
+    }
+    let snip_lines: Vec<&str> = snippet.trim_end().split('\n').collect();
+    if snip_lines.is_empty() || snip_lines.len() > 6 {
+        return None;
+    }
+    let orig_lines = split_lines_for_diff(original_source);
+    if error_line < 1 || error_line > orig_lines.len() {
+        return None;
+    }
+    let target_indent = leading_spaces(orig_lines[error_line - 1]);
+    let indented = reindent_block_to_match(snippet.trim_end(), target_indent);
+    let mut next_lines: Vec<String> = orig_lines[..error_line - 1]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    next_lines.extend(indented.split('\n').map(str::to_string));
+    next_lines.extend(orig_lines[error_line..].iter().map(|s| (*s).to_string()));
+    Some(format!("{}\n", next_lines.join("\n")))
+}
+
+/// Builds candidate full Rust sketch sources from a CODE-mode model response,
+/// supporting `REPLACE start..end` directives, complete sketch blocks, single
+/// function splices, and single-line error-site splices.
+pub fn build_code_fix_candidates(
+    response_text: &str,
+    splice: Option<&CodeSpliceContext<'_>>,
+) -> Vec<String> {
+    fn push_unique(candidates: &mut Vec<String>, cand: Option<String>) {
+        if let Some(src) = cand {
+            if !src.trim().is_empty() && !candidates.contains(&src) {
+                candidates.push(src);
+            }
+        }
+    }
+
+    let mut candidates = Vec::new();
+    if let Some(ctx) = splice {
+        let patches = extract_replace_patches(response_text);
+        if !patches.is_empty() {
+            push_unique(
+                &mut candidates,
+                apply_replace_patches(ctx.original_source, &patches),
+            );
+        }
+    }
+
+    for raw in extract_rust_code_blocks(response_text) {
+        let cleaned = strip_line_number_prefixes(&raw);
+        if let Some(ctx) = splice {
+            if !cleaned.contains("sketch!(") {
+                push_unique(
+                    &mut candidates,
+                    splice_function_into_sketch(ctx.original_source, &cleaned),
+                );
+                if let Some(err_line) = ctx.error_line {
+                    push_unique(
+                        &mut candidates,
+                        splice_statement_at_error_line(ctx.original_source, &cleaned, err_line),
+                    );
+                }
+            }
+        }
+        push_unique(&mut candidates, Some(cleaned));
+    }
+
+    // Fallback for small models that emit the fixed statement in inline backticks
+    // (e.g. "The fixed line is `circle(64.0, 64.0, 40.0);`.") without a triple fence.
+    if candidates.is_empty() {
+        if let Some(ctx) = splice {
+            if let Some(err_line) = ctx.error_line {
+                let mut rest = response_text;
+                while let Some(open) = rest.find('`') {
+                    rest = &rest[open + 1..];
+                    let Some(close) = rest.find('`') else {
+                        break;
+                    };
+                    let inner = rest[..close].trim();
+                    rest = &rest[close + 1..];
+                    if !inner.contains('\n') && inner.ends_with(';') && inner.contains('(') {
+                        push_unique(
+                            &mut candidates,
+                            splice_statement_at_error_line(ctx.original_source, inner, err_line),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    candidates
+}
+
 /// Runs the CODE compile gate over a model's response using `compiler`.
 ///
 /// Only returns [`CodeVerifyResult::Verified`] if an extracted Rust code block
 /// compiles cleanly via `compiler`.
-pub fn verify_code_fix_with<F>(response_text: &str, mut compiler: F) -> CodeVerifyResult
+pub fn verify_code_fix_with<F>(response_text: &str, compiler: F) -> CodeVerifyResult
 where
     F: FnMut(&str) -> Result<(), String>,
 {
-    let blocks = extract_rust_code_blocks(response_text);
-    if blocks.is_empty() {
+    verify_code_fix_with_context(response_text, None, compiler)
+}
+
+/// Runs the CODE compile gate with optional sketch splicing context for
+/// targeted `REPLACE` / function / error-line responses.
+pub fn verify_code_fix_with_context<F>(
+    response_text: &str,
+    splice: Option<&CodeSpliceContext<'_>>,
+    mut compiler: F,
+) -> CodeVerifyResult
+where
+    F: FnMut(&str) -> Result<(), String>,
+{
+    let candidates = build_code_fix_candidates(response_text, splice);
+    if candidates.is_empty() {
         return CodeVerifyResult::NoBuildingFix {
             reason: "No Rust code block was found in the response.".to_string(),
         };
     }
 
     let mut last_err = String::new();
-    for raw in blocks {
-        let candidate = strip_line_number_prefixes(&raw);
+    for candidate in candidates {
         match compiler(&candidate) {
             Ok(()) => {
                 let mut normalized = candidate;
@@ -717,11 +2268,18 @@ struct ModelItem {
 }
 
 #[derive(Debug, Serialize)]
+struct ChatCompletionOptions {
+    num_ctx: usize,
+}
+
+#[derive(Debug, Serialize)]
 struct ChatCompletionRequest<'a> {
     model: &'a str,
     stream: bool,
     temperature: f32,
     messages: [ChatMessage<'a>; 2],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    options: Option<ChatCompletionOptions>,
 }
 
 #[derive(Debug, Serialize)]
@@ -747,10 +2305,11 @@ struct ChatDelta {
     content: Option<String>,
 }
 
-fn make_agent(timeout_secs: u64) -> ureq::Agent {
+fn make_agent(timeout_secs: u64, status_as_error: bool) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(3)))
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
+        .http_status_as_error(status_as_error)
         .build()
         .into()
 }
@@ -759,7 +2318,7 @@ fn make_agent(timeout_secs: u64) -> ureq::Agent {
 pub fn fetch_local_models(endpoint: &str) -> Result<Vec<String>, String> {
     let base = validate_local_endpoint(endpoint)?;
     let url = format!("{base}/models");
-    let agent = make_agent(5);
+    let agent = make_agent(5, true);
     let mut resp = agent
         .get(&url)
         .call()
@@ -803,6 +2362,13 @@ where
     }
 
     let url = format!("{base}/chat/completions");
+    let options = if prompt.context_window > 0 {
+        Some(ChatCompletionOptions {
+            num_ctx: prompt.context_window,
+        })
+    } else {
+        None
+    };
     let payload = ChatCompletionRequest {
         model,
         stream: true,
@@ -817,24 +2383,33 @@ where
                 content: &prompt.user_prompt,
             },
         ],
+        options,
     };
     let payload_str =
         serde_json::to_string(&payload).map_err(|e| format!("Failed to encode request: {e}"))?;
 
-    let agent = make_agent(120);
-    let resp = agent
+    let agent = make_agent(120, false);
+    let mut resp = agent
         .post(&url)
         .header("Content-Type", "application/json")
         .header("Accept", "text/event-stream, application/json")
         .send(payload_str.as_str())
-        .map_err(|e| match &e {
-            ureq::Error::StatusCode(code) => {
-                format!(
-                    "Local model server at {base} returned HTTP {code} for model '{model}'. Check that the model is pulled/loaded."
-                )
-            }
-            _ => unreachable_server_message(&base, &e.to_string()),
-        })?;
+        .map_err(|e| unreachable_server_message(&base, &e.to_string()))?;
+
+    let status_code = resp.status().as_u16();
+    if status_code >= 400 {
+        let body = resp.body_mut().read_to_string().unwrap_or_default();
+        let detail = body.trim();
+        return Err(if detail.is_empty() {
+            format!(
+                "Local model server at {base} returned HTTP {status_code} for model '{model}'."
+            )
+        } else {
+            format!(
+                "Local model server at {base} returned HTTP {status_code} for model '{model}': {detail}"
+            )
+        });
+    }
 
     let content_type = resp
         .headers()
@@ -1029,10 +2604,18 @@ pub fn spawn_coach_request<F>(
                             on_event();
                             return;
                         }
+                        let splice_ctx = CodeSpliceContext {
+                            original_source: &prompt.original_sketch,
+                            error_line: prompt.primary_error_line,
+                        };
                         let verify = match toolchain.as_ref() {
-                            Some(tc) => verify_code_fix_with(&full_text, |candidate| {
-                                compile_candidate_sketch(tc, &compiler_config, candidate)
-                            }),
+                            Some(tc) => verify_code_fix_with_context(
+                                &full_text,
+                                Some(&splice_ctx),
+                                |candidate| {
+                                    compile_candidate_sketch(tc, &compiler_config, candidate)
+                                },
+                            ),
                             None => CodeVerifyResult::NoBuildingFix {
                                 reason: "Rust toolchain not ready; cannot verify suggested fix."
                                     .to_string(),
@@ -1352,5 +2935,322 @@ mod tests {
             resolve_coach_engine(Some(CoachEngine::External), false),
             CoachEngine::External
         );
+    }
+
+    fn make_large_sketch(total_lines: usize, error_line: usize) -> String {
+        let mut lines = vec![
+            "use hipparchia::prelude::*;".to_string(),
+            "#[derive(Default)]".to_string(),
+            "struct BigSketch {".to_string(),
+            "    phase: f32,".to_string(),
+            "}".to_string(),
+            "impl Sketch for BigSketch {".to_string(),
+            "    fn setup(&mut self) {".to_string(),
+            "        size(128, 128);".to_string(),
+            "    }".to_string(),
+            "    fn draw(&mut self) {".to_string(),
+            "        background(0);".to_string(),
+            "        fill(120);".to_string(),
+        ];
+        while lines.len() < total_lines.saturating_sub(3) {
+            let line_num = lines.len() + 1;
+            if line_num == error_line {
+                lines.push("        rect(10, 20, 30, 40); // intentional type mismatch".to_string());
+            } else {
+                lines.push(format!(
+                    "        let step_{line_num} = ({line_num} as f32 * 0.25 + self.phase).sin();"
+                ));
+            }
+        }
+        lines.push("    }".to_string());
+        lines.push("}".to_string());
+        lines.push("sketch!(BigSketch);".to_string());
+        lines.join("\n")
+    }
+
+    #[test]
+    fn prompt_budget_never_exceeds_window_for_large_sketch_in_every_mode() {
+        let sketch400 = make_large_sketch(400, 210);
+        let mut diag = sample_rect_e0308();
+        diag.line_start = 210;
+        diag.line_end = 210;
+
+        for context_window in [4096usize, 8192usize] {
+            for mode in CoachMode::ALL {
+                let prompt = assemble_prompt_with_budget(
+                    &CoachPromptContext {
+                        mode,
+                        question: "Fix the type error in draw".to_string(),
+                        sketch_source: sketch400.clone(),
+                        diagnostics: vec![diag.clone()],
+                        focused_diagnostic: Some(diag.clone()),
+                    },
+                    context_window,
+                );
+
+                let budget = prompt_token_budget(context_window, mode);
+                let actual =
+                    estimate_tokens(&prompt.system_prompt) + estimate_tokens(&prompt.user_prompt);
+                assert!(
+                    actual <= budget,
+                    "mode={mode:?} ctx={context_window}: estimated {actual} > budget {budget}"
+                );
+                assert!(
+                    actual + mode.reserved_output_tokens() <= context_window,
+                    "mode={mode:?} ctx={context_window}: prompt + output reserve exceeds window"
+                );
+                assert_eq!(prompt.estimated_tokens, actual);
+
+                assert!(prompt.user_prompt.contains("E0308"));
+                assert!(prompt.user_prompt.contains("rect(10, 20, 30, 40);"));
+                assert!(prompt.user_prompt.contains("struct BigSketch"));
+                assert!(prompt.user_prompt.contains("fn draw(&mut self)"));
+                assert!(prompt.user_prompt.contains("sketch!(BigSketch);"));
+                if context_window == 4096 {
+                    assert!(prompt.sketch_trimmed);
+                    assert!(prompt.user_prompt.contains("trimmed to fit context"));
+                    assert!(prompt.user_prompt.contains("omitted)"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn priority_order_trims_docs_first_and_keeps_relevant_api_entries() {
+        let sketch400 = make_large_sketch(400, 210);
+        let mut diag = sample_rect_e0308();
+        diag.line_start = 210;
+        diag.line_end = 210;
+
+        let tight = assemble_prompt_with_budget(
+            &CoachPromptContext {
+                mode: CoachMode::Code,
+                question: String::new(),
+                sketch_source: sketch400,
+                diagnostics: vec![diag.clone()],
+                focused_diagnostic: Some(diag),
+            },
+            4096,
+        );
+
+        assert!(
+            tight.retrieved_docs.len() < 3,
+            "docs should be trimmed first when budget is tight"
+        );
+        assert!(tight.api_card_trimmed);
+        assert!(tight
+            .system_prompt
+            .contains("fn rect(x: f32, y: f32, w: f32, h: f32)"));
+        assert!(!tight.system_prompt.contains("sdf_smooth_union_exp"));
+        assert!(tight.user_prompt.contains("E0308"));
+        assert!(tight.user_prompt.contains("rect(10, 20, 30, 40);"));
+    }
+
+    #[test]
+    fn stream_local_chat_sends_ollama_num_ctx_and_maps_context_http_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let err_body = r#"{"error":"the request exceeds the available context size"}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                err_body.len(),
+                err_body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            req
+        });
+
+        let prompt = assemble_prompt_with_budget(
+            &CoachPromptContext {
+                mode: CoachMode::Hint,
+                question: "help".to_string(),
+                sketch_source: "fn draw() {}".to_string(),
+                diagnostics: Vec::new(),
+                focused_diagnostic: None,
+            },
+            8192,
+        );
+        let cancel = AtomicBool::new(false);
+        let err = stream_local_chat(
+            &format!("http://{addr}/v1"),
+            "qwen2.5-coder:1.5b",
+            &prompt,
+            &cancel,
+            |_| {},
+        )
+        .expect_err("expected HTTP 400 error");
+
+        let captured_req = server.join().expect("server thread");
+        assert!(
+            captured_req.contains("\"num_ctx\":8192"),
+            "expected Ollama options.num_ctx in request, got: {captured_req}"
+        );
+
+        let mapped = format_coach_error(&err);
+        assert!(mapped.summary.to_ascii_lowercase().contains("context window"));
+        assert!(mapped
+            .details
+            .as_deref()
+            .unwrap_or("")
+            .contains("exceeds the available context size"));
+    }
+
+    #[test]
+    fn format_coach_error_maps_known_and_unknown_errors() {
+        let ctx = format_coach_error(
+            "ContextWindowSizeExceededError: Prompt tokens exceed context window size: 4647 > 4096",
+        );
+        assert!(ctx.summary.to_ascii_lowercase().contains("context window"));
+        assert!(!ctx.summary.contains("ContextWindowSizeExceededError"));
+        assert!(ctx.details.as_deref().unwrap_or("").contains("4647"));
+
+        let offline = format_coach_error(&unreachable_server_message(
+            "http://localhost:11434/v1",
+            "connection refused",
+        ));
+        assert!(offline.summary.contains("Cannot reach the local model server"));
+        assert!(offline.details.as_deref().unwrap_or("").contains("ollama serve"));
+
+        let oom = format_coach_error("server returned out of memory while allocating kv cache");
+        assert!(oom.summary.to_ascii_lowercase().contains("memory"));
+
+        let unknown = format_coach_error("unexpected internal engine panic");
+        assert!(!unknown.summary.contains("unexpected internal engine panic"));
+        assert_eq!(
+            unknown.details.as_deref(),
+            Some("unexpected internal engine panic")
+        );
+    }
+
+    #[test]
+    fn explain_mode_forbids_and_strips_code_blocks() {
+        let instr = CoachMode::Explain.system_instruction();
+        assert!(instr.contains("plain prose only"));
+        assert!(instr.contains("Do NOT include any fenced code blocks"));
+
+        let mixed = "In Hipparchia, `rect()` expects `f32` values. Here's the corrected line:\n\n```rust\nrect(10.0, 20.0, 30.0, 40.0);\n```\n\nExample:\n```rust\ncircle(64.0, 64.0, 20.0);\n```\n\nSee https://timrodenbroeker.github.io/hipparchia/reference/rect/.";
+        let stripped = strip_code_blocks_for_explain(mixed);
+        assert!(stripped.contains("`rect()` expects `f32` values."));
+        assert!(!stripped.contains("Here's the corrected line:"));
+        assert!(!stripped.contains("Example:"));
+        assert!(stripped.contains("reference/rect/"));
+        assert!(!stripped.contains("```"));
+        assert!(!stripped.contains("rect(10.0, 20.0, 30.0, 40.0);"));
+
+        let streaming = "Explanation. Try this:\n```rust\nfn draw() {";
+        assert_eq!(format_explain_response(streaming, false), "Explanation.");
+
+        let code_only = "```rust\nfn draw() {}\n```";
+        assert!(format_explain_response(code_only, true)
+            .to_ascii_lowercase()
+            .contains("code block instead of an explanation"));
+    }
+
+    #[test]
+    fn code_mode_splices_replace_and_error_line_and_strips_failed_listings() {
+        let original = [
+            "use hipparchia::prelude::*;",
+            "fn draw() {",
+            "    background(0);",
+            "    fill(127);",
+            "    circle(64, 64, 40);",
+            "}",
+            "sketch!(fn draw);",
+        ]
+        .join("\n");
+
+        let replace_reply = "Pass `f32` floats to `circle()`.\nREPLACE 5..5\n```rust\ncircle(64.0, 64.0, 40.0);\n```";
+        let splice = CodeSpliceContext {
+            original_source: &original,
+            error_line: Some(5),
+        };
+        let verified = verify_code_fix_with_context(replace_reply, Some(&splice), |src| {
+            if src.contains("use hipparchia::prelude::*;")
+                && src.contains("    circle(64.0, 64.0, 40.0);")
+                && src.contains("sketch!(fn draw);")
+            {
+                Ok(())
+            } else {
+                Err("compile error".to_string())
+            }
+        });
+        let CodeVerifyResult::Verified { code } = verified else {
+            panic!("expected REPLACE splice to verify cleanly");
+        };
+        let diff = format_code_diff_summary(replace_reply, &original, &code, 2);
+        assert_eq!(diff.prose, "Pass `f32` floats to `circle()`.");
+        assert!(!diff.prose.contains("REPLACE"));
+        assert!(diff.diff_text.contains("-    circle(64, 64, 40);"));
+        assert!(diff.diff_text.contains("+    circle(64.0, 64.0, 40.0);"));
+
+        let inline_replace = "REPLACE 5:9 ... 5:9 ```rust\ncircle(64.0, 64.0, 40.0);\n```";
+        let inline_cands = build_code_fix_candidates(inline_replace, Some(&splice));
+        assert!(inline_cands
+            .first()
+            .is_some_and(|c| c.contains("    circle(64.0, 64.0, 40.0);")));
+        assert_eq!(format_code_rationale(inline_replace), "");
+
+        let single_line = "Use floats:\n```rust\ncircle(64.0, 64.0, 40.0);\n```";
+        let cands = build_code_fix_candidates(single_line, Some(&splice));
+        assert!(cands
+            .iter()
+            .any(|c| c.contains("    circle(64.0, 64.0, 40.0);") && c.contains("sketch!(fn draw);")));
+
+        let backtick_reply = "The fixed line is `circle(64.0, 64.0, 40.0);`.";
+        let bt_cands = build_code_fix_candidates(backtick_reply, Some(&splice));
+        assert!(bt_cands
+            .first()
+            .is_some_and(|c| c.contains("    circle(64.0, 64.0, 40.0);")));
+
+        let failed_verbose = "Convert to `f32`. Here's the corrected sketch:\n```rust\n  1 | use hipparchia::prelude::*;\n```";
+        assert_eq!(format_code_rationale(failed_verbose), "Convert to `f32`.");
+    }
+
+    #[test]
+    fn code_mode_diff_shows_only_changed_hunks_with_context() {
+        let original = [
+            "use hipparchia::prelude::*;",
+            "",
+            "fn draw() {",
+            "    background(0);",
+            "    fill(127);",
+            "    rect(10, 20, 30, 40);",
+            "    circle(64.0, 64.0, 20.0);",
+            "    line(0.0, 0.0, 10.0, 10.0);",
+            "    square(5.0, 5.0, 12.0);",
+            "}",
+            "",
+            "sketch!(fn draw);",
+        ]
+        .join("\n");
+        let updated = original.replace("rect(10, 20, 30, 40);", "rect(10.0, 20.0, 30.0, 40.0);");
+
+        let hunks = compute_line_diff(&original, &updated, 2);
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0].header, "@@ -4,5 +4,5 @@");
+
+        let summary = format_code_diff_summary(
+            &format!("Changed `rect()` args to floats.\n```rust\n{updated}\n```"),
+            &original,
+            &updated,
+            2,
+        );
+        assert_eq!(summary.prose, "Changed `rect()` args to floats.");
+        assert!(summary.diff_text.contains("-    rect(10, 20, 30, 40);"));
+        assert!(summary.diff_text.contains("+    rect(10.0, 20.0, 30.0, 40.0);"));
+        assert!(summary.diff_text.contains("     fill(127);"));
+        assert!(summary.diff_text.contains("     circle(64.0, 64.0, 20.0);"));
+        assert!(!summary.diff_text.contains("sketch!(fn draw);"));
+        assert!(!summary.diff_text.contains("use hipparchia"));
+
+        let identical = format_code_diff_summary("Same", &original, &original, 2);
+        assert!(identical.hunks.is_empty());
+        assert_eq!(identical.diff_text, "(No lines changed.)");
     }
 }

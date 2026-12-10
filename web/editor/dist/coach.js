@@ -9,17 +9,32 @@ import { COACH_API_CARD, COACH_REFERENCE_DOCS, } from "./coach_catalogue.js";
 export const WEBLLM_VERSION = "0.2.89";
 export const WEBLLM_MODULE_URL = `https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@${WEBLLM_VERSION}/+esm`;
 export const WEBLLM_RUNTIME_CACHE = "hipparchia-coach-runtime-v1";
+export const DEFAULT_COACH_CONTEXT_WINDOW = 4096;
+export const CHAT_FRAMING_OVERHEAD_TOKENS = 64;
 /**
  * Editable list of prebuilt `@mlc-ai/web-llm@0.2.89` models.
  * Any model from WebLLM's `prebuiltAppConfig.model_list` can be added here;
  * prompts use standard OpenAI chat messages so each model's own template applies.
+ *
+ * Context windows and VRAM figures are based on `@mlc-ai/web-llm@0.2.89`'s
+ * `prebuiltAppConfig.model_list` (which defaults to 4096) plus each model's
+ * native `mlc-chat-config.json` KV-cache cost when raised to 8192:
+ * - Qwen2.5-Coder 1.5B (GQA 2 KV heads, max 32K): +112 MB for 8K
+ * - Qwen2.5-Coder 0.5B (GQA 2 KV heads, max 32K): +48 MB for 8K
+ * - Qwen3.5 2B (hybrid GQA, max 256K): up to +192 MB for 8K
+ * - SmolLM2 1.7B (MHA 32 KV heads, max 8K): +768 MB for 8K, so keep 4K default
+ * - Llama 3.2 1B (GQA 8 KV heads, max 128K): +128 MB for 8K
+ * - Ministral 3 3B (GQA 8 KV heads, max 256K, 2864 MB @ 4K): keep 4K to stay within ~2.9 GB VRAM
  */
 export const COACH_WEB_MODELS = [
     {
         id: "Qwen2.5-Coder-1.5B-Instruct-q4f16_1-MLC",
         label: "Qwen2.5-Coder 1.5B",
         downloadMB: 840,
-        vramMB: 1630,
+        vramMB: 1742,
+        contextWindow: 8192,
+        maxContextWindow: 32768,
+        fallbackContextWindow: 4096,
         license: "Apache-2.0",
         recommendedRamGB: 8,
         note: "default",
@@ -29,7 +44,10 @@ export const COACH_WEB_MODELS = [
         id: "Qwen2.5-Coder-0.5B-Instruct-q4f16_1-MLC",
         label: "Qwen2.5-Coder 0.5B",
         downloadMB: 276,
-        vramMB: 945,
+        vramMB: 993,
+        contextWindow: 8192,
+        maxContextWindow: 32768,
+        fallbackContextWindow: 4096,
         license: "Apache-2.0",
         recommendedRamGB: 4,
         note: "lightweight",
@@ -38,7 +56,10 @@ export const COACH_WEB_MODELS = [
         id: "Qwen3.5-2B-q4f16_1-MLC",
         label: "Qwen3.5 2B",
         downloadMB: 1030,
-        vramMB: 2245,
+        vramMB: 2437,
+        contextWindow: 8192,
+        maxContextWindow: 262144,
+        fallbackContextWindow: 4096,
         license: "Apache-2.0",
         recommendedRamGB: 12,
     },
@@ -47,6 +68,9 @@ export const COACH_WEB_MODELS = [
         label: "SmolLM2 1.7B",
         downloadMB: 1000,
         vramMB: 1774,
+        contextWindow: 4096,
+        maxContextWindow: 8192,
+        fallbackContextWindow: 4096,
         license: "Apache-2.0",
         recommendedRamGB: 8,
     },
@@ -54,9 +78,24 @@ export const COACH_WEB_MODELS = [
         id: "Llama-3.2-1B-Instruct-q4f16_1-MLC",
         label: "Llama 3.2 1B",
         downloadMB: 650,
-        vramMB: 879,
+        vramMB: 1007,
+        contextWindow: 8192,
+        maxContextWindow: 131072,
+        fallbackContextWindow: 4096,
         license: "Llama-3.2",
         recommendedRamGB: 4,
+    },
+    {
+        id: "Ministral-3-3B-Instruct-2512-BF16-q4f16_1-MLC",
+        label: "Ministral 3 3B",
+        downloadMB: 1856,
+        vramMB: 2864,
+        contextWindow: 4096,
+        maxContextWindow: 262144,
+        fallbackContextWindow: 4096,
+        license: "Apache-2.0",
+        recommendedRamGB: 16,
+        note: "large",
     },
 ];
 export function defaultCoachModel() {
@@ -66,6 +105,26 @@ export function findCoachModel(id) {
     if (!id)
         return defaultCoachModel();
     return COACH_WEB_MODELS.find((m) => m.id === id) ?? defaultCoachModel();
+}
+/**
+ * Picks the context window to request from WebLLM for `model` on the current
+ * device, falling back to `fallbackContextWindow` on low-RAM devices.
+ */
+export function resolveTargetContextWindow(model, deviceMemoryGB) {
+    const reportedRam = deviceMemoryGB !== undefined
+        ? deviceMemoryGB
+        : typeof navigator !== "undefined" &&
+            typeof navigator.deviceMemory === "number"
+            ? navigator.deviceMemory
+            : undefined;
+    const clampedTarget = Math.min(model.contextWindow, model.maxContextWindow);
+    if (reportedRam !== undefined &&
+        reportedRam > 0 &&
+        reportedRam < model.recommendedRamGB &&
+        clampedTarget > model.fallbackContextWindow) {
+        return model.fallbackContextWindow;
+    }
+    return Math.max(model.fallbackContextWindow, clampedTarget);
 }
 /**
  * Resolves teacher/instructor switch from URL query (`?ai=off`) and saved
@@ -313,16 +372,81 @@ export function modeSystemInstruction(mode) {
         case "hint":
             return "Mode: HINT. Give a concise, beginner-friendly nudge in 2-4 sentences pointing the learner toward the cause and the relevant Hipparchia function or concept. Include the exact reference page URL from the provided Hipparchia Reference snippets. Do NOT provide the full fixed sketch or complete solution code.";
         case "explain":
-            return "Mode: EXPLAIN. Explain clearly in beginner-friendly terms what the compiler error or Hipparchia concept means and why it happens, grounded in the Hipparchia API card and reference snippets below. Mention the relevant Hipparchia reference link. Keep any illustration tiny and avoid advanced Rust idioms.";
+            return "Mode: EXPLAIN. Answer in plain prose only: explain in beginner-friendly terms what the compiler error or Hipparchia concept means and why it happens, grounded in the Hipparchia API card and reference snippets below. Mention the relevant Hipparchia reference link. Do NOT include any fenced code blocks or rewritten sketch code (short inline identifier names in backticks are fine).";
         case "code":
-            return "Mode: CODE. Provide a minimal, beginner-friendly fix using idiomatic Hipparchia APIs from the API card below. Put the complete corrected Rust sketch inside a single fenced ```rust ... ``` code block so the editor can verify that it compiles. Briefly state what changed.";
+            return "Mode: CODE. Fix ONLY the broken line(s) using real Hipparchia APIs from the API card below. Reply with one short sentence stating what changed, then put ONLY the corrected line(s) (or corrected function) inside a single fenced ```rust ... ``` code block on its own lines. Do NOT repeat unchanged parts of the sketch or invent extra structs.";
     }
 }
-function formatDiagnosticLine(diag) {
+/**
+ * Conservative token estimator for Rust/WGSL code + English prompts.
+ * Dense Rust/WGSL prompts tokenize at ~2.8-2.9 chars/token in Qwen/Llama BPE,
+ * so `ceil(chars * 3 / 8)` (~2.67 chars/token) stays conservatively above the
+ * actual token count.
+ */
+export function estimateTokens(text) {
+    if (!text)
+        return 0;
+    return Math.ceil((text.length * 3) / 8);
+}
+/**
+ * Output tokens reserved for the model's reply per Coach mode.
+ */
+export function reservedOutputTokens(mode) {
+    switch (mode) {
+        case "hint":
+            return 384;
+        case "explain":
+            return 640;
+        case "code":
+            return 1024;
+    }
+}
+/**
+ * Maximum estimated prompt tokens allowed for a request given `contextWindow`
+ * and `mode`, leaving room for the model's reply plus chat-template framing.
+ */
+export function promptTokenBudget(contextWindow, mode) {
+    const ctx = Math.max(512, Math.floor(contextWindow));
+    const reserve = Math.min(reservedOutputTokens(mode), Math.floor(ctx / 3));
+    const framing = Math.min(CHAT_FRAMING_OVERHEAD_TOKENS, Math.floor(ctx / 8));
+    return Math.max(128, ctx - reserve - framing);
+}
+function maxCharsForTokens(maxTokens) {
+    if (maxTokens <= 0)
+        return 0;
+    return Math.floor((maxTokens * 8) / 3);
+}
+function truncateToTokenBudget(text, maxTokens) {
+    if (maxTokens <= 0 || !text)
+        return "";
+    if (estimateTokens(text) <= maxTokens)
+        return text;
+    const maxChars = maxCharsForTokens(maxTokens);
+    if (maxChars <= 4) {
+        return text.slice(0, Math.max(0, maxChars));
+    }
+    const suffix = "...";
+    const sliceLimit = Math.max(1, maxChars - suffix.length);
+    let cut = text.slice(0, sliceLimit);
+    const lastNewline = cut.lastIndexOf("\n");
+    if (lastNewline >= Math.floor(sliceLimit * 0.6)) {
+        cut = cut.slice(0, lastNewline);
+    }
+    else {
+        const lastSpace = cut.lastIndexOf(" ");
+        if (lastSpace >= Math.floor(sliceLimit * 0.7)) {
+            cut = cut.slice(0, lastSpace);
+        }
+    }
+    return `${cut.trimEnd()}${suffix}`;
+}
+function formatDiagnosticLine(diag, sketchLines) {
     const sev = diag.severity.toUpperCase();
     const headline = diag.code ? `[${diag.code}] ${diag.message}` : diag.message;
     const labelPart = diag.label && diag.label !== diag.message ? ` -- ${diag.label}` : "";
-    return `[${sev}] line ${diag.line}:${diag.col} ${headline}${labelPart}`;
+    const srcLine = sketchLines?.[Math.max(0, diag.line - 1)]?.trim() ?? "";
+    const codePart = srcLine ? ` (code: \`${srcLine}\`)` : "";
+    return `[${sev}] line ${diag.line}:${diag.col} ${headline}${labelPart}${codePart}`;
 }
 function diagnosticQueryText(diag, sketchLines) {
     const parts = [];
@@ -336,7 +460,405 @@ function diagnosticQueryText(diag, sketchLines) {
         parts.push(srcLine);
     return parts.join(" ");
 }
+function collectIdentifiers(text, out) {
+    const matches = text.match(/[A-Za-z_][A-Za-z0-9_]*/g);
+    if (!matches)
+        return;
+    for (const m of matches) {
+        const lower = m.toLowerCase();
+        if (lower.length >= 2) {
+            out.add(lower);
+        }
+    }
+}
+function isSignatureLine(line) {
+    const t = line.trim();
+    if (!t || t.startsWith("//"))
+        return false;
+    return (t.startsWith("use ") ||
+        t.startsWith("#[derive") ||
+        t.startsWith("struct ") ||
+        t.startsWith("pub struct ") ||
+        t.startsWith("enum ") ||
+        t.startsWith("pub enum ") ||
+        t.startsWith("type ") ||
+        t.startsWith("pub type ") ||
+        t.startsWith("const ") ||
+        t.startsWith("pub const ") ||
+        t.startsWith("static ") ||
+        t.startsWith("impl ") ||
+        t.startsWith("fn ") ||
+        t.startsWith("pub fn ") ||
+        t.startsWith("sketch!("));
+}
+function renderNumberedLines(lines, keptIndices, numWidth, header) {
+    const sorted = Array.from(keptIndices).sort((a, b) => a - b);
+    const padGap = " ".repeat(numWidth);
+    const out = [header, "```rust"];
+    let prev = -1;
+    for (const idx of sorted) {
+        if (prev !== -1 && idx > prev + 1) {
+            if (idx === prev + 2) {
+                const mid = prev + 1;
+                out.push(`${String(mid + 1).padStart(numWidth, " ")} | ${lines[mid]}`);
+            }
+            else {
+                out.push(`${padGap} | // ... (lines ${prev + 2}-${idx} omitted)`);
+            }
+        }
+        else if (prev === -1 && idx > 0) {
+            out.push(`${padGap} | // ... (lines 1-${idx} omitted)`);
+        }
+        out.push(`${String(idx + 1).padStart(numWidth, " ")} | ${lines[idx]}`);
+        prev = idx;
+    }
+    if (prev !== -1 && prev < lines.length - 1) {
+        out.push(`${padGap} | // ... (lines ${prev + 2}-${lines.length} omitted)`);
+    }
+    out.push("```", "");
+    return out.join("\n");
+}
+function formatSketchWithinBudget(sketchLines, ctx, budgetTokens) {
+    const numWidth = Math.max(3, String(sketchLines.length).length);
+    const fullHeader = "Current sketch (with 1-based line numbers):";
+    const fullLines = [fullHeader, "```rust"];
+    for (let i = 0; i < sketchLines.length; i++) {
+        fullLines.push(`${String(i + 1).padStart(numWidth, " ")} | ${sketchLines[i]}`);
+    }
+    fullLines.push("```", "");
+    const fullText = fullLines.join("\n");
+    if (estimateTokens(fullText) <= budgetTokens) {
+        return { text: fullText, trimmed: false };
+    }
+    const trimmedHeader = "Current sketch (trimmed to fit context; showing error region and signatures, 1-based line numbers):";
+    if (budgetTokens <= 24 || sketchLines.length === 0) {
+        return { text: truncateToTokenBudget(fullText, budgetTokens), trimmed: true };
+    }
+    // Collect priority anchors (0-based line numbers) around diagnostics first.
+    const anchors = [];
+    const pushAnchor = (line1) => {
+        if (line1 < 1 || line1 > sketchLines.length)
+            return;
+        const idx = line1 - 1;
+        if (!anchors.includes(idx))
+            anchors.push(idx);
+    };
+    if (ctx.focusedDiagnostic) {
+        pushAnchor(ctx.focusedDiagnostic.line);
+    }
+    for (const d of ctx.diagnostics.slice(0, 8)) {
+        pushAnchor(d.line);
+    }
+    // If there are no diagnostics, anchor on lines matching question identifiers or draw/setup.
+    if (anchors.length === 0) {
+        const qIdents = new Set();
+        collectIdentifiers(ctx.question, qIdents);
+        for (let i = 0; i < sketchLines.length; i++) {
+            const lower = sketchLines[i].toLowerCase();
+            if (lower.includes("fn draw") || lower.includes("fn setup")) {
+                anchors.push(i);
+            }
+            else if (qIdents.size > 0) {
+                for (const id of qIdents) {
+                    if (id.length >= 3 && lower.includes(id)) {
+                        anchors.push(i);
+                        break;
+                    }
+                }
+            }
+            if (anchors.length >= 6)
+                break;
+        }
+        if (anchors.length === 0) {
+            anchors.push(0);
+        }
+    }
+    const kept = new Set();
+    const tryAdd = (idx) => {
+        if (idx < 0 || idx >= sketchLines.length)
+            return false;
+        if (kept.has(idx))
+            return true;
+        kept.add(idx);
+        const candidate = renderNumberedLines(sketchLines, kept, numWidth, trimmedHeader);
+        if (estimateTokens(candidate) <= budgetTokens) {
+            return true;
+        }
+        kept.delete(idx);
+        return false;
+    };
+    // Step 1: Error lines themselves and immediate ±2 context around focused/first anchors.
+    for (const a of anchors) {
+        tryAdd(a);
+    }
+    for (const a of anchors.slice(0, 3)) {
+        for (let delta = 1; delta <= 2; delta++) {
+            tryAdd(a - delta);
+            tryAdd(a + delta);
+        }
+    }
+    // Step 2: Structural signatures (use, struct, enum, impl, fn, sketch!) so the model knows types & outline.
+    for (let i = 0; i < sketchLines.length; i++) {
+        if (isSignatureLine(sketchLines[i])) {
+            tryAdd(i);
+        }
+    }
+    // Step 3: Expand outward symmetrically around anchor lines until budget is filled.
+    let maxRadius = Math.max(sketchLines.length, 1);
+    for (let r = 1; r <= maxRadius; r++) {
+        let addedAny = false;
+        for (const a of anchors) {
+            if (a - r >= 0 && !kept.has(a - r) && tryAdd(a - r)) {
+                addedAny = true;
+            }
+            if (a + r < sketchLines.length && !kept.has(a + r) && tryAdd(a + r)) {
+                addedAny = true;
+            }
+        }
+        if (!addedAny) {
+            // Stop once expansion cannot fit another line near any anchor.
+            const anyInRange = anchors.some((a) => a - r >= 0 || a + r < sketchLines.length);
+            if (!anyInRange || r > 8)
+                break;
+        }
+    }
+    if (kept.size === 0) {
+        // Pathological single huge line: hard-truncate to budget.
+        const anchorIdx = anchors[0] ?? 0;
+        const singleLine = `${String(anchorIdx + 1).padStart(numWidth, " ")} | ${sketchLines[anchorIdx] ?? ""}`;
+        const wrapper = `${trimmedHeader}\n\`\`\`rust\n`;
+        const closer = "\n```\n";
+        const lineBudget = Math.max(8, budgetTokens - estimateTokens(wrapper) - estimateTokens(closer));
+        return {
+            text: `${wrapper}${truncateToTokenBudget(singleLine, lineBudget)}${closer}`,
+            trimmed: true,
+        };
+    }
+    const rendered = renderNumberedLines(sketchLines, kept, numWidth, trimmedHeader);
+    return {
+        text: estimateTokens(rendered) <= budgetTokens ? rendered : truncateToTokenBudget(rendered, budgetTokens),
+        trimmed: true,
+    };
+}
+const CORE_PRELUDE_SYMBOLS = new Set([
+    "size",
+    "background",
+    "fill",
+    "stroke",
+    "no_fill",
+    "no_stroke",
+    "rect",
+    "circle",
+    "sketch",
+]);
+const SHADER_HINT_IDENTIFIERS = new Set([
+    "pixelshader",
+    "pixel_shader",
+    "draw_shader",
+    "shade",
+    "wgsl",
+    "uniform",
+    "uniformvalue",
+    "vec2f",
+    "vec3f",
+    "vec4f",
+    "canvas",
+    "shader",
+]);
+function extractEntryIdentifiers(entry) {
+    const out = [];
+    const matches = entry.match(/[A-Za-z_][A-Za-z0-9_]*/g);
+    if (!matches)
+        return out;
+    for (const m of matches) {
+        const lower = m.toLowerCase();
+        if (lower !== "fn" &&
+            lower !== "const" &&
+            lower !== "type" &&
+            lower !== "mut" &&
+            lower !== "self" &&
+            lower !== "impl" &&
+            lower !== "f32" &&
+            lower !== "u8" &&
+            lower !== "u16" &&
+            lower !== "u32" &&
+            lower !== "u64" &&
+            lower !== "i32" &&
+            lower !== "bool" &&
+            lower !== "usize" &&
+            lower !== "str" &&
+            lower !== "wgsl" &&
+            lower.length >= 2) {
+            out.push(lower);
+        }
+    }
+    return out;
+}
+function buildTrimmedApiCard(relevantIdents, budgetTokens) {
+    if (budgetTokens <= 20)
+        return "";
+    const lines = COACH_API_CARD.split("\n");
+    const headerLines = [];
+    let i = 0;
+    while (i < lines.length && lines[i].trim() !== "") {
+        headerLines.push(lines[i]);
+        i += 1;
+    }
+    if (headerLines.length > 0) {
+        headerLines[0] = "Hipparchia API Card (trimmed to relevant APIs):";
+    }
+    let mentionsShader = false;
+    for (const h of SHADER_HINT_IDENTIFIERS) {
+        if (relevantIdents.has(h)) {
+            mentionsShader = true;
+            break;
+        }
+    }
+    const outLines = [];
+    let usedTokens = 0;
+    const tryPush = (line) => {
+        const cost = estimateTokens(outLines.length === 0 ? line : `\n${line}`);
+        if (usedTokens + cost > budgetTokens)
+            return false;
+        outLines.push(line);
+        usedTokens += cost;
+        return true;
+    };
+    for (const hl of headerLines) {
+        if (!tryPush(hl)) {
+            return outLines.length > 0 ? outLines.join("\n") : truncateToTokenBudget(hl, budgetTokens);
+        }
+    }
+    // Parse remaining sections and collect relevant entries.
+    const matchedSections = [];
+    const fallbackPrelude = [];
+    let currentSection = "";
+    let currentEntries = [];
+    const flushSection = () => {
+        if (currentSection && currentEntries.length > 0) {
+            matchedSections.push({ title: currentSection, entries: currentEntries });
+        }
+        currentEntries = [];
+    };
+    for (; i < lines.length; i++) {
+        const line = lines[i];
+        if (!line.trim())
+            continue;
+        if (!line.startsWith("- ")) {
+            flushSection();
+            currentSection = line;
+            continue;
+        }
+        const isWgslSection = currentSection.startsWith("WGSL ");
+        if (isWgslSection && !mentionsShader) {
+            continue;
+        }
+        // Semicolon-separated grouped lines (Methods & WGSL helpers)
+        if (line.includes("; ") && line.includes(": ")) {
+            const colonIdx = line.indexOf(": ");
+            const prefix = line.slice(0, colonIdx + 2);
+            const ownerPart = line.slice(2, colonIdx).trim().toLowerCase();
+            const items = line.slice(colonIdx + 2).split("; ");
+            const keptItems = items.filter((item) => {
+                const nameMatch = item.match(/^([A-Za-z_][A-Za-z0-9_]*)/);
+                const primary = nameMatch ? nameMatch[1].toLowerCase() : "";
+                return primary.length >= 2 && relevantIdents.has(primary);
+            });
+            if (keptItems.length > 0) {
+                currentEntries.push(`${prefix}${keptItems.join("; ")}`);
+            }
+            else if (!isWgslSection && relevantIdents.has(ownerPart)) {
+                currentEntries.push(line);
+            }
+            continue;
+        }
+        if (isWgslSection) {
+            // WGSL uniforms line: keep when shader is mentioned.
+            currentEntries.push(line);
+            continue;
+        }
+        // Single entry line (prelude or enum)
+        const idents = extractEntryIdentifiers(line);
+        const matched = idents.some((id) => relevantIdents.has(id));
+        if (matched) {
+            currentEntries.push(line);
+        }
+        else if (currentSection.startsWith("Rust prelude") &&
+            idents.some((id) => CORE_PRELUDE_SYMBOLS.has(id))) {
+            fallbackPrelude.push(line);
+        }
+    }
+    flushSection();
+    for (const sec of matchedSections) {
+        if (!tryPush("") || !tryPush(sec.title))
+            break;
+        for (const entry of sec.entries) {
+            if (!tryPush(entry))
+                break;
+        }
+    }
+    // If space remains and very few prelude entries matched, include core essentials.
+    if (fallbackPrelude.length > 0 && usedTokens + 32 < budgetTokens) {
+        const alreadyHasPrelude = matchedSections.some((s) => s.title.startsWith("Rust prelude"));
+        if (!alreadyHasPrelude) {
+            if (tryPush("") && tryPush("Rust prelude (core):")) {
+                for (const entry of fallbackPrelude) {
+                    if (!tryPush(entry))
+                        break;
+                }
+            }
+        }
+        else {
+            for (const entry of fallbackPrelude) {
+                if (!tryPush(entry))
+                    break;
+            }
+        }
+    }
+    return outLines.join("\n");
+}
+function closeUnclosedFence(text) {
+    let inFence = false;
+    for (const line of text.split("\n")) {
+        if (line.trimStart().startsWith("```")) {
+            inFence = !inFence;
+        }
+    }
+    return inFence ? `${text}\n\`\`\`` : text;
+}
+function formatRefDocFull(doc) {
+    const parts = [`\n### ${doc.title} [${doc.category}] (${doc.url})\n${doc.description}`];
+    if (doc.arguments) {
+        parts.push(`Arguments: ${doc.arguments}`);
+    }
+    if (doc.body) {
+        parts.push(closeUnclosedFence(doc.body));
+    }
+    return parts.join("\n");
+}
+function formatRefDocCompact(doc, maxTokens) {
+    const header = `\n### ${doc.title} [${doc.category}] (${doc.url})\n${doc.description}`;
+    const withArgs = doc.arguments ? `${header}\nArguments: ${doc.arguments}` : header;
+    if (estimateTokens(withArgs) <= maxTokens) {
+        if (doc.body) {
+            const bodyBudget = maxTokens - estimateTokens(withArgs) - 8;
+            if (bodyBudget >= 24) {
+                const excerpt = closeUnclosedFence(truncateToTokenBudget(doc.body, bodyBudget));
+                if (excerpt && estimateTokens(`${withArgs}\n${excerpt}`) <= maxTokens) {
+                    return `${withArgs}\n${excerpt}`;
+                }
+            }
+        }
+        return withArgs;
+    }
+    if (estimateTokens(header) <= maxTokens) {
+        return header;
+    }
+    return truncateToTokenBudget(header, maxTokens);
+}
 export function assembleCoachPrompt(ctx) {
+    const contextWindow = Math.max(512, Math.floor(ctx.contextWindow ?? DEFAULT_COACH_CONTEXT_WINDOW));
+    const budget = promptTokenBudget(contextWindow, ctx.mode);
     const sketchLines = ctx.sketchSource.split("\n");
     const queryParts = [];
     if (ctx.question.trim()) {
@@ -349,61 +871,531 @@ export function assembleCoachPrompt(ctx) {
         queryParts.push(diagnosticQueryText(d, sketchLines));
     }
     const query = queryParts.join("\n").trim() || ctx.sketchSource;
-    const retrievedDocs = retrieveReferenceDocs(query, 3);
-    const sysParts = [
+    const candidateDocs = retrieveReferenceDocs(query, 3);
+    // Priority 1: System + mode instructions + user question/task footer
+    const sysBaseParts = [
         "You are the local Hipparchia Coach inside the Hipparchia creative-coding editor.",
         modeSystemInstruction(ctx.mode),
         "Only use real Hipparchia APIs from the API card below. Never invent Processing/p5.js functions (like createCanvas or background(r,g,b)) or GLSL syntax.",
-        "",
-        COACH_API_CARD,
     ];
-    if (retrievedDocs.length > 0) {
-        sysParts.push("", "Relevant Hipparchia Reference pages:");
-        for (const doc of retrievedDocs) {
-            sysParts.push(`\n### ${doc.title} [${doc.category}] (${doc.url})\n${doc.description}`);
-            if (doc.arguments) {
-                sysParts.push(`Arguments: ${doc.arguments}`);
-            }
-            if (doc.body) {
-                sysParts.push(doc.body);
-            }
-        }
-    }
-    const userParts = [];
-    if (ctx.focusedDiagnostic) {
-        userParts.push("Focused diagnostic:", formatDiagnosticLine(ctx.focusedDiagnostic), "");
-    }
-    if (ctx.diagnostics.length > 0) {
-        userParts.push("Current compiler/shader diagnostics:");
-        for (const d of ctx.diagnostics.slice(0, 8)) {
-            userParts.push(`- ${formatDiagnosticLine(d)}`);
-        }
-        userParts.push("");
-    }
-    userParts.push("Current sketch (with 1-based line numbers):", "```rust");
-    for (let i = 0; i < sketchLines.length; i++) {
-        userParts.push(`${String(i + 1).padStart(3, " ")} | ${sketchLines[i]}`);
-    }
-    userParts.push("```", "");
+    const sysBase = sysBaseParts.join("\n");
     const trimmedQ = ctx.question.trim();
-    if (!trimmedQ) {
-        if (ctx.mode === "hint") {
-            userParts.push("Give me a short hint for the current error or sketch, plus the relevant reference link.");
+    const rawFooter = !trimmedQ
+        ? ctx.mode === "hint"
+            ? "Give me a short hint for the current error or sketch, plus the relevant reference link."
+            : ctx.mode === "explain"
+                ? "Explain the current error clearly and why it happens in Hipparchia."
+                : "Fix the error on the failing line and reply with one short sentence plus ONLY the fixed line(s) inside a ```rust code block."
+        : `Question: ${trimmedQ}`;
+    const maxFooterTokens = Math.max(48, Math.min(384, Math.floor(budget / 4)));
+    const userFooter = truncateToTokenBudget(rawFooter, maxFooterTokens);
+    let remaining = Math.max(0, budget - estimateTokens(sysBase) - estimateTokens(userFooter) - 4);
+    // Priority 2: Diagnostics (focused first, then up to 8 diagnostics)
+    const diagParts = [];
+    if (ctx.focusedDiagnostic && remaining > 16) {
+        const focusedCap = Math.min(remaining, Math.max(96, Math.floor(remaining / 2)));
+        const focusedBlock = truncateToTokenBudget(`Focused diagnostic:\n${formatDiagnosticLine(ctx.focusedDiagnostic, sketchLines)}\n\n`, focusedCap);
+        const cost = estimateTokens(focusedBlock);
+        if (cost <= remaining) {
+            diagParts.push(focusedBlock);
+            remaining -= cost;
         }
-        else if (ctx.mode === "explain") {
-            userParts.push("Explain the current error clearly and why it happens in Hipparchia.");
+    }
+    if (ctx.diagnostics.length > 0 && remaining > 24) {
+        const diagHeader = "Current compiler/shader diagnostics:\n";
+        let diagBlock = diagHeader;
+        let added = 0;
+        const diagMaxTokens = Math.min(remaining, Math.max(128, Math.floor(budget * 0.35)));
+        for (const d of ctx.diagnostics.slice(0, 8)) {
+            const line = `- ${formatDiagnosticLine(d, sketchLines)}\n`;
+            const next = `${diagBlock}${line}`;
+            if (estimateTokens(`${next}\n`) <= diagMaxTokens) {
+                diagBlock = next;
+                added += 1;
+            }
+            else if (added === 0) {
+                const clipped = truncateToTokenBudget(line, Math.max(16, diagMaxTokens - estimateTokens(diagHeader) - 2));
+                if (clipped) {
+                    diagBlock = `${diagBlock}${clipped}\n`;
+                    added += 1;
+                }
+                break;
+            }
+            else {
+                break;
+            }
         }
-        else {
-            userParts.push("Provide a minimal compiling fix for the current sketch in a single ```rust code block.");
+        if (added > 0) {
+            diagBlock += "\n";
+            const cost = estimateTokens(diagBlock);
+            if (cost <= remaining) {
+                diagParts.push(diagBlock);
+                remaining -= cost;
+            }
+        }
+    }
+    const diagnosticsText = diagParts.join("");
+    // Priority 3: The sketch (full if it fits, else error region + signatures)
+    // When the sketch itself does not fit and must be trimmed anyway, leave a small
+    // slice for the trimmed API card so the model stays grounded in real Hipparchia APIs.
+    const fullSketchCandidateTokens = estimateTokens(ctx.sketchSource) + sketchLines.length * 3 + 24;
+    let sketchBudget = remaining;
+    if (fullSketchCandidateTokens > remaining && remaining > 260) {
+        const apiReserve = Math.min(320, Math.floor(remaining * 0.2));
+        sketchBudget = Math.max(128, remaining - apiReserve);
+    }
+    const sketchResult = formatSketchWithinBudget(sketchLines, ctx, sketchBudget);
+    const sketchTokens = estimateTokens(sketchResult.text);
+    remaining = Math.max(0, remaining - sketchTokens);
+    // Priority 4: The API card (full if it fits, else trimmed to identifiers in sketch/diagnostics/question)
+    let apiCardText = "";
+    let apiCardTrimmed = false;
+    const fullApiCardCost = estimateTokens(`\n\n${COACH_API_CARD}`);
+    if (fullApiCardCost <= remaining) {
+        apiCardText = COACH_API_CARD;
+        remaining -= fullApiCardCost;
+    }
+    else if (remaining > 24) {
+        const idents = new Set();
+        collectIdentifiers(ctx.sketchSource, idents);
+        collectIdentifiers(ctx.question, idents);
+        if (ctx.focusedDiagnostic) {
+            collectIdentifiers(formatDiagnosticLine(ctx.focusedDiagnostic), idents);
+        }
+        for (const d of ctx.diagnostics.slice(0, 8)) {
+            collectIdentifiers(formatDiagnosticLine(d), idents);
+        }
+        const trimmedCard = buildTrimmedApiCard(idents, Math.max(0, remaining - 2));
+        if (trimmedCard) {
+            const cost = estimateTokens(`\n\n${trimmedCard}`);
+            if (cost <= remaining) {
+                apiCardText = trimmedCard;
+                apiCardTrimmed = true;
+                remaining -= cost;
+            }
         }
     }
     else {
-        userParts.push(`Question: ${trimmedQ}`);
+        apiCardTrimmed = true;
+    }
+    // Priority 5: Retrieved reference pages (fewer / shorter as budget tightens)
+    const includedDocs = [];
+    const docBlocks = [];
+    const docsHeading = "\n\nRelevant Hipparchia Reference pages:";
+    const headingCost = estimateTokens(docsHeading);
+    if (candidateDocs.length > 0 && remaining > headingCost + 24) {
+        let docsRemaining = remaining - headingCost;
+        for (const doc of candidateDocs) {
+            if (docsRemaining < 28)
+                break;
+            const fullDoc = formatRefDocFull(doc);
+            const fullCost = estimateTokens(fullDoc);
+            if (fullCost <= docsRemaining) {
+                docBlocks.push(fullDoc);
+                includedDocs.push(doc);
+                docsRemaining -= fullCost;
+            }
+            else {
+                const compactDoc = formatRefDocCompact(doc, docsRemaining);
+                const compactCost = estimateTokens(compactDoc);
+                if (compactDoc && compactCost <= docsRemaining) {
+                    docBlocks.push(compactDoc);
+                    includedDocs.push(doc);
+                    docsRemaining -= compactCost;
+                }
+                break;
+            }
+        }
+    }
+    const sysParts = [sysBase];
+    if (apiCardText) {
+        sysParts.push("", apiCardText);
+    }
+    if (docBlocks.length > 0) {
+        sysParts.push("", "Relevant Hipparchia Reference pages:");
+        for (const block of docBlocks) {
+            sysParts.push(block);
+        }
+    }
+    let systemPrompt = sysParts.join("\n");
+    let userPrompt = `${diagnosticsText}${sketchResult.text}${userFooter}`;
+    // Final hard invariant guard: never exceed `budget`.
+    const totalTokens = estimateTokens(systemPrompt) + estimateTokens(userPrompt);
+    if (totalTokens > budget) {
+        const excess = totalTokens - budget;
+        const sysTok = estimateTokens(systemPrompt);
+        const sysBaseTok = estimateTokens(sysBase);
+        if (sysTok - excess >= sysBaseTok) {
+            systemPrompt = truncateToTokenBudget(systemPrompt, sysTok - excess);
+        }
+        else {
+            systemPrompt = sysBase;
+            const userAllowed = Math.max(32, budget - estimateTokens(systemPrompt));
+            userPrompt = truncateToTokenBudget(userPrompt, userAllowed);
+        }
+    }
+    const finalTokens = estimateTokens(systemPrompt) + estimateTokens(userPrompt);
+    return {
+        systemPrompt,
+        userPrompt,
+        retrievedDocs: includedDocs,
+        contextWindow,
+        promptBudget: budget,
+        estimatedTokens: finalTokens,
+        sketchTrimmed: sketchResult.trimmed,
+        apiCardTrimmed,
+    };
+}
+// ---------------------------------------------------------------------------
+// Response formatting: EXPLAIN prose-only & CODE monochrome line diff
+// ---------------------------------------------------------------------------
+function trimDanglingLeadInLine(line) {
+    const trimmed = line.trimEnd();
+    if (!trimmed.endsWith(":")) {
+        return line;
+    }
+    // If the line ends with a short lead-in sentence introducing a removed code block
+    // (e.g. "Use floats. Here's the corrected line:"), keep the earlier sentences
+    // and drop the dangling lead-in sentence.
+    let lastSentenceEnd = -1;
+    for (let i = 0; i < trimmed.length - 1; i++) {
+        const ch = trimmed[i];
+        if ((ch === "." || ch === "!" || ch === "?") && /\s/.test(trimmed[i + 1])) {
+            lastSentenceEnd = i;
+        }
+    }
+    if (lastSentenceEnd >= 0) {
+        const kept = trimmed.slice(0, lastSentenceEnd + 1).trimEnd();
+        return kept.length > 0 ? kept : null;
+    }
+    // Standalone lead-in line like "Here's the corrected line:" or "Example:" -> drop it.
+    return null;
+}
+const REPLACE_DIRECTIVE_RE = /^\s*`?REPLACE(?:\s+lines?)?\s+(\d+)(?::\d+)?(?:\s*(?:\.\.\.?|\.\.=|-|to)\s*(\d+)(?::\d+)?)?`?\s*:?\s*/i;
+function isReplaceDirectiveLine(line) {
+    const m = line.match(REPLACE_DIRECTIVE_RE);
+    if (!m)
+        return false;
+    return line.slice(m[0].length).trim().length === 0;
+}
+/**
+ * Splits lines that put a fenced opener inline after a REPLACE directive
+ * (e.g. ``REPLACE 32:9 ... 32:9 ```rust``) into two lines so downstream parsers
+ * treat both the directive and the code fence uniformly.
+ */
+function normalizeInlineFences(text) {
+    const out = [];
+    for (const line of text.split("\n")) {
+        const fenceIdx = line.indexOf("```");
+        if (fenceIdx > 0) {
+            const before = line.slice(0, fenceIdx).trimEnd();
+            const after = line.slice(fenceIdx);
+            if (before.length > 0) {
+                out.push(before);
+            }
+            out.push(after);
+            continue;
+        }
+        out.push(line);
+    }
+    return out.join("\n");
+}
+/**
+ * Strips fenced code blocks from EXPLAIN mode output while preserving prose
+ * and inline backtick identifiers. Drops dangling lead-in lines ending with `:`
+ * that immediately announced a stripped code block, as well as any unclosed
+ * trailing fence while streaming.
+ */
+export function stripCodeBlocksForExplain(text) {
+    const lines = normalizeInlineFences(text).split("\n");
+    const out = [];
+    let inFence = false;
+    for (const line of lines) {
+        if (line.trimStart().startsWith("```")) {
+            if (!inFence) {
+                // Drop blank lines and any dangling lead-in ending with `:` right before the fence.
+                while (out.length > 0 && out[out.length - 1].trim() === "") {
+                    out.pop();
+                }
+                while (out.length > 0 && isReplaceDirectiveLine(out[out.length - 1])) {
+                    out.pop();
+                    while (out.length > 0 && out[out.length - 1].trim() === "") {
+                        out.pop();
+                    }
+                }
+                if (out.length > 0) {
+                    const cleaned = trimDanglingLeadInLine(out[out.length - 1]);
+                    if (cleaned === null) {
+                        out.pop();
+                    }
+                    else {
+                        out[out.length - 1] = cleaned;
+                    }
+                }
+            }
+            inFence = !inFence;
+            continue;
+        }
+        if (!inFence) {
+            if (isReplaceDirectiveLine(line)) {
+                continue;
+            }
+            out.push(line);
+        }
+    }
+    return out
+        .join("\n")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+}
+export function formatExplainResponse(raw, finished = true) {
+    const stripped = stripCodeBlocksForExplain(raw);
+    if (!stripped && finished && raw.trim().length > 0) {
+        return "The model returned only a code block instead of an explanation. Switch to CODE mode to see a suggested fix.";
+    }
+    return stripped;
+}
+/**
+ * Extracts a short prose rationale from a CODE response (stripping fenced code
+ * blocks and `REPLACE` headers) so failed CODE attempts never dump whole-file listings.
+ */
+export function formatCodeRationale(raw) {
+    const stripped = stripCodeBlocksForExplain(raw);
+    if (!stripped)
+        return "";
+    const lines = stripped.split("\n").filter((l) => l.trim().length > 0);
+    if (lines.length <= 3)
+        return stripped;
+    return lines.slice(0, 3).join("\n");
+}
+function splitLinesForDiff(source) {
+    const normalized = source.replace(/\r\n/g, "\n");
+    if (normalized === "")
+        return [];
+    const trimmed = normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized;
+    return trimmed.split("\n");
+}
+/**
+ * Computes minimal unified-style line diff hunks between `original` and
+ * `updated` with `contextLines` unchanged lines around each edit.
+ */
+export function computeLineDiff(original, updated, contextLines = 2) {
+    const a = splitLinesForDiff(original);
+    const b = splitLinesForDiff(updated);
+    // Strip common prefix and suffix to keep the LCS table small even on big sketches.
+    let prefix = 0;
+    while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) {
+        prefix += 1;
+    }
+    let suffix = 0;
+    while (suffix < a.length - prefix &&
+        suffix < b.length - prefix &&
+        a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) {
+        suffix += 1;
+    }
+    const aMid = a.slice(prefix, a.length - suffix);
+    const bMid = b.slice(prefix, b.length - suffix);
+    if (aMid.length === 0 && bMid.length === 0) {
+        return [];
+    }
+    const ops = [];
+    for (let i = 0; i < prefix; i++) {
+        ops.push({ kind: "context", text: a[i], oldLine: i + 1, newLine: i + 1 });
+    }
+    const m = aMid.length;
+    const n = bMid.length;
+    if (m * n <= 600_000) {
+        const cols = n + 1;
+        const dp = new Int32Array((m + 1) * cols);
+        for (let i = m - 1; i >= 0; i--) {
+            const row = i * cols;
+            const nextRow = (i + 1) * cols;
+            for (let j = n - 1; j >= 0; j--) {
+                if (aMid[i] === bMid[j]) {
+                    dp[row + j] = dp[nextRow + j + 1] + 1;
+                }
+                else {
+                    const down = dp[nextRow + j];
+                    const right = dp[row + j + 1];
+                    dp[row + j] = down >= right ? down : right;
+                }
+            }
+        }
+        let i = 0;
+        let j = 0;
+        while (i < m && j < n) {
+            if (aMid[i] === bMid[j]) {
+                ops.push({
+                    kind: "context",
+                    text: aMid[i],
+                    oldLine: prefix + i + 1,
+                    newLine: prefix + j + 1,
+                });
+                i += 1;
+                j += 1;
+            }
+            else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+                ops.push({
+                    kind: "del",
+                    text: aMid[i],
+                    oldLine: prefix + i + 1,
+                    newLine: prefix + j + 1,
+                });
+                i += 1;
+            }
+            else {
+                ops.push({
+                    kind: "add",
+                    text: bMid[j],
+                    oldLine: prefix + i + 1,
+                    newLine: prefix + j + 1,
+                });
+                j += 1;
+            }
+        }
+        while (i < m) {
+            ops.push({ kind: "del", text: aMid[i], oldLine: prefix + i + 1, newLine: prefix + j + 1 });
+            i += 1;
+        }
+        while (j < n) {
+            ops.push({ kind: "add", text: bMid[j], oldLine: prefix + i + 1, newLine: prefix + j + 1 });
+            j += 1;
+        }
+    }
+    else {
+        // Fallback for unusually huge diffs without allocating a giant DP matrix.
+        for (let i = 0; i < m; i++) {
+            ops.push({ kind: "del", text: aMid[i], oldLine: prefix + i + 1, newLine: prefix + 1 });
+        }
+        for (let j = 0; j < n; j++) {
+            ops.push({ kind: "add", text: bMid[j], oldLine: prefix + m + 1, newLine: prefix + j + 1 });
+        }
+    }
+    for (let k = 0; k < suffix; k++) {
+        const oldIdx = a.length - suffix + k;
+        const newIdx = b.length - suffix + k;
+        ops.push({ kind: "context", text: a[oldIdx], oldLine: oldIdx + 1, newLine: newIdx + 1 });
+    }
+    // Group changed ops with `contextLines` of surrounding context into hunks.
+    const ctxN = Math.max(0, contextLines);
+    const ranges = [];
+    for (let idx = 0; idx < ops.length; idx++) {
+        if (ops[idx].kind === "context")
+            continue;
+        const start = Math.max(0, idx - ctxN);
+        const end = Math.min(ops.length - 1, idx + ctxN);
+        const last = ranges[ranges.length - 1];
+        if (last && start <= last.end + 1) {
+            last.end = Math.max(last.end, end);
+        }
+        else {
+            ranges.push({ start, end });
+        }
+    }
+    return ranges.map(({ start, end }) => {
+        const slice = ops.slice(start, end + 1);
+        const oldStart = slice[0]?.oldLine ?? 1;
+        const newStart = slice[0]?.newLine ?? 1;
+        let oldCount = 0;
+        let newCount = 0;
+        const lines = slice.map((op) => {
+            if (op.kind !== "add")
+                oldCount += 1;
+            if (op.kind !== "del")
+                newCount += 1;
+            return { kind: op.kind, text: op.text };
+        });
+        const header = `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`;
+        return { header, oldStart, oldCount, newStart, newCount, lines };
+    });
+}
+export function formatLineDiff(hunks) {
+    if (hunks.length === 0) {
+        return "(No lines changed.)";
+    }
+    const out = [];
+    for (const h of hunks) {
+        out.push(h.header);
+        for (const l of h.lines) {
+            const marker = l.kind === "add" ? "+" : l.kind === "del" ? "-" : " ";
+            out.push(`${marker}${l.text}`);
+        }
+    }
+    return out.join("\n");
+}
+export function formatCodeDiffSummary(rawResponse, originalSource, verifiedCode, contextLines = 2) {
+    const prose = stripCodeBlocksForExplain(rawResponse);
+    const hunks = computeLineDiff(originalSource, verifiedCode, contextLines);
+    const diffText = formatLineDiff(hunks);
+    return { prose, hunks, diffText };
+}
+export function formatCoachError(err) {
+    const raw = err instanceof Error
+        ? err.name && !err.message.startsWith(err.name)
+            ? `${err.name}: ${err.message}`
+            : err.message
+        : String(err ?? "");
+    const details = raw.trim();
+    const lower = details.toLowerCase();
+    if (lower.includes("contextwindowsizeexceedederror") ||
+        lower.includes("context window size") ||
+        lower.includes("exceeds the available context") ||
+        lower.includes("maximum context length") ||
+        lower.includes("prompt is too long") ||
+        lower.includes("too many tokens")) {
+        return {
+            summary: "This request is too large for the current model's context window. Try a shorter question, switch to HINT mode, or choose a model with a larger context.",
+            details,
+        };
+    }
+    if (lower.includes("devicelosterror") ||
+        lower.includes("device lost") ||
+        lower.includes("out of memory") ||
+        lower.includes("oom") ||
+        lower.includes("allocation failed") ||
+        lower.includes("createbuffer")) {
+        return {
+            summary: "The GPU ran out of memory for this model. Close other GPU tabs or switch to a smaller model (such as Qwen2.5-Coder 0.5B).",
+            details,
+        };
+    }
+    if (lower.includes("webgpunotavailableerror") ||
+        lower.includes("webgpunotfounderror") ||
+        lower.includes("featuresupporterror") ||
+        lower.includes("shader-f16") ||
+        lower.includes("webgpu")) {
+        return {
+            summary: "WebGPU is unavailable or missing a GPU feature required by this model. Try another model or check browser WebGPU support.",
+            details,
+        };
+    }
+    if (lower.includes("quotaexceedederror") || lower.includes("storage quota")) {
+        return {
+            summary: "Not enough browser storage to cache this model. Free browser storage or pick a smaller model.",
+            details,
+        };
+    }
+    if (lower.includes("failed to fetch") ||
+        lower.includes("networkerror") ||
+        lower.includes("loading webllm") ||
+        lower.includes("http 5") ||
+        lower.includes("http 4")) {
+        return {
+            summary: "Could not download the local model files. Check your network connection and try again.",
+            details,
+        };
+    }
+    if (lower.includes("modelnotloadederror") ||
+        lower.includes("modelnotfounderror") ||
+        lower.includes("not loaded yet")) {
+        return {
+            summary: "The selected local model is not loaded yet. Wait for loading to finish or pick a model in [MODEL].",
+            details,
+        };
     }
     return {
-        systemPrompt: sysParts.join("\n"),
-        userPrompt: userParts.join("\n"),
-        retrievedDocs,
+        summary: "The local model could not complete this request. Try again or switch models.",
+        details,
     };
 }
 // ---------------------------------------------------------------------------
@@ -412,7 +1404,7 @@ export function assembleCoachPrompt(ctx) {
 export function extractRustCodeBlocks(markdown) {
     const rustBlocks = [];
     const genericBlocks = [];
-    const lines = markdown.split("\n");
+    const lines = normalizeInlineFences(markdown).split("\n");
     let i = 0;
     while (i < lines.length) {
         const trimmed = lines[i].trim();
@@ -462,14 +1454,208 @@ export function stripLineNumberPrefixes(code) {
         return code;
     return lines.map((l) => splitLineNumberPrefix(l) ?? l).join("\n");
 }
-export async function verifyCodeFixWith(responseText, compileCheck) {
+function leadingSpaces(line) {
+    const m = line.match(/^([ \t]*)/);
+    return m ? m[1] : "";
+}
+function reindentBlockToMatch(code, targetIndent) {
+    if (!targetIndent)
+        return code;
+    const lines = code.split("\n");
+    const firstNonEmpty = lines.find((l) => l.trim().length > 0);
+    if (!firstNonEmpty || leadingSpaces(firstNonEmpty).length > 0) {
+        return code;
+    }
+    return lines.map((l) => (l.trim().length > 0 ? `${targetIndent}${l}` : l)).join("\n");
+}
+function extractReplacePatches(markdown) {
+    const patches = [];
+    const lines = normalizeInlineFences(markdown).split("\n");
+    let i = 0;
+    let pendingRange = null;
+    while (i < lines.length) {
+        const trimmed = lines[i].trim();
+        const dirMatch = trimmed.match(REPLACE_DIRECTIVE_RE);
+        if (dirMatch && trimmed.slice(dirMatch[0].length).trim().length === 0) {
+            const startLine = Number.parseInt(dirMatch[1], 10);
+            const endLine = dirMatch[2] ? Number.parseInt(dirMatch[2], 10) : startLine;
+            if (Number.isFinite(startLine) && startLine >= 1 && endLine >= startLine) {
+                pendingRange = { startLine, endLine };
+            }
+            i += 1;
+            continue;
+        }
+        if (trimmed.startsWith("```")) {
+            const lang = trimmed.slice(3).trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+            i += 1;
+            const body = [];
+            while (i < lines.length && !lines[i].trim().startsWith("```")) {
+                body.push(lines[i]);
+                i += 1;
+            }
+            if (i < lines.length)
+                i += 1;
+            if (pendingRange && (lang === "rust" || lang === "rs" || lang === "")) {
+                const cleaned = stripLineNumberPrefixes(body.join("\n"));
+                if (cleaned.trim().length > 0) {
+                    patches.push({
+                        startLine: pendingRange.startLine,
+                        endLine: pendingRange.endLine,
+                        code: cleaned,
+                    });
+                }
+            }
+            pendingRange = null;
+            continue;
+        }
+        if (trimmed.length > 0) {
+            pendingRange = null;
+        }
+        i += 1;
+    }
+    return patches;
+}
+function applyReplacePatches(originalSource, patches) {
+    if (patches.length === 0)
+        return null;
+    const origLines = splitLinesForDiff(originalSource);
+    if (origLines.length === 0)
+        return null;
+    // Apply patches from bottom to top so line numbers stay valid across multiple hunks.
+    const sorted = [...patches].sort((a, b) => b.startLine - a.startLine);
+    const nextLines = [...origLines];
+    let prevStart = Number.POSITIVE_INFINITY;
+    for (const p of sorted) {
+        // Guard: if the model accidentally put an entire sketch inside a REPLACE block, skip splice.
+        if (p.code.includes("sketch!(") && p.endLine - p.startLine < origLines.length / 2) {
+            return null;
+        }
+        if (p.startLine < 1 || p.endLine > nextLines.length || p.endLine >= prevStart) {
+            return null;
+        }
+        const targetIndent = leadingSpaces(nextLines[p.startLine - 1] ?? "");
+        const indented = reindentBlockToMatch(p.code.replace(/\n$/, ""), targetIndent);
+        const replacementLines = indented.split("\n");
+        nextLines.splice(p.startLine - 1, p.endLine - p.startLine + 1, ...replacementLines);
+        prevStart = p.startLine;
+    }
+    return `${nextLines.join("\n")}\n`;
+}
+function spliceFunctionIntoSketch(originalSource, snippet) {
+    if (snippet.includes("sketch!("))
+        return null;
+    const fnMatch = snippet.trimStart().match(/^(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+    if (!fnMatch)
+        return null;
+    const fnName = fnMatch[1];
+    const origLines = splitLinesForDiff(originalSource);
+    const fnLineRe = new RegExp(`^\\s*(?:pub\\s+)?fn\\s+${fnName}\\s*\\(`);
+    const startIdx = origLines.findIndex((l) => fnLineRe.test(l));
+    if (startIdx < 0)
+        return null;
+    // Locate matching closing brace of the function in originalSource.
+    let depth = 0;
+    let sawOpen = false;
+    let endIdx = -1;
+    for (let i = startIdx; i < origLines.length; i++) {
+        for (const ch of origLines[i]) {
+            if (ch === "{") {
+                depth += 1;
+                sawOpen = true;
+            }
+            else if (ch === "}") {
+                depth -= 1;
+                if (sawOpen && depth === 0) {
+                    endIdx = i;
+                    break;
+                }
+            }
+        }
+        if (endIdx !== -1)
+            break;
+    }
+    if (endIdx === -1)
+        return null;
+    const targetIndent = leadingSpaces(origLines[startIdx]);
+    const indented = reindentBlockToMatch(snippet.trimEnd(), targetIndent);
+    const nextLines = [
+        ...origLines.slice(0, startIdx),
+        ...indented.split("\n"),
+        ...origLines.slice(endIdx + 1),
+    ];
+    return `${nextLines.join("\n")}\n`;
+}
+function spliceStatementAtErrorLine(originalSource, snippet, errorLine) {
+    if (snippet.includes("sketch!(") ||
+        /^\s*(?:use\s|struct\s|enum\s|impl\s|(?:pub\s+)?fn\s)/m.test(snippet)) {
+        return null;
+    }
+    const snipLines = snippet.trimEnd().split("\n");
+    if (snipLines.length === 0 || snipLines.length > 6)
+        return null;
+    const origLines = splitLinesForDiff(originalSource);
+    if (errorLine < 1 || errorLine > origLines.length)
+        return null;
+    const targetIndent = leadingSpaces(origLines[errorLine - 1]);
+    const indented = reindentBlockToMatch(snippet.trimEnd(), targetIndent);
+    const nextLines = [
+        ...origLines.slice(0, errorLine - 1),
+        ...indented.split("\n"),
+        ...origLines.slice(errorLine),
+    ];
+    return `${nextLines.join("\n")}\n`;
+}
+/**
+ * Builds candidate full Rust sketch sources from a CODE-mode model response,
+ * supporting explicit `REPLACE start..end` blocks, complete sketch blocks,
+ * single-function splices, and single-line error-site splices.
+ */
+export function buildCodeFixCandidates(responseText, splice) {
+    const candidates = [];
+    const pushUnique = (src) => {
+        if (!src || !src.trim())
+            return;
+        if (!candidates.includes(src)) {
+            candidates.push(src);
+        }
+    };
+    if (splice?.originalSource) {
+        const patches = extractReplacePatches(responseText);
+        if (patches.length > 0) {
+            pushUnique(applyReplacePatches(splice.originalSource, patches));
+        }
+    }
     const blocks = extractRustCodeBlocks(responseText);
-    if (blocks.length === 0) {
+    for (const raw of blocks) {
+        const cleaned = stripLineNumberPrefixes(raw);
+        if (splice?.originalSource && !cleaned.includes("sketch!(")) {
+            pushUnique(spliceFunctionIntoSketch(splice.originalSource, cleaned));
+            if (splice.errorLine && splice.errorLine >= 1) {
+                pushUnique(spliceStatementAtErrorLine(splice.originalSource, cleaned, splice.errorLine));
+            }
+        }
+        pushUnique(cleaned);
+    }
+    // Fallback for small models that emit the fixed statement in inline backticks
+    // (e.g. "The fixed line is `circle(64.0, 64.0, 40.0);`.") without a triple fence.
+    if (candidates.length === 0 && splice?.originalSource && splice.errorLine && splice.errorLine >= 1) {
+        const inlineMatches = responseText.matchAll(/`([^`\n]+)`/g);
+        for (const m of inlineMatches) {
+            const stmt = m[1].trim();
+            if (stmt.endsWith(";") && stmt.includes("(")) {
+                pushUnique(spliceStatementAtErrorLine(splice.originalSource, stmt, splice.errorLine));
+            }
+        }
+    }
+    return candidates;
+}
+export async function verifyCodeFixWith(responseText, compileCheck, splice) {
+    const candidates = buildCodeFixCandidates(responseText, splice);
+    if (candidates.length === 0) {
         return { ok: false, reason: "No Rust code block was found in the response." };
     }
     let lastError = "Suggested code did not compile.";
-    for (const raw of blocks) {
-        const candidate = stripLineNumberPrefixes(raw);
+    for (const candidate of candidates) {
         const res = await compileCheck(candidate);
         if (res.ok) {
             const normalized = candidate.endsWith("\n") ? candidate : `${candidate}\n`;
@@ -540,12 +1726,30 @@ export async function loadWebLlmRuntime() {
     cachedWebLlmModule = mod;
     return cachedWebLlmModule;
 }
+function isContextOrMemoryInitError(err) {
+    const lower = String(err ?? "").toLowerCase();
+    return (lower.includes("devicelost") ||
+        lower.includes("device lost") ||
+        lower.includes("out of memory") ||
+        lower.includes("oom") ||
+        lower.includes("allocation") ||
+        lower.includes("createbuffer") ||
+        lower.includes("context_window_size") ||
+        lower.includes("windowsize"));
+}
 export class WebLlmCoachBackend {
     kind = "webllm";
     engine = null;
     loadedModelId = null;
+    loadedContextWindow = null;
     isModelLoaded(modelId) {
         return this.engine !== null && this.loadedModelId === modelId;
+    }
+    activeContextWindow(modelId) {
+        if (this.engine !== null && this.loadedModelId === modelId && this.loadedContextWindow !== null) {
+            return this.loadedContextWindow;
+        }
+        return resolveTargetContextWindow(findCoachModel(modelId));
     }
     async hasModelCached(modelId) {
         // Do NOT load WebLLM just to check cache before opt-in; only check if already loaded.
@@ -568,15 +1772,39 @@ export class WebLlmCoachBackend {
         }
         onProgress({ progress: 0.02, text: `Loading WebLLM ${WEBLLM_VERSION}...` });
         const webllm = await loadWebLlmRuntime();
-        this.engine = await webllm.CreateMLCEngine(modelId, {
+        const model = findCoachModel(modelId);
+        const targetContextWindow = resolveTargetContextWindow(model);
+        const engineOpts = {
             initProgressCallback: (report) => {
                 onProgress({
                     progress: Number.isFinite(report.progress) ? report.progress : 0,
                     text: report.text || "Downloading model weights...",
                 });
             },
-        });
-        this.loadedModelId = modelId;
+        };
+        try {
+            this.engine = await webllm.CreateMLCEngine(modelId, engineOpts, {
+                context_window_size: targetContextWindow,
+            });
+            this.loadedModelId = modelId;
+            this.loadedContextWindow = targetContextWindow;
+        }
+        catch (err) {
+            if (targetContextWindow > model.fallbackContextWindow &&
+                isContextOrMemoryInitError(err)) {
+                onProgress({
+                    progress: 0.1,
+                    text: `Retrying with ${model.fallbackContextWindow} context window...`,
+                });
+                this.engine = await webllm.CreateMLCEngine(modelId, engineOpts, {
+                    context_window_size: model.fallbackContextWindow,
+                });
+                this.loadedModelId = modelId;
+                this.loadedContextWindow = model.fallbackContextWindow;
+                return;
+            }
+            throw err;
+        }
     }
     async streamChat(opts) {
         if (!this.engine || this.loadedModelId !== opts.modelId) {
@@ -622,6 +1850,7 @@ export class WebLlmCoachBackend {
             }
             this.engine = null;
             this.loadedModelId = null;
+            this.loadedContextWindow = null;
         }
     }
     async removeModel(modelId) {
@@ -659,11 +1888,16 @@ export class FakeCoachBackend {
     kind = "fake";
     loadedModel = null;
     responder;
-    constructor(responder) {
+    contextWindowOverride;
+    constructor(responder, contextWindowOverride) {
         this.responder = responder;
+        this.contextWindowOverride = contextWindowOverride;
     }
     isModelLoaded(modelId) {
         return this.loadedModel === modelId;
+    }
+    activeContextWindow(modelId) {
+        return this.contextWindowOverride ?? findCoachModel(modelId).contextWindow;
     }
     async hasModelCached(_modelId) {
         return false;

@@ -127,6 +127,7 @@ pub struct LlamaSidecar {
     child: Option<Child>,
     pid: u32,
     port: u16,
+    context_size: u32,
     model_alias: String,
     used_gpu: bool,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
@@ -142,6 +143,10 @@ impl LlamaSidecar {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    pub fn context_size(&self) -> u32 {
+        self.context_size
     }
 
     pub fn pid(&self) -> u32 {
@@ -344,6 +349,7 @@ fn spawn_and_wait_health(
         child: Some(child),
         pid,
         port,
+        context_size: config.context_size,
         model_alias: config.model_alias.clone(),
         used_gpu: use_gpu,
         stderr_tail,
