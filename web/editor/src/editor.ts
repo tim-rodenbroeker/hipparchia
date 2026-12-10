@@ -37,12 +37,18 @@ import {
   mdBlockKey,
   parseAiPolicy,
   parseCoachMarkdown,
+  parseTrustedRemoteHosts,
+  RemoteCoachBackend,
+  remoteHostNoticeMessage,
   renderMdBlockToHtml,
+  serializeTrustedRemoteHosts,
   splitThinkingOutput,
   verifyCodeFixWith,
   WebLlmCoachBackend,
   type AiPolicy,
+  type CfAccessCredentials,
   type CoachBackend,
+  type CoachEngineKind,
   type CoachErrorDisplay,
   type CoachHistoryTurn,
   type CoachMode,
@@ -280,20 +286,26 @@ const docPopupCategoryEl = document.getElementById("doc-popup-category") as HTML
 const docPopupSigEl = document.getElementById("doc-popup-sig") as HTMLElement;
 const docPopupBodyEl = document.getElementById("doc-popup-body") as HTMLElement;
 
-// Local AI Coach panel & opt-in modal
+// AI Coach panel & opt-in modal
 const coachModeHintBtn = document.getElementById("coach-mode-hint") as HTMLButtonElement;
 const coachModeExplainBtn = document.getElementById("coach-mode-explain") as HTMLButtonElement;
 const coachModeCodeBtn = document.getElementById("coach-mode-code") as HTMLButtonElement;
 const btnCoachModel = document.getElementById("btn-coach-model") as HTMLButtonElement;
 const btnCoachClose = document.getElementById("btn-coach-close") as HTMLButtonElement;
 const coachModelLabelEl = document.getElementById("coach-model-label") as HTMLElement;
+const coachRemoteModelBarSelect = document.getElementById("coach-remote-model-bar-select") as HTMLSelectElement;
 const coachStatusLabelEl = document.getElementById("coach-status-label") as HTMLElement;
+const btnCoachRefresh = document.getElementById("btn-coach-refresh") as HTMLButtonElement;
 const btnCoachClear = document.getElementById("btn-coach-clear") as HTMLButtonElement;
 const btnCoachRemove = document.getElementById("btn-coach-remove") as HTMLButtonElement;
 const coachProgressWrap = document.getElementById("coach-progress-wrap") as HTMLElement;
 const coachProgressText = document.getElementById("coach-progress-text") as HTMLElement;
 const coachProgressFill = document.getElementById("coach-progress-fill") as HTMLElement;
 const coachBodyEl = document.getElementById("coach-body") as HTMLElement;
+const coachRemoteConfirmBanner = document.getElementById("coach-remote-confirm-banner") as HTMLElement;
+const coachRemoteConfirmBannerText = document.getElementById("coach-remote-confirm-banner-text") as HTMLElement;
+const btnCoachBannerConfirm = document.getElementById("btn-coach-banner-confirm") as HTMLButtonElement;
+const btnCoachBannerCancel = document.getElementById("btn-coach-banner-cancel") as HTMLButtonElement;
 const coachErrorBoxEl = document.getElementById("coach-error-box") as HTMLElement;
 const coachIntroEl = document.getElementById("coach-intro") as HTMLElement;
 const coachThreadEl = document.getElementById("coach-thread") as HTMLElement;
@@ -304,9 +316,24 @@ const btnCoachStop = document.getElementById("btn-coach-stop") as HTMLButtonElem
 
 const coachOptInBackdrop = document.getElementById("coach-optin-backdrop") as HTMLElement;
 const btnCoachOptInClose = document.getElementById("btn-coach-optin-close") as HTMLButtonElement;
+const btnCoachEngineWebLlm = document.getElementById("btn-coach-engine-webllm") as HTMLButtonElement;
+const btnCoachEngineRemote = document.getElementById("btn-coach-engine-remote") as HTMLButtonElement;
+const coachOptInWebLlmSection = document.getElementById("coach-optin-webllm-section") as HTMLElement;
+const coachWebGpuUnavailableEl = document.getElementById("coach-webgpu-unavailable") as HTMLElement;
 const coachModelListEl = document.getElementById("coach-model-list") as HTMLElement;
 const coachStorageInfoEl = document.getElementById("coach-storage-info") as HTMLElement;
 const coachStorageWarnEl = document.getElementById("coach-storage-warn") as HTMLElement;
+const coachOptInRemoteSection = document.getElementById("coach-optin-remote-section") as HTMLElement;
+const coachRemoteUrlInput = document.getElementById("coach-remote-url") as HTMLInputElement;
+const btnCoachRemoteLoadModels = document.getElementById("btn-coach-remote-load-models") as HTMLButtonElement;
+const coachRemoteModelSelect = document.getElementById("coach-remote-model-select") as HTMLSelectElement;
+const coachRemoteModelInput = document.getElementById("coach-remote-model-input") as HTMLInputElement;
+const coachRemoteCfDetails = document.getElementById("coach-remote-cf-details") as HTMLDetailsElement;
+const coachCfClientIdInput = document.getElementById("coach-cf-client-id") as HTMLInputElement;
+const coachCfClientSecretInput = document.getElementById("coach-cf-client-secret") as HTMLInputElement;
+const coachRemoteConfirmBox = document.getElementById("coach-remote-confirm-box") as HTMLElement;
+const coachRemoteConfirmText = document.getElementById("coach-remote-confirm-text") as HTMLElement;
+const coachRemoteErrorEl = document.getElementById("coach-remote-error") as HTMLElement;
 const btnCoachOptInCancel = document.getElementById("btn-coach-optin-cancel") as HTMLButtonElement;
 const btnCoachOptInRemove = document.getElementById("btn-coach-optin-remove") as HTMLButtonElement;
 const btnCoachOptInEnable = document.getElementById("btn-coach-optin-enable") as HTMLButtonElement;
@@ -414,13 +441,32 @@ const COACH_STREAM_RENDER_INTERVAL_MS = 45;
 
 let aiPolicy: AiPolicy = "allowed";
 let webGpuAvailable = false;
-let coachBackend: CoachBackend = new WebLlmCoachBackend();
+const webLlmCoachBackend = new WebLlmCoachBackend();
+const remoteCoachBackend = new RemoteCoachBackend();
+let coachFakeBackend: FakeCoachBackend | null = null;
+let coachEngine: CoachEngineKind = "webllm";
+let coachDraftEngine: CoachEngineKind = "webllm";
 let coachOptedIn = false;
 let coachOpen = false;
 let coachOptInOpen = false;
 let coachMode: CoachMode = "hint";
 let coachSelectedModelId = defaultCoachModel().id;
 let coachDraftModelId = coachSelectedModelId;
+let coachRemoteEndpoint = "";
+let coachRemoteModel = "";
+let coachRemoteAvailableModels: string[] = [];
+let coachRemoteLoadingModels = false;
+let coachTrustedHosts = new Set<string>();
+let coachCfAccessHost = "";
+let coachCfAccessClientId = "";
+let coachCfAccessClientSecret = "";
+let coachPendingModalConfirm: {
+  hostKey: string;
+  baseUrl: string;
+  intent: "enable" | "load_models";
+} | null = null;
+let coachModalRemoteError: CoachErrorDisplay | null = null;
+let coachPendingBannerConfirm: { hostKey: string; baseUrl: string } | null = null;
 let coachLoadingModel = false;
 let coachStreaming = false;
 let coachVerifying = false;
@@ -732,13 +778,68 @@ function updateTopBarButtons(): void {
 }
 
 // ---------------------------------------------------------------------------
-// Local AI Coach (opt-in WebLLM over WebGPU, lazy-loaded only on opt-in)
+// AI Coach (opt-in WebLLM over WebGPU OR remote OpenAI-compatible server)
 // ---------------------------------------------------------------------------
 
+function activeCoachBackend(): CoachBackend {
+  if (coachFakeBackend) return coachFakeBackend;
+  return coachEngine === "remote" ? remoteCoachBackend : webLlmCoachBackend;
+}
+
+function activeCoachModelId(): string {
+  if (coachFakeBackend || coachEngine === "webllm") {
+    return coachSelectedModelId;
+  }
+  return coachRemoteModel;
+}
+
 function isCoachAvailable(): boolean {
-  if (aiPolicy === "off") return false;
-  if (coachBackend.kind === "fake") return true;
-  return webGpuAvailable;
+  return aiPolicy !== "off";
+}
+
+function syncRemoteBackendConfig(): void {
+  remoteCoachBackend.setEndpoint(coachRemoteEndpoint);
+  remoteCoachBackend.setTrustedHosts(coachTrustedHosts);
+  if (coachCfAccessHost && coachCfAccessClientId && coachCfAccessClientSecret) {
+    const creds: CfAccessCredentials = {
+      hostKey: coachCfAccessHost,
+      clientId: coachCfAccessClientId,
+      clientSecret: coachCfAccessClientSecret,
+    };
+    remoteCoachBackend.setCfAccess(creds);
+  } else {
+    remoteCoachBackend.setCfAccess(null);
+  }
+}
+
+function saveCfAccessForHost(hostKey: string, clientId: string, clientSecret: string): void {
+  const idClean = clientId.trim();
+  const secretClean = clientSecret.trim();
+  const hostClean = hostKey.trim().toLowerCase();
+  if (hostClean && idClean && secretClean) {
+    coachCfAccessHost = hostClean;
+    coachCfAccessClientId = idClean;
+    coachCfAccessClientSecret = secretClean;
+    storageSet("coachCfAccessHost", hostClean);
+    storageSet("coachCfAccessClientId", idClean);
+    storageSet("coachCfAccessClientSecret", secretClean);
+  } else {
+    coachCfAccessHost = "";
+    coachCfAccessClientId = "";
+    coachCfAccessClientSecret = "";
+    storageRemove("coachCfAccessHost");
+    storageRemove("coachCfAccessClientId");
+    storageRemove("coachCfAccessClientSecret");
+  }
+  syncRemoteBackendConfig();
+}
+
+function trustRemoteHost(hostKey: string): void {
+  const clean = hostKey.trim().toLowerCase();
+  if (!clean) return;
+  coachTrustedHosts.add(clean);
+  remoteCoachBackend.trustHost(clean);
+  storageSet("coachTrustedHosts", serializeTrustedRemoteHosts(coachTrustedHosts));
 }
 
 function currentCoachSketchKey(): string {
@@ -770,7 +871,7 @@ function cancelActiveCoachRequest(): void {
     coachAbortController.abort();
     coachAbortController = null;
   }
-  coachBackend.interrupt();
+  activeCoachBackend().interrupt();
   if (coachActiveStreamingTurn) {
     const t = coachActiveStreamingTurn;
     t.streaming = false;
@@ -838,82 +939,167 @@ function setCoachOptInOpen(open: boolean): void {
   coachOptInOpen = open && isCoachAvailable();
   coachOptInBackdrop.hidden = !coachOptInOpen;
   if (coachOptInOpen) {
+    coachDraftEngine = coachOptedIn
+      ? coachEngine
+      : webGpuAvailable
+        ? "webllm"
+        : "remote";
     coachDraftModelId = coachSelectedModelId;
+    coachPendingModalConfirm = null;
+    coachModalRemoteError = null;
+    coachRemoteUrlInput.value = coachRemoteEndpoint;
+    coachRemoteModelInput.value = coachRemoteModel;
+    coachCfClientIdInput.value = coachCfAccessClientId;
+    coachCfClientSecretInput.value = coachCfAccessClientSecret;
+    coachRemoteCfDetails.open = Boolean(coachCfAccessClientId || coachCfAccessClientSecret);
+    if (window.location.protocol === "http:") {
+      coachRemoteUrlInput.placeholder = "http://127.0.0.1:11434/v1";
+    } else {
+      coachRemoteUrlInput.placeholder = "https://ollama.example.com/v1";
+    }
     renderCoachOptInDialog();
-    void updateCoachStorageEstimate();
+    if (coachDraftEngine === "webllm") {
+      void updateCoachStorageEstimate();
+    }
+  }
+}
+
+function populateModalRemoteModelSelect(models: string[]): void {
+  coachRemoteModelSelect.replaceChildren();
+  coachRemoteModelSelect.hidden = models.length === 0;
+  if (models.length === 0) return;
+  for (const id of models) {
+    const opt = document.createElement("option");
+    opt.value = id;
+    opt.textContent = id;
+    coachRemoteModelSelect.appendChild(opt);
+  }
+  const current = coachRemoteModelInput.value.trim();
+  if (current && models.includes(current)) {
+    coachRemoteModelSelect.value = current;
+  } else {
+    coachRemoteModelSelect.value = models[0];
+    if (!current) {
+      coachRemoteModelInput.value = models[0];
+    }
   }
 }
 
 function renderCoachOptInDialog(): void {
-  const frag = document.createDocumentFragment();
-  const lowRam =
-    typeof navigator !== "undefined" &&
-    typeof (navigator as Navigator & { deviceMemory?: number }).deviceMemory === "number" &&
-    ((navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 16) <= 8;
+  const isRemote = coachDraftEngine === "remote";
+  btnCoachEngineWebLlm.textContent = !isRemote
+    ? "[In-browser (WebGPU)*]"
+    : "[In-browser (WebGPU)]";
+  btnCoachEngineRemote.textContent = isRemote
+    ? "[Remote server (OpenAI-compatible)*]"
+    : "[Remote server (OpenAI-compatible)]";
+  btnCoachEngineWebLlm.classList.toggle("muted-btn", isRemote);
+  btnCoachEngineRemote.classList.toggle("muted-btn", !isRemote);
 
-  const dialogModels = [...COACH_WEB_MODELS];
-  const currentSelected = findCoachModel(coachSelectedModelId);
-  if (
-    coachOptedIn &&
-    currentSelected.retired &&
-    !dialogModels.some((m) => m.id === currentSelected.id)
-  ) {
-    dialogModels.push(currentSelected);
-  }
+  coachOptInWebLlmSection.hidden = isRemote;
+  coachOptInRemoteSection.hidden = !isRemote;
 
-  for (const m of dialogModels) {
-    const label = document.createElement("label");
-    label.className =
-      m.id === coachDraftModelId ? "coach-model-option is-selected" : "coach-model-option";
+  if (!isRemote) {
+    coachWebGpuUnavailableEl.hidden = webGpuAvailable || coachFakeBackend !== null;
+    const frag = document.createDocumentFragment();
+    const lowRam =
+      typeof navigator !== "undefined" &&
+      typeof (navigator as Navigator & { deviceMemory?: number }).deviceMemory === "number" &&
+      ((navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 16) <= 8;
 
-    const radio = document.createElement("input");
-    radio.type = "radio";
-    radio.name = "coach-model";
-    radio.value = m.id;
-    radio.checked = m.id === coachDraftModelId;
-    radio.addEventListener("change", () => {
-      coachDraftModelId = m.id;
-      renderCoachOptInDialog();
-      void updateCoachStorageEstimate();
-    });
-
-    const main = document.createElement("div");
-    main.className = "coach-model-option-main";
-
-    const title = document.createElement("div");
-    const tag = m.note ? ` [${m.note}]` : "";
-    const lowRamTip = lowRam && m.note === "lighter" ? " (recommended for <=8 GB RAM)" : "";
-    title.textContent = `${m.label}${tag}${lowRamTip}`;
-
-    const meta = document.createElement("div");
-    meta.className = "small muted";
-    const ctxLabel = `${Math.round(m.contextWindow / 1024)}K ctx`;
-    meta.textContent = m.retired
-      ? `Installed earlier (no longer offered) | ${ctxLabel} | ${m.license}`
-      : `Download: ~${formatSizeMB(m.downloadMB)} | VRAM: ~${formatSizeMB(m.vramMB)} | ${ctxLabel} | ${m.recommendedRamGB}+ GB RAM | ${m.license}`;
-
-    main.append(title, meta);
-    label.append(radio, main);
-    if (m.retired) {
-      const removeBtn = document.createElement("button");
-      removeBtn.type = "button";
-      removeBtn.className = "btn btn-sm";
-      removeBtn.textContent = "[REMOVE]";
-      removeBtn.addEventListener("click", (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        void removeCoachModel();
-      });
-      label.append(removeBtn);
+    const dialogModels = [...COACH_WEB_MODELS];
+    const currentSelected = findCoachModel(coachSelectedModelId);
+    if (
+      coachOptedIn &&
+      currentSelected.retired &&
+      !dialogModels.some((m) => m.id === currentSelected.id)
+    ) {
+      dialogModels.push(currentSelected);
     }
-    frag.appendChild(label);
-  }
-  coachModelListEl.replaceChildren(frag);
 
-  btnCoachOptInRemove.hidden = !coachOptedIn;
-  btnCoachOptInEnable.textContent = coachBackend.isModelLoaded(coachDraftModelId)
-    ? "[ENABLE]"
-    : "[DOWNLOAD & ENABLE]";
+    for (const m of dialogModels) {
+      const label = document.createElement("label");
+      label.className =
+        m.id === coachDraftModelId ? "coach-model-option is-selected" : "coach-model-option";
+
+      const radio = document.createElement("input");
+      radio.type = "radio";
+      radio.name = "coach-model";
+      radio.value = m.id;
+      radio.checked = m.id === coachDraftModelId;
+      radio.addEventListener("change", () => {
+        coachDraftModelId = m.id;
+        renderCoachOptInDialog();
+        void updateCoachStorageEstimate();
+      });
+
+      const main = document.createElement("div");
+      main.className = "coach-model-option-main";
+
+      const title = document.createElement("div");
+      const tag = m.note ? ` [${m.note}]` : "";
+      const lowRamTip = lowRam && m.note === "lighter" ? " (recommended for <=8 GB RAM)" : "";
+      title.textContent = `${m.label}${tag}${lowRamTip}`;
+
+      const meta = document.createElement("div");
+      meta.className = "small muted";
+      const ctxLabel = `${Math.round(m.contextWindow / 1024)}K ctx`;
+      meta.textContent = m.retired
+        ? `Installed earlier (no longer offered) | ${ctxLabel} | ${m.license}`
+        : `Download: ~${formatSizeMB(m.downloadMB)} | VRAM: ~${formatSizeMB(m.vramMB)} | ${ctxLabel} | ${m.recommendedRamGB}+ GB RAM | ${m.license}`;
+
+      main.append(title, meta);
+      label.append(radio, main);
+      if (m.retired) {
+        const removeBtn = document.createElement("button");
+        removeBtn.type = "button";
+        removeBtn.className = "btn btn-sm";
+        removeBtn.textContent = "[REMOVE]";
+        removeBtn.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          void removeCoachModel();
+        });
+        label.append(removeBtn);
+      }
+      frag.appendChild(label);
+    }
+    coachModelListEl.replaceChildren(frag);
+
+    const canUseWebGpu = webGpuAvailable || coachFakeBackend !== null;
+    btnCoachOptInEnable.disabled = !canUseWebGpu;
+    btnCoachOptInRemove.hidden = !(coachOptedIn && coachEngine === "webllm");
+    btnCoachOptInEnable.textContent = (coachFakeBackend ?? webLlmCoachBackend).isModelLoaded(
+      coachDraftModelId,
+    )
+      ? "[ENABLE]"
+      : "[DOWNLOAD & ENABLE]";
+    return;
+  }
+
+  // Remote server section
+  populateModalRemoteModelSelect(coachRemoteAvailableModels);
+  btnCoachRemoteLoadModels.disabled = coachRemoteLoadingModels;
+  btnCoachRemoteLoadModels.textContent = coachRemoteLoadingModels
+    ? "[LOADING...]"
+    : coachPendingModalConfirm?.intent === "load_models"
+      ? "[CONFIRM & LOAD]"
+      : "[LOAD MODELS]";
+
+  if (coachPendingModalConfirm) {
+    coachRemoteConfirmBox.hidden = false;
+    coachRemoteConfirmText.textContent = remoteHostNoticeMessage(coachPendingModalConfirm.hostKey);
+  } else {
+    coachRemoteConfirmBox.hidden = true;
+    coachRemoteConfirmText.textContent = "";
+  }
+  renderErrorBoxInto(coachRemoteErrorEl, coachModalRemoteError);
+
+  btnCoachOptInRemove.hidden = true;
+  btnCoachOptInEnable.disabled = coachRemoteLoadingModels;
+  btnCoachOptInEnable.textContent = coachPendingModalConfirm
+    ? "[CONFIRM & ENABLE]"
+    : "[CONNECT & ENABLE]";
 }
 
 async function updateCoachStorageEstimate(): Promise<void> {
@@ -928,12 +1114,177 @@ async function updateCoachStorageEstimate(): Promise<void> {
   }
 }
 
+async function loadModalRemoteModels(): Promise<void> {
+  if (!isCoachAvailable()) return;
+  const rawUrl = coachRemoteUrlInput.value.trim();
+  const validated = remoteCoachBackend.validateEndpoint(rawUrl);
+  if (!validated.ok) {
+    coachPendingModalConfirm = null;
+    coachModalRemoteError = formatCoachError(new Error(validated.error));
+    renderCoachOptInDialog();
+    return;
+  }
+  if (!coachTrustedHosts.has(validated.hostKey)) {
+    if (
+      coachPendingModalConfirm &&
+      coachPendingModalConfirm.hostKey === validated.hostKey &&
+      coachPendingModalConfirm.intent === "load_models"
+    ) {
+      trustRemoteHost(validated.hostKey);
+      coachPendingModalConfirm = null;
+    } else {
+      coachModalRemoteError = null;
+      coachPendingModalConfirm = {
+        hostKey: validated.hostKey,
+        baseUrl: validated.baseUrl,
+        intent: "load_models",
+      };
+      renderCoachOptInDialog();
+      return;
+    }
+  }
+
+  coachModalRemoteError = null;
+  coachRemoteLoadingModels = true;
+  renderCoachOptInDialog();
+
+  try {
+    remoteCoachBackend.setEndpoint(validated.baseUrl);
+    remoteCoachBackend.setTrustedHosts(coachTrustedHosts);
+    const id = coachCfClientIdInput.value.trim();
+    const sec = coachCfClientSecretInput.value.trim();
+    remoteCoachBackend.setCfAccess(
+      id && sec ? { hostKey: validated.hostKey, clientId: id, clientSecret: sec } : null,
+    );
+    const res = await remoteCoachBackend.fetchModels(validated.baseUrl);
+    coachRemoteAvailableModels = res.models;
+    if (res.models.length > 0 && !coachRemoteModelInput.value.trim()) {
+      coachRemoteModelInput.value = res.models[0];
+    }
+    coachRemoteUrlInput.value = validated.baseUrl;
+  } catch (err) {
+    coachRemoteAvailableModels = [];
+    coachModalRemoteError = formatCoachError(err);
+  } finally {
+    coachRemoteLoadingModels = false;
+    renderCoachOptInDialog();
+  }
+}
+
+async function refreshRemoteCoachModels(): Promise<void> {
+  if (!isCoachAvailable() || !coachOpen || coachEngine !== "remote" || coachFakeBackend) {
+    return;
+  }
+  const validated = remoteCoachBackend.validateEndpoint(coachRemoteEndpoint);
+  if (!validated.ok) {
+    coachGlobalError = formatCoachError(new Error(validated.error));
+    renderCoachPane();
+    return;
+  }
+  if (!coachTrustedHosts.has(validated.hostKey)) {
+    coachPendingBannerConfirm = { hostKey: validated.hostKey, baseUrl: validated.baseUrl };
+    coachGlobalError = null;
+    renderCoachPane();
+    return;
+  }
+
+  coachPendingBannerConfirm = null;
+  coachRemoteEndpoint = validated.baseUrl;
+  syncRemoteBackendConfig();
+  coachRemoteLoadingModels = true;
+  coachGlobalError = null;
+  renderCoachPane();
+
+  try {
+    const res = await remoteCoachBackend.fetchModels(validated.baseUrl);
+    coachRemoteAvailableModels = res.models;
+    if (res.models.length > 0 && (!coachRemoteModel.trim() || !res.models.includes(coachRemoteModel))) {
+      if (!coachRemoteModel.trim()) {
+        coachRemoteModel = res.models[0];
+        storageSet("coachRemoteModel", coachRemoteModel);
+      }
+    }
+  } catch (err) {
+    coachRemoteAvailableModels = [];
+    coachGlobalError = formatCoachError(err);
+  } finally {
+    coachRemoteLoadingModels = false;
+    renderCoachPane();
+  }
+}
+
 async function confirmCoachOptIn(): Promise<void> {
   if (!isCoachAvailable()) return;
+
+  if (coachDraftEngine === "remote") {
+    const rawUrl = coachRemoteUrlInput.value.trim();
+    const validated = remoteCoachBackend.validateEndpoint(rawUrl);
+    if (!validated.ok) {
+      coachPendingModalConfirm = null;
+      coachModalRemoteError = formatCoachError(new Error(validated.error));
+      renderCoachOptInDialog();
+      return;
+    }
+
+    if (!coachTrustedHosts.has(validated.hostKey)) {
+      if (coachPendingModalConfirm && coachPendingModalConfirm.hostKey === validated.hostKey) {
+        trustRemoteHost(validated.hostKey);
+        coachPendingModalConfirm = null;
+      } else {
+        coachModalRemoteError = null;
+        coachPendingModalConfirm = {
+          hostKey: validated.hostKey,
+          baseUrl: validated.baseUrl,
+          intent: "enable",
+        };
+        renderCoachOptInDialog();
+        return;
+      }
+    }
+
+    cancelActiveCoachRequest();
+    if (coachEngine === "webllm") {
+      void webLlmCoachBackend.unload();
+    }
+    coachEngine = "remote";
+    coachRemoteEndpoint = validated.baseUrl;
+    coachRemoteModel =
+      coachRemoteModelInput.value.trim() || coachRemoteAvailableModels[0] || "";
+    coachOptedIn = true;
+    coachPendingBannerConfirm = null;
+    coachModalRemoteError = null;
+    coachGlobalError = null;
+
+    saveCfAccessForHost(
+      validated.hostKey,
+      coachCfClientIdInput.value,
+      coachCfClientSecretInput.value,
+    );
+    storageSet("coachOptedIn", "true");
+    storageSet("coachEngine", "remote");
+    storageSet("coachRemoteEndpoint", coachRemoteEndpoint);
+    if (coachRemoteModel) {
+      storageSet("coachRemoteModel", coachRemoteModel);
+    } else {
+      storageRemove("coachRemoteModel");
+    }
+
+    setCoachOptInOpen(false);
+    setCoachOpen(true);
+    await refreshRemoteCoachModels();
+    return;
+  }
+
+  // In-browser WebGPU (WebLLM) engine
+  if (!webGpuAvailable && !coachFakeBackend) return;
+  cancelActiveCoachRequest();
+  coachEngine = "webllm";
   const model = findCoachModel(coachDraftModelId);
   coachSelectedModelId = model.id;
   coachOptedIn = true;
+  coachPendingBannerConfirm = null;
   storageSet("coachOptedIn", "true");
+  storageSet("coachEngine", "webllm");
   storageSet("coachModel", model.id);
   setCoachOptInOpen(false);
   setCoachOpen(true);
@@ -942,8 +1293,38 @@ async function confirmCoachOptIn(): Promise<void> {
 
 async function ensureCoachModelLoaded(): Promise<boolean> {
   if (!isCoachAvailable()) return false;
-  const model = findCoachModel(coachSelectedModelId);
-  if (coachBackend.isModelLoaded(model.id)) {
+  const backend = activeCoachBackend();
+  const modelId = activeCoachModelId();
+
+  if (backend.kind === "remote") {
+    const validated = remoteCoachBackend.validateEndpoint(coachRemoteEndpoint);
+    if (!validated.ok) {
+      coachGlobalError = formatCoachError(new Error(validated.error));
+      renderCoachPane();
+      return false;
+    }
+    if (!coachTrustedHosts.has(validated.hostKey)) {
+      coachPendingBannerConfirm = { hostKey: validated.hostKey, baseUrl: validated.baseUrl };
+      coachGlobalError = null;
+      renderCoachPane();
+      return false;
+    }
+    syncRemoteBackendConfig();
+    if (!modelId.trim()) {
+      await refreshRemoteCoachModels();
+      if (!coachRemoteModel.trim()) {
+        coachGlobalError = formatCoachError(
+          new Error("No model selected. Pick a model from your remote server first."),
+        );
+        renderCoachPane();
+        return false;
+      }
+    }
+    return true;
+  }
+
+  const model = findCoachModel(modelId);
+  if (backend.isModelLoaded(model.id)) {
     return true;
   }
   coachLoadingModel = true;
@@ -954,7 +1335,7 @@ async function ensureCoachModelLoaded(): Promise<boolean> {
   renderCoachPane();
 
   try {
-    await coachBackend.loadModel(model.id, (p) => {
+    await backend.loadModel(model.id, (p) => {
       const pct = Math.max(0, Math.min(100, Math.round(p.progress * 100)));
       coachProgressText.textContent = p.text || `Downloading ${model.label}... ${pct}%`;
       coachProgressFill.style.width = `${Math.max(2, pct)}%`;
@@ -993,7 +1374,7 @@ async function removeCoachModel(): Promise<void> {
   const modelId = coachSelectedModelId;
   coachLoadingModel = false;
   coachProgressWrap.hidden = true;
-  await coachBackend.removeModel(modelId);
+  await activeCoachBackend().removeModel(modelId);
   const removed = findCoachModel(modelId);
   if (removed.retired) {
     coachSelectedModelId = defaultCoachModel().id;
@@ -1017,7 +1398,21 @@ function toggleCoachButton(): void {
     setCoachOpen(false);
     return;
   }
-  if (!coachOptedIn || !coachBackend.isModelLoaded(coachSelectedModelId)) {
+  if (!coachOptedIn) {
+    setCoachOptInOpen(true);
+    return;
+  }
+  if (coachEngine === "remote" && !coachFakeBackend) {
+    const validated = remoteCoachBackend.validateEndpoint(coachRemoteEndpoint);
+    if (!validated.ok) {
+      setCoachOptInOpen(true);
+      return;
+    }
+    setCoachOpen(true);
+    void refreshRemoteCoachModels();
+    return;
+  }
+  if (!activeCoachBackend().isModelLoaded(coachSelectedModelId)) {
     setCoachOptInOpen(true);
     return;
   }
@@ -1149,6 +1544,23 @@ async function runCoachRequest(
   const abort = new AbortController();
   coachAbortController = abort;
 
+  const backend = activeCoachBackend();
+  const modelIdAtStart = activeCoachModelId();
+  if (backend.kind === "remote") {
+    const validated = remoteCoachBackend.validateEndpoint(coachRemoteEndpoint);
+    if (!validated.ok) {
+      coachGlobalError = formatCoachError(new Error(validated.error));
+      renderCoachPane();
+      return;
+    }
+    if (!coachTrustedHosts.has(validated.hostKey)) {
+      coachPendingBannerConfirm = { hostKey: validated.hostKey, baseUrl: validated.baseUrl };
+      coachGlobalError = null;
+      renderCoachPane();
+      return;
+    }
+  }
+
   const sketchAtRequest = codeEl.value;
   const basePromptCtx: CoachPromptContext = {
     mode,
@@ -1156,7 +1568,7 @@ async function runCoachRequest(
     sketchSource: sketchAtRequest,
     diagnostics: [...currentDiagnostics],
     focusedDiagnostic,
-    contextWindow: coachBackend.activeContextWindow(coachSelectedModelId),
+    contextWindow: backend.activeContextWindow(modelIdAtStart),
     history: priorHistory,
   };
   let assembled = assembleCoachPrompt(basePromptCtx);
@@ -1198,8 +1610,9 @@ async function runCoachRequest(
     return;
   }
 
-  // Re-assemble if loading fell back to a smaller context window.
-  const activeCtx = coachBackend.activeContextWindow(coachSelectedModelId);
+  const modelId = activeCoachModelId();
+  // Re-assemble if loading fell back to a smaller context window or server reported one.
+  const activeCtx = backend.activeContextWindow(modelId);
   if (activeCtx !== assembled.contextWindow) {
     const updatedCtx: CoachPromptContext = { ...basePromptCtx, contextWindow: activeCtx };
     assembled = assembleCoachPrompt(updatedCtx);
@@ -1210,8 +1623,8 @@ async function runCoachRequest(
   renderCoachPane();
 
   try {
-    const full = await coachBackend.streamChat({
-      modelId: coachSelectedModelId,
+    const full = await backend.streamChat({
+      modelId,
       prompt: assembled,
       signal: abort.signal,
       onDelta: (chunk) => {
@@ -1219,7 +1632,7 @@ async function runCoachRequest(
         turn.rawResponse += chunk;
         scheduleCoachStreamRender();
       },
-      paceDecode: paceCoachDecodeForSketch,
+      paceDecode: backend.kind === "webllm" ? paceCoachDecodeForSketch : undefined,
     });
 
     if (mySeq !== coachRequestSeq || abort.signal.aborted) {
@@ -1603,10 +2016,46 @@ function updateCoachTurnDom(turn: CoachUiTurn): void {
 }
 
 function renderCoachPane(): void {
-  const model = findCoachModel(coachSelectedModelId);
-  coachModelLabelEl.textContent = model.retired
-    ? `${model.label} (no longer offered)`
-    : model.label;
+  const backend = activeCoachBackend();
+  const isRemote = backend.kind === "remote";
+
+  if (isRemote) {
+    if (coachRemoteAvailableModels.length > 0) {
+      coachModelLabelEl.hidden = true;
+      coachRemoteModelBarSelect.hidden = false;
+      const currentOptions = Array.from(coachRemoteModelBarSelect.options).map((o) => o.value);
+      const needsRebuild =
+        currentOptions.length !== coachRemoteAvailableModels.length ||
+        currentOptions.some((v, idx) => v !== coachRemoteAvailableModels[idx]);
+      if (needsRebuild) {
+        coachRemoteModelBarSelect.replaceChildren();
+        for (const m of coachRemoteAvailableModels) {
+          const opt = document.createElement("option");
+          opt.value = m;
+          opt.textContent = m;
+          coachRemoteModelBarSelect.appendChild(opt);
+        }
+      }
+      if (coachRemoteModel && coachRemoteAvailableModels.includes(coachRemoteModel)) {
+        coachRemoteModelBarSelect.value = coachRemoteModel;
+      }
+    } else {
+      coachModelLabelEl.hidden = false;
+      coachRemoteModelBarSelect.hidden = true;
+      coachModelLabelEl.textContent = coachRemoteModel || "(no model)";
+    }
+    btnCoachRefresh.hidden = false;
+    btnCoachRemove.hidden = true;
+  } else {
+    const model = findCoachModel(coachSelectedModelId);
+    coachModelLabelEl.hidden = false;
+    coachRemoteModelBarSelect.hidden = true;
+    coachModelLabelEl.textContent = model.retired
+      ? `${model.label} (no longer offered)`
+      : model.label;
+    btnCoachRefresh.hidden = true;
+    btnCoachRemove.hidden = false;
+  }
 
   coachModeHintBtn.textContent = coachMode === "hint" ? "[HINT*]" : "[HINT]";
   coachModeExplainBtn.textContent = coachMode === "explain" ? "[EXPLAIN*]" : "[EXPLAIN]";
@@ -1615,17 +2064,49 @@ function renderCoachPane(): void {
   coachModeExplainBtn.classList.toggle("muted-btn", coachMode !== "explain");
   coachModeCodeBtn.classList.toggle("muted-btn", coachMode !== "code");
 
-  coachStatusLabelEl.textContent = coachLoadingModel
-    ? "LOADING..."
-    : coachStreaming
-      ? "STREAMING..."
-      : coachVerifying
-        ? "VERIFYING..."
-        : coachBackend.isModelLoaded(model.id)
-          ? "READY"
-          : "LOCAL";
+  if (isRemote) {
+    coachStatusLabelEl.textContent = coachRemoteLoadingModels
+      ? "CONNECTING..."
+      : coachStreaming
+        ? "STREAMING..."
+        : coachVerifying
+          ? "VERIFYING..."
+          : coachPendingBannerConfirm
+            ? "CONFIRM"
+            : coachGlobalError
+              ? "OFFLINE"
+              : "REMOTE";
+  } else {
+    const model = findCoachModel(coachSelectedModelId);
+    coachStatusLabelEl.textContent = coachLoadingModel
+      ? "LOADING..."
+      : coachStreaming
+        ? "STREAMING..."
+        : coachVerifying
+          ? "VERIFYING..."
+          : backend.isModelLoaded(model.id)
+            ? "READY"
+            : "LOCAL";
+  }
+
+  if (isRemote && coachPendingBannerConfirm) {
+    coachRemoteConfirmBanner.hidden = false;
+    coachRemoteConfirmBannerText.textContent = remoteHostNoticeMessage(
+      coachPendingBannerConfirm.hostKey,
+    );
+  } else {
+    coachRemoteConfirmBanner.hidden = true;
+    coachRemoteConfirmBannerText.textContent = "";
+  }
 
   renderErrorBoxInto(coachErrorBoxEl, coachGlobalError);
+
+  const inputBlocked = isRemote && coachPendingBannerConfirm !== null;
+  coachInputEl.disabled = inputBlocked;
+  btnCoachAsk.disabled = inputBlocked;
+  coachInputEl.placeholder = inputBlocked
+    ? "Confirm remote server above first..."
+    : "Ask about your sketch...";
 
   const turns = getCoachTurns(coachActiveSketchKey);
   btnCoachClear.hidden = turns.length === 0;
@@ -3313,7 +3794,7 @@ function renderHelpOverlayContent(): void {
     ["Ctrl/Cmd+E / Alt+E", "[Global] Export GIF (download + 128 KB preview)"],
   ];
   if (aiPolicy !== "off") {
-    moduleShortcuts.push(["Ctrl/Cmd+K", "[Global] Toggle opt-in local AI Coach (WebGPU)"]);
+    moduleShortcuts.push(["Ctrl/Cmd+K", "[Global] Toggle opt-in AI Coach (WebGPU or remote server)"]);
   }
 
   const modules: Array<[string, string]> = [
@@ -3325,7 +3806,7 @@ function renderHelpOverlayContent(): void {
     ["compiler", "In-Browser rustc.wasm + WebGPU/CPU Runtime"],
   ];
   if (aiPolicy !== "off") {
-    modules.push(["coach", "Local AI Coach (opt-in WebLLM over WebGPU)"]);
+    modules.push(["coach", "AI Coach (opt-in WebLLM on WebGPU or remote OpenAI-compatible server)"]);
   }
 
   const pad = (s: string, w: number) => (s.length >= w ? `${s} ` : s.padEnd(w, " "));
@@ -4098,8 +4579,24 @@ function bindEvents(): void {
   });
   btnCoachModel.addEventListener("click", () => setCoachOptInOpen(true));
   btnCoachClose.addEventListener("click", () => setCoachOpen(false));
+  btnCoachRefresh.addEventListener("click", () => void refreshRemoteCoachModels());
   btnCoachClear.addEventListener("click", () => clearCurrentCoachHistory());
   btnCoachRemove.addEventListener("click", () => void removeCoachModel());
+  coachRemoteModelBarSelect.addEventListener("change", () => {
+    coachRemoteModel = coachRemoteModelBarSelect.value;
+    storageSet("coachRemoteModel", coachRemoteModel);
+    renderCoachPane();
+  });
+  btnCoachBannerConfirm.addEventListener("click", () => {
+    if (!coachPendingBannerConfirm) return;
+    trustRemoteHost(coachPendingBannerConfirm.hostKey);
+    coachPendingBannerConfirm = null;
+    void refreshRemoteCoachModels();
+  });
+  btnCoachBannerCancel.addEventListener("click", () => {
+    coachPendingBannerConfirm = null;
+    setCoachOpen(false);
+  });
   btnCoachStop.addEventListener("click", () => {
     cancelActiveCoachRequest();
     renderCoachPane();
@@ -4118,6 +4615,29 @@ function bindEvents(): void {
       void runCoachRequest(coachMode, "", currentCoachDiag());
     }
   });
+
+  btnCoachEngineWebLlm.addEventListener("click", () => {
+    coachDraftEngine = "webllm";
+    coachPendingModalConfirm = null;
+    coachModalRemoteError = null;
+    renderCoachOptInDialog();
+    void updateCoachStorageEstimate();
+  });
+  btnCoachEngineRemote.addEventListener("click", () => {
+    coachDraftEngine = "remote";
+    coachPendingModalConfirm = null;
+    coachModalRemoteError = null;
+    renderCoachOptInDialog();
+  });
+  coachRemoteUrlInput.addEventListener("input", () => {
+    coachPendingModalConfirm = null;
+    coachModalRemoteError = null;
+    renderCoachOptInDialog();
+  });
+  coachRemoteModelSelect.addEventListener("change", () => {
+    coachRemoteModelInput.value = coachRemoteModelSelect.value;
+  });
+  btnCoachRemoteLoadModels.addEventListener("click", () => void loadModalRemoteModels());
 
   btnCoachOptInClose.addEventListener("click", () => setCoachOptInOpen(false));
   btnCoachOptInCancel.addEventListener("click", () => setCoachOptInOpen(false));
@@ -4288,6 +4808,9 @@ declare global {
         aiPolicy: AiPolicy;
         webGpuAvailable: boolean;
         coachAvailable: boolean;
+        coachEngine: CoachEngineKind;
+        coachRemoteEndpoint: string;
+        coachRemoteTrustedHosts: string[];
         coachOpen: boolean;
         coachOptInOpen: boolean;
         coachMode: CoachMode;
@@ -4353,10 +4876,13 @@ window.__hipparchiaEditor = {
       aiPolicy,
       webGpuAvailable,
       coachAvailable: isCoachAvailable(),
+      coachEngine,
+      coachRemoteEndpoint,
+      coachRemoteTrustedHosts: Array.from(coachTrustedHosts).sort(),
       coachOpen,
       coachOptInOpen,
       coachMode,
-      coachModelId: coachSelectedModelId,
+      coachModelId: activeCoachModelId(),
       coachWebLlmLoaded: isWebLlmRuntimeLoaded(),
       coachStreaming,
       coachVerifying,
@@ -4379,7 +4905,7 @@ window.__hipparchiaEditor = {
     return { fileSize: res.fileSize, frames: res.frames, fps: res.fps };
   },
   installFakeCoach: (responder) => {
-    coachBackend = new FakeCoachBackend((opts) =>
+    coachFakeBackend = new FakeCoachBackend((opts) =>
       responder({
         mode: coachMode,
         prompt: opts.prompt.systemPrompt,
@@ -4407,9 +4933,21 @@ async function boot(): Promise<void> {
 
   aiPolicy = parseAiPolicy(window.location.search, storageGet("ai"));
   coachOptedIn = storageGet("coachOptedIn") === "true";
+  const savedEngine = storageGet("coachEngine");
+  if (savedEngine === "remote" || savedEngine === "webllm") {
+    coachEngine = savedEngine;
+    coachDraftEngine = savedEngine;
+  }
   const savedCoachModel = storageGet("coachModel");
   coachSelectedModelId = resolveInitialCoachModel(savedCoachModel, coachOptedIn).id;
   coachDraftModelId = coachSelectedModelId;
+  coachRemoteEndpoint = storageGet("coachRemoteEndpoint") ?? "";
+  coachRemoteModel = storageGet("coachRemoteModel") ?? "";
+  coachTrustedHosts = parseTrustedRemoteHosts(storageGet("coachTrustedHosts"));
+  coachCfAccessHost = storageGet("coachCfAccessHost") ?? "";
+  coachCfAccessClientId = storageGet("coachCfAccessClientId") ?? "";
+  coachCfAccessClientSecret = storageGet("coachCfAccessClientSecret") ?? "";
+  syncRemoteBackendConfig();
 
   loadUserSketches();
   renderHelpOverlayContent();

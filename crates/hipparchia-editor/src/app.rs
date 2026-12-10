@@ -2,10 +2,10 @@ use crate::autocomplete::{
     merge_diagnostics, AutocompletePlugin, AutocompleteState, LiveWgslChecker,
 };
 use crate::coach::{
-    assemble_prompt_with_budget, format_code_diff_summary,
+    assemble_prompt_with_budget, check_server_endpoint_access, format_code_diff_summary,
     resolve_coach_engine, spawn_coach_request, spawn_fetch_models, spawn_model_download,
-    spawn_start_sidecar, CoachEvent, CoachMode, CoachPromptContext, CodeVerifyResult,
-    DEFAULT_COACH_ENDPOINT, DEFAULT_COACH_MODEL,
+    spawn_start_sidecar, validate_server_endpoint, CoachEvent, CoachMode, CoachPromptContext,
+    CodeVerifyResult, EndpointAccessCheck, DEFAULT_COACH_ENDPOINT, DEFAULT_COACH_MODEL,
 };
 use crate::coach_format::{format_history_user_text, format_user_turn_label};
 use crate::coach_models::{
@@ -18,6 +18,7 @@ use crate::coach_sidecar::{
 };
 use crate::coach_ui::{
     show_coach_opt_in_dialog, show_coach_panel, CoachAction, CoachPaneState, CoachPlugin,
+    PendingRemoteConfirm,
 };
 use crate::code_editor::show_code_editor;
 use crate::compiler::{BuildEvent, BuildWorker, CompilerConfig};
@@ -375,10 +376,24 @@ impl EditorApp {
                 .ai_model
                 .clone()
                 .unwrap_or_else(|| DEFAULT_COACH_MODEL.to_string()),
+            trusted_remote_hosts: settings
+                .ai_trusted_hosts
+                .iter()
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty())
+                .collect(),
+            cf_access_host: settings.ai_cf_access_host.clone(),
+            cf_access_client_id: settings.ai_cf_access_client_id.clone().unwrap_or_default(),
+            cf_access_client_secret: settings
+                .ai_cf_access_client_secret
+                .clone()
+                .unwrap_or_default(),
             ..CoachPaneState::default()
         };
         coach.draft_endpoint = coach.endpoint.clone();
         coach.draft_model = coach.model.clone();
+        coach.draft_cf_access_client_id = coach.cf_access_client_id.clone();
+        coach.draft_cf_access_client_secret = coach.cf_access_client_secret.clone();
         coach.refresh_downloaded_models();
 
         let mut plugins = PluginRegistry::default();
@@ -987,6 +1002,10 @@ impl EditorApp {
             self.coach.draft_builtin_model_id = self.coach.builtin_model_id.clone();
             self.coach.draft_endpoint = self.coach.endpoint.clone();
             self.coach.draft_model = self.coach.model.clone();
+            self.coach.draft_cf_access_client_id = self.coach.cf_access_client_id.clone();
+            self.coach.draft_cf_access_client_secret = self.coach.cf_access_client_secret.clone();
+            self.coach.pending_remote_confirm = None;
+            self.coach.opt_in_error = None;
             self.coach.refresh_downloaded_models();
             self.coach
                 .refresh_disk_space_check(&self.coach.draft_builtin_model_id.clone());
@@ -1159,6 +1178,38 @@ impl EditorApp {
         );
     }
 
+    fn apply_external_cf_access(
+        &mut self,
+        endpoint: &str,
+        cf_client_id: String,
+        cf_client_secret: String,
+    ) {
+        let host_key = validate_server_endpoint(endpoint)
+            .ok()
+            .map(|v| v.host_key);
+        let id_clean = cf_client_id.trim().to_string();
+        let secret_clean = cf_client_secret.trim().to_string();
+        if !id_clean.is_empty() && !secret_clean.is_empty() {
+            self.coach.cf_access_host = host_key.clone();
+            self.coach.cf_access_client_id = id_clean.clone();
+            self.coach.cf_access_client_secret = secret_clean.clone();
+            self.coach.draft_cf_access_client_id = id_clean.clone();
+            self.coach.draft_cf_access_client_secret = secret_clean.clone();
+            self.settings.ai_cf_access_host = host_key;
+            self.settings.ai_cf_access_client_id = Some(id_clean);
+            self.settings.ai_cf_access_client_secret = Some(secret_clean);
+        } else {
+            self.coach.cf_access_host = None;
+            self.coach.cf_access_client_id.clear();
+            self.coach.cf_access_client_secret.clear();
+            self.coach.draft_cf_access_client_id.clear();
+            self.coach.draft_cf_access_client_secret.clear();
+            self.settings.ai_cf_access_host = None;
+            self.settings.ai_cf_access_client_id = None;
+            self.settings.ai_cf_access_client_secret = None;
+        }
+    }
+
     fn refresh_coach_models(&mut self, ctx: &egui::Context) {
         if !self.coach_allowed
             || !self.coach.open
@@ -1166,11 +1217,39 @@ impl EditorApp {
         {
             return;
         }
+        let validated = match check_server_endpoint_access(
+            &self.coach.endpoint,
+            &self.coach.trusted_remote_hosts,
+        ) {
+            Ok(EndpointAccessCheck::Allowed(v)) => v,
+            Ok(EndpointAccessCheck::NeedsConfirmation(v)) => {
+                self.coach.models_loading = false;
+                self.coach.server_error = None;
+                self.coach.pending_remote_confirm = Some(PendingRemoteConfirm {
+                    host_key: v.host_key,
+                    endpoint: v.base_url,
+                    model: self.coach.model.clone(),
+                    cf_client_id: self.coach.cf_access_client_id.clone(),
+                    cf_client_secret: self.coach.cf_access_client_secret.clone(),
+                    from_opt_in: false,
+                });
+                return;
+            }
+            Err(err) => {
+                self.coach.models_loading = false;
+                self.coach.server_error = Some(err);
+                return;
+            }
+        };
+        self.coach.endpoint = validated.base_url.clone();
+        self.coach.draft_endpoint = validated.base_url.clone();
         self.coach.models_loading = true;
-        let endpoint = self.coach.endpoint.clone();
+        let endpoint = validated.base_url;
+        let trusted_hosts = self.coach.trusted_remote_hosts.clone();
+        let cf_auth = self.coach.active_cf_access_auth();
         let tx = self.coach_tx.clone();
         let ctx_clone = ctx.clone();
-        spawn_fetch_models(endpoint, tx, move || {
+        spawn_fetch_models(endpoint, trusted_hosts, cf_auth, tx, move || {
             ctx_clone.request_repaint();
         });
     }
@@ -1185,12 +1264,38 @@ impl EditorApp {
         if !self.coach_allowed || !self.coach.open {
             return;
         }
-        let Some(endpoint) = self.coach.active_chat_endpoint().map(str::to_string) else {
+        let Some(raw_endpoint) = self.coach.active_chat_endpoint().map(str::to_string) else {
             self.coach.server_error = Some(
                 "Built-in engine is not running yet. Wait for it to finish starting or download a model."
                     .to_string(),
             );
             return;
+        };
+        let (endpoint, trusted_hosts, cf_auth) = if self.coach.engine == CoachEngine::External {
+            match check_server_endpoint_access(&raw_endpoint, &self.coach.trusted_remote_hosts) {
+                Ok(EndpointAccessCheck::Allowed(v)) => (
+                    v.base_url,
+                    self.coach.trusted_remote_hosts.clone(),
+                    self.coach.active_cf_access_auth(),
+                ),
+                Ok(EndpointAccessCheck::NeedsConfirmation(v)) => {
+                    self.coach.pending_remote_confirm = Some(PendingRemoteConfirm {
+                        host_key: v.host_key,
+                        endpoint: v.base_url,
+                        model: self.coach.model.clone(),
+                        cf_client_id: self.coach.cf_access_client_id.clone(),
+                        cf_client_secret: self.coach.cf_access_client_secret.clone(),
+                        from_opt_in: false,
+                    });
+                    return;
+                }
+                Err(err) => {
+                    self.coach.server_error = Some(err);
+                    return;
+                }
+            }
+        } else {
+            (raw_endpoint, std::collections::HashSet::new(), None)
         };
         let model = self.coach.active_chat_model().to_string();
 
@@ -1237,6 +1342,8 @@ impl EditorApp {
         spawn_coach_request(
             request_id,
             endpoint,
+            trusted_hosts,
+            cf_auth,
             model,
             mode,
             assembled,
@@ -1265,21 +1372,25 @@ impl EditorApp {
                     }
                     self.coach.models_loading = false;
                     match result {
-                        Ok(models) => {
+                        Ok(loaded) => {
                             self.coach.server_error = None;
-                            if !models.is_empty()
-                                && !models.iter().any(|m| m == &self.coach.model)
+                            self.coach.external_model_contexts = loaded.context_windows;
+                            if !loaded.models.is_empty()
+                                && !loaded.models.iter().any(|m| m == &self.coach.model)
                             {
                                 // Keep user's model if they typed one, otherwise pick the first available model.
-                                if self.coach.model == DEFAULT_COACH_MODEL {
-                                    self.coach.model = models[0].clone();
+                                if self.coach.model == DEFAULT_COACH_MODEL
+                                    || self.coach.model.trim().is_empty()
+                                {
+                                    self.coach.model = loaded.models[0].clone();
                                     self.coach.draft_model = self.coach.model.clone();
                                 }
                             }
-                            self.coach.available_models = models;
+                            self.coach.available_models = loaded.models;
                         }
                         Err(err) => {
                             self.coach.available_models.clear();
+                            self.coach.external_model_contexts.clear();
                             self.coach.server_error = Some(err);
                         }
                     }
@@ -1487,10 +1598,17 @@ impl EditorApp {
                     self.start_coach_model_download(&model_id, ctx);
                 }
             }
-            CoachAction::ConfirmOptInExternal { endpoint, model } => {
+            CoachAction::ConfirmOptInExternal {
+                endpoint,
+                model,
+                cf_client_id,
+                cf_client_secret,
+            } => {
                 self.stop_coach_sidecar();
                 self.coach.opted_in = true;
                 self.coach.opt_in_dialog_open = false;
+                self.coach.opt_in_error = None;
+                self.coach.pending_remote_confirm = None;
                 self.coach.engine = CoachEngine::External;
                 self.coach.draft_engine = CoachEngine::External;
                 self.coach.endpoint = endpoint.clone();
@@ -1498,12 +1616,62 @@ impl EditorApp {
                 self.coach.draft_endpoint = endpoint.clone();
                 self.coach.draft_model = model.clone();
                 self.coach.open = true;
+                self.apply_external_cf_access(&endpoint, cf_client_id, cf_client_secret);
                 self.settings.ai_opted_in = true;
                 self.settings.ai_engine = Some(CoachEngine::External);
                 self.settings.ai_endpoint = Some(endpoint);
                 self.settings.ai_model = Some(model);
                 let _ = self.settings.save();
                 self.refresh_coach_models(ctx);
+            }
+            CoachAction::ConfirmRemoteHost {
+                host_key,
+                endpoint,
+                model,
+                cf_client_id,
+                cf_client_secret,
+                from_opt_in,
+            } => {
+                let normalized_host = host_key.trim().to_ascii_lowercase();
+                if !normalized_host.is_empty() {
+                    self.coach.trusted_remote_hosts.insert(normalized_host.clone());
+                    self.settings.trust_remote_host(&normalized_host);
+                }
+                self.coach.pending_remote_confirm = None;
+                self.coach.opt_in_error = None;
+                self.coach.server_error = None;
+                self.coach.config_open = false;
+                if from_opt_in {
+                    self.stop_coach_sidecar();
+                    self.coach.opted_in = true;
+                    self.coach.opt_in_dialog_open = false;
+                    self.coach.engine = CoachEngine::External;
+                    self.coach.draft_engine = CoachEngine::External;
+                    self.coach.open = true;
+                    self.settings.ai_opted_in = true;
+                    self.settings.ai_engine = Some(CoachEngine::External);
+                }
+                if !endpoint.is_empty() {
+                    self.coach.endpoint = endpoint.clone();
+                    self.coach.draft_endpoint = endpoint.clone();
+                    self.settings.ai_endpoint = Some(endpoint.clone());
+                }
+                if !model.is_empty() {
+                    self.coach.model = model.clone();
+                    self.coach.draft_model = model.clone();
+                    self.settings.ai_model = Some(model);
+                }
+                self.apply_external_cf_access(&self.coach.endpoint.clone(), cf_client_id, cf_client_secret);
+                let _ = self.settings.save();
+                self.refresh_coach_models(ctx);
+            }
+            CoachAction::CancelRemoteHostConfirm => {
+                self.coach.pending_remote_confirm = None;
+                self.coach.draft_endpoint = self.coach.endpoint.clone();
+                self.coach.draft_model = self.coach.model.clone();
+                self.coach.draft_cf_access_client_id = self.coach.cf_access_client_id.clone();
+                self.coach.draft_cf_access_client_secret =
+                    self.coach.cf_access_client_secret.clone();
             }
             CoachAction::SwitchEngine(engine) => {
                 if engine == CoachEngine::BuiltIn && !self.coach.has_bundled_llama() {
@@ -1593,15 +1761,28 @@ impl EditorApp {
             CoachAction::RetryBuiltInSidecar => {
                 self.start_coach_sidecar(ctx);
             }
-            CoachAction::SaveExternalConfig { endpoint, model } => {
+            CoachAction::SaveExternalConfig {
+                endpoint,
+                model,
+                cf_client_id,
+                cf_client_secret,
+            } => {
+                self.coach.pending_remote_confirm = None;
                 if !endpoint.is_empty() {
                     self.coach.endpoint = endpoint.clone();
-                    self.settings.ai_endpoint = Some(endpoint);
+                    self.coach.draft_endpoint = endpoint.clone();
+                    self.settings.ai_endpoint = Some(endpoint.clone());
                 }
                 if !model.is_empty() {
                     self.coach.model = model.clone();
+                    self.coach.draft_model = model.clone();
                     self.settings.ai_model = Some(model);
                 }
+                self.apply_external_cf_access(
+                    &self.coach.endpoint.clone(),
+                    cf_client_id,
+                    cf_client_secret,
+                );
                 let _ = self.settings.save();
                 self.refresh_coach_models(ctx);
             }

@@ -1,5 +1,5 @@
-//! Local AI Coach core: BM25 reference retrieval, grounded prompt assembly,
-//! OpenAI-compatible localhost streaming client (`ureq`), model discovery
+//! AI Coach core: BM25 reference retrieval, grounded prompt assembly,
+//! OpenAI-compatible local/remote streaming client (`ureq`), model discovery
 //! (`GET /v1/models`), and CODE compile-gate verification.
 
 use crate::coach_catalogue::{CoachRefDoc, COACH_API_CARD, COACH_REFERENCE_DOCS};
@@ -14,8 +14,10 @@ use crate::settings::CoachEngine;
 use crate::toolchain::Toolchain;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fs;
 use std::io::{BufRead, BufReader};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -216,12 +218,78 @@ pub fn resolve_coach_engine(saved: Option<CoachEngine>, has_bundled_llama: bool)
     saved.unwrap_or(CoachEngine::BuiltIn)
 }
 
+/// Result of querying `GET <endpoint>/models` on an OpenAI-compatible server.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ServerModelsResult {
+    pub models: Vec<String>,
+    /// Optional server-reported context window per model ID (tokens).
+    pub context_windows: HashMap<String, usize>,
+}
+
+/// Optional Cloudflare Access service-token credentials bound to a single normalized
+/// remote server host key (`host` or `host:port`).
+///
+/// Headers are sent ONLY when the target request host matches `host_key`, never
+/// followed across redirects, and redacted from [`fmt::Debug`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct CfAccessAuth {
+    pub host_key: String,
+    pub client_id: String,
+    pub client_secret: String,
+}
+
+impl fmt::Debug for CfAccessAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CfAccessAuth")
+            .field("host_key", &self.host_key)
+            .field("client_id", &"[REDACTED]")
+            .field("client_secret", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl CfAccessAuth {
+    /// Constructs host-scoped Cloudflare Access credentials if both `client_id`
+    /// and `client_secret` are non-empty and free of CR/LF characters.
+    pub fn new(host_key: &str, client_id: &str, client_secret: &str) -> Option<Self> {
+        let host = host_key.trim().to_ascii_lowercase();
+        let id = client_id.trim();
+        let secret = client_secret.trim();
+        if host.is_empty()
+            || id.is_empty()
+            || secret.is_empty()
+            || id.contains(['\r', '\n'])
+            || secret.contains(['\r', '\n'])
+        {
+            return None;
+        }
+        Some(Self {
+            host_key: host,
+            client_id: id.to_string(),
+            client_secret: secret.to_string(),
+        })
+    }
+
+    /// Returns `(client_id, client_secret)` if and only if `target_host_key`
+    /// matches this credential's bound host.
+    pub fn headers_for_host(&self, target_host_key: &str) -> Option<(&str, &str)> {
+        if self.host_key.eq_ignore_ascii_case(target_host_key.trim())
+            && !self.client_id.is_empty()
+            && !self.client_secret.is_empty()
+        {
+            Some((&self.client_id, &self.client_secret))
+        } else {
+            None
+        }
+    }
+}
+
 /// Events emitted from background Coach threads back to the UI thread.
 #[derive(Debug)]
 pub enum CoachEvent {
     ModelsLoaded {
         endpoint: String,
-        result: Result<Vec<String>, String>,
+        result: Result<ServerModelsResult, String>,
     },
     DownloadProgress {
         download_id: u64,
@@ -260,57 +328,230 @@ pub enum CoachEvent {
     },
 }
 
-/// Validates that `endpoint` points strictly to a localhost / loopback HTTP server.
-///
-/// Code must never leave the local machine; non-loopback hosts and non-`http://`
-/// schemes are rejected before any socket is opened.
-pub fn validate_local_endpoint(endpoint: &str) -> Result<String, String> {
-    let trimmed = endpoint.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return Err("Local endpoint URL cannot be empty.".to_string());
-    }
-    let rest = trimmed.strip_prefix("http://").ok_or_else(|| {
-        format!(
-            "Only local http:// endpoints (localhost, 127.0.0.1, [::1]) are allowed; got '{trimmed}'."
-        )
-    })?;
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed
-            .split(']')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase()
-    } else {
-        authority
-            .split(':')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase()
-    };
-
-    let is_loopback = host == "localhost"
-        || host == "::1"
-        || host == "127.0.0.1"
-        || is_ipv4_loopback(&host);
-
-    if !is_loopback {
-        return Err(format!(
-            "Refusing to send sketch code to non-local host '{host}'. Configure a localhost server (e.g. {DEFAULT_COACH_ENDPOINT})."
-        ));
-    }
-    Ok(trimmed.to_string())
+/// Scheme of a validated OpenAI-compatible Coach server URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointScheme {
+    Http,
+    Https,
 }
 
-fn is_ipv4_loopback(host: &str) -> bool {
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() != 4 {
-        return false;
+impl EndpointScheme {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+        }
     }
-    let Ok(first) = parts[0].parse::<u8>() else {
-        return false;
+
+    pub const fn default_port(self) -> u16 {
+        match self {
+            Self::Http => 80,
+            Self::Https => 443,
+        }
+    }
+}
+
+/// Normalized, validated OpenAI-compatible server endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedEndpoint {
+    /// Normalized base URL ending without a trailing slash (defaults to `/v1` when path is empty).
+    pub base_url: String,
+    pub scheme: EndpointScheme,
+    /// Normalized lowercase hostname (without brackets for IPv6).
+    pub host: String,
+    /// Normalized host key (`host` or `host:port`, with default port omitted and IPv6 bracketed).
+    pub host_key: String,
+    /// `true` for loopback hosts (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`).
+    pub is_loopback: bool,
+}
+
+/// Result of checking whether a server endpoint can be contacted immediately or
+/// requires one-time user confirmation for a remote host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndpointAccessCheck {
+    Allowed(ValidatedEndpoint),
+    NeedsConfirmation(ValidatedEndpoint),
+}
+
+/// Returns the one-time notice shown before sending sketch code to a non-loopback host.
+pub fn remote_host_notice(host_key: &str) -> String {
+    format!("Your sketch code and questions will be sent to {host_key}. Only use servers you trust.")
+}
+
+/// Validates any `http://` or `https://` OpenAI-compatible server endpoint URL.
+///
+/// Bare origins (e.g. `https://ollama.example.com`) are normalized with `/v1` so
+/// `GET /v1/models` and `POST /v1/chat/completions` work out of the box.
+pub fn validate_server_endpoint(endpoint: &str) -> Result<ValidatedEndpoint, String> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return Err("Server endpoint URL cannot be empty.".to_string());
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("Server endpoint URL cannot contain whitespace.".to_string());
+    }
+    if trimmed.contains('?') || trimmed.contains('#') {
+        return Err("Server endpoint URL cannot include query strings or fragments.".to_string());
+    }
+
+    let (scheme, rest) = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        (EndpointScheme::Http, &trimmed[7..])
+    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        (EndpointScheme::Https, &trimmed[8..])
+    } else {
+        return Err(format!(
+            "Only http:// and https:// endpoints are allowed; got '{trimmed}'."
+        ));
     };
-    first == 127 && parts[1..].iter().all(|p| p.parse::<u8>().is_ok())
+
+    let (authority, raw_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return Err("Server endpoint URL is missing a host name.".to_string());
+    }
+    if authority.contains('@') {
+        return Err("Server endpoint URL cannot contain embedded credentials.".to_string());
+    }
+
+    let (host, port, is_ipv6) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((addr, after_close)) = after_open.split_once(']') else {
+            return Err("Invalid IPv6 address in server endpoint URL.".to_string());
+        };
+        if addr.is_empty() || addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!("Invalid IPv6 host '[{addr}]' in server endpoint URL."));
+        }
+        let port = if after_close.is_empty() {
+            None
+        } else if let Some(port_str) = after_close.strip_prefix(':') {
+            let p = port_str
+                .parse::<u16>()
+                .map_err(|_| format!("Invalid port '{port_str}' in server endpoint URL."))?;
+            if p == 0 {
+                return Err("Port 0 is not valid in server endpoint URL.".to_string());
+            }
+            Some(p)
+        } else {
+            return Err(format!(
+                "Invalid authority '{authority}' in server endpoint URL."
+            ));
+        };
+        (addr.to_ascii_lowercase(), port, true)
+    } else {
+        let (raw_host, port) = if let Some((h, port_str)) = authority.rsplit_once(':') {
+            if h.contains(':') {
+                return Err(format!(
+                    "IPv6 hosts must be wrapped in brackets (e.g. http://[::1]:11434/v1); got '{authority}'."
+                ));
+            }
+            let p = port_str
+                .parse::<u16>()
+                .map_err(|_| format!("Invalid port '{port_str}' in server endpoint URL."))?;
+            if p == 0 {
+                return Err("Port 0 is not valid in server endpoint URL.".to_string());
+            }
+            (h, Some(p))
+        } else {
+            (authority, None)
+        };
+
+        let host_lower = raw_host.to_ascii_lowercase();
+        if host_lower.is_empty()
+            || !host_lower
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            || host_lower.starts_with('.')
+            || host_lower.starts_with('-')
+            || host_lower.contains("..")
+        {
+            return Err(format!(
+                "Invalid host '{raw_host}' in server endpoint URL."
+            ));
+        }
+        (host_lower, port, false)
+    };
+
+    let is_loopback = is_loopback_host(&host);
+    let normalized_port = port.filter(|&p| p != scheme.default_port());
+    let host_display = if is_ipv6 {
+        format!("[{host}]")
+    } else {
+        host.clone()
+    };
+    let host_key = match normalized_port {
+        Some(p) => format!("{host_display}:{p}"),
+        None => host_display,
+    };
+
+    let trimmed_path = raw_path.trim_end_matches('/');
+    let normalized_path = if trimmed_path.is_empty() {
+        "/v1"
+    } else {
+        trimmed_path
+    };
+    let base_url = format!("{}://{host_key}{normalized_path}", scheme.as_str());
+
+    Ok(ValidatedEndpoint {
+        base_url,
+        scheme,
+        host,
+        host_key,
+        is_loopback,
+    })
+}
+
+/// Returns `true` when `host` (lowercase, without brackets) refers to the local loopback interface.
+pub fn is_loopback_host(host: &str) -> bool {
+    let clean = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean == "localhost" || clean.ends_with(".localhost") {
+        return true;
+    }
+    clean
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Returns `true` when `endpoint` parses cleanly as a loopback endpoint.
+pub fn is_loopback_endpoint(endpoint: &str) -> bool {
+    validate_server_endpoint(endpoint).is_ok_and(|v| v.is_loopback)
+}
+
+/// Checks whether `endpoint` can be contacted immediately (loopback or already in `trusted_hosts`)
+/// or requires a one-time user confirmation for its host.
+pub fn check_server_endpoint_access(
+    endpoint: &str,
+    trusted_hosts: &HashSet<String>,
+) -> Result<EndpointAccessCheck, String> {
+    let validated = validate_server_endpoint(endpoint)?;
+    if validated.is_loopback || trusted_hosts.contains(&validated.host_key) {
+        Ok(EndpointAccessCheck::Allowed(validated))
+    } else {
+        Ok(EndpointAccessCheck::NeedsConfirmation(validated))
+    }
+}
+
+/// Validates that `endpoint` points strictly to a localhost / loopback HTTP server.
+pub fn validate_local_endpoint(endpoint: &str) -> Result<String, String> {
+    let validated = validate_server_endpoint(endpoint)?;
+    if validated.scheme != EndpointScheme::Http {
+        return Err(format!(
+            "Only local http:// endpoints (localhost, 127.0.0.1, [::1]) are allowed; got '{}'.",
+            endpoint.trim()
+        ));
+    }
+    if !validated.is_loopback {
+        return Err(format!(
+            "Refusing to send sketch code to non-local host '{}'. Configure a localhost server (e.g. {DEFAULT_COACH_ENDPOINT}).",
+            validated.host
+        ));
+    }
+    Ok(validated.base_url)
 }
 
 /// Plain user-facing Coach error summary paired with optional raw details.
@@ -320,13 +561,27 @@ pub struct CoachErrorDisplay {
     pub details: Option<String>,
 }
 
-/// Maps raw local-server / engine errors into a short plain message while
+/// Maps raw server / engine errors into a short plain message while
 /// preserving the raw error string for the expandable details section.
 pub fn format_coach_error(raw: &str) -> CoachErrorDisplay {
     let details_trimmed = raw.trim();
     let lower = details_trimmed.to_ascii_lowercase();
 
-    let summary = if lower.contains("contextwindowsizeexceedederror")
+    let summary = if lower.contains("confirmation required before sending sketch code")
+        || lower.contains("refusing to send sketch code")
+        || lower.contains("only http:// and https://")
+        || lower.contains("only local http://")
+        || lower.contains("cannot be empty")
+        || lower.contains("cannot contain")
+        || lower.contains("cannot include")
+        || lower.contains("missing a host")
+        || lower.contains("invalid host")
+        || lower.contains("invalid port")
+        || lower.contains("invalid ipv6")
+        || lower.contains("ipv6 hosts must be wrapped")
+    {
+        details_trimmed
+    } else if lower.contains("contextwindowsizeexceedederror")
         || lower.contains("context window size")
         || lower.contains("exceeds the available context")
         || lower.contains("maximum context length")
@@ -335,33 +590,60 @@ pub fn format_coach_error(raw: &str) -> CoachErrorDisplay {
         || lower.contains("n_ctx")
     {
         "This request is too large for the current model's context window. Try a shorter question, switch to HINT mode, or increase the server's context size."
-    } else if lower.contains("no local model server reachable")
-        || lower.contains("connection refused")
+    } else if lower.contains("http 401")
+        || lower.contains("http 403")
+        || lower.contains("cloudflare access")
+        || lower.contains("cloudflareaccess.com")
+        || lower.contains("cf-access")
+        || lower.contains("authentication gate")
+    {
+        "The server refused the connection (HTTP 401/403). If it is behind Cloudflare Access, allow your IP or add a service token."
+    } else if lower.contains("tls error")
+        || lower.contains("tls handshake")
+        || lower.contains("certificate")
+        || lower.contains("unknownissuer")
+        || lower.contains("unknown issuer")
+        || lower.contains("notvalidforname")
+        || lower.contains("badcertificate")
+        || lower.contains("invalid peer")
+        || lower.contains("rustls")
+        || lower.contains("ssl")
+    {
+        "TLS connection to the model server failed. Check the server's HTTPS certificate and URL, then click [RETRY]."
+    } else if lower.contains("cannot reach remote model server")
+        || lower.contains("no remote model server reachable")
+    {
+        "Cannot reach the remote model server. Check the URL, that the server is running, and your network connection, then click [RETRY]."
+    } else if lower.contains("no local model server reachable") {
+        "Cannot reach the local model server. Start Ollama, LM Studio, or llama-server, then click [RETRY]."
+    } else if lower.contains("connection refused")
         || lower.contains("timed out")
         || lower.contains("timeout")
         || lower.contains("dns failed")
+        || lower.contains("no route to host")
+        || lower.contains("host unreachable")
+        || lower.contains("network unreachable")
     {
-        "Cannot reach the local model server. Start Ollama, LM Studio, or llama-server, then click [RETRY]."
+        if lower.contains("https://") || lower.contains("remote") {
+            "Cannot reach the remote model server. Check the URL, that the server is running, and your network connection, then click [RETRY]."
+        } else {
+            "Cannot reach the local model server. Start Ollama, LM Studio, or llama-server, then click [RETRY]."
+        }
     } else if lower.contains("out of memory")
         || lower.contains("oom")
         || lower.contains("allocation failed")
         || lower.contains("device lost")
     {
-        "The local model ran out of memory for this request. Try a smaller model or shorter sketch."
+        "The model ran out of memory for this request. Try a smaller model or shorter sketch."
     } else if lower.contains("http 404")
-        || lower.contains("model") && lower.contains("not found")
+        || (lower.contains("model") && lower.contains("not found"))
         || lower.contains("no model selected")
     {
-        "The selected model was not found on the local server. Check that it is pulled/loaded and click [REFRESH]."
+        "The selected model was not found on the server. Check that it is pulled/loaded and click [REFRESH]."
     } else if lower.contains("reasoning tokens") {
-        "The model spent its reply on hidden reasoning tokens and produced no visible answer. Disable thinking/reasoning on your local server or increase its context size."
-    } else if lower.contains("refusing to send sketch code")
-        || lower.contains("only local http://")
-        || lower.contains("cannot be empty")
-    {
-        details_trimmed
+        "The model spent its reply on hidden reasoning tokens and produced no visible answer. Disable thinking/reasoning on your server or increase its context size."
     } else {
-        "The local model server returned an error. Check your server or switch models."
+        "The model server returned an error. Check your server or switch models."
     };
 
     let details = if details_trimmed.is_empty() || details_trimmed == summary {
@@ -1277,15 +1559,21 @@ pub fn retrieve_reference_docs_with_priority(
         .collect()
 }
 
-/// Beginner-friendly instructions shown when the configured local server is unreachable.
+/// Beginner-friendly instructions shown when the configured model server is unreachable.
 pub fn unreachable_server_message(endpoint: &str, detail: &str) -> String {
-    format!(
-        "No local model server reachable at {endpoint} ({detail}).\n\n\
-         Start one locally, then click [RETRY]:\n\
-         - Ollama:    ollama serve && ollama pull {DEFAULT_COACH_MODEL}\n\
-         - LM Studio: Enable Local Server (port 1234), set endpoint http://localhost:1234/v1\n\
-         - llama.cpp: llama-server -m <model.gguf> --port 8080, set endpoint http://localhost:8080/v1"
-    )
+    if is_loopback_endpoint(endpoint) {
+        format!(
+            "No local model server reachable at {endpoint} ({detail}).\n\n\
+             Start one locally, then click [RETRY]:\n\
+             - Ollama:    ollama serve && ollama pull {DEFAULT_COACH_MODEL}\n\
+             - LM Studio: Enable Local Server (port 1234), set endpoint http://localhost:1234/v1\n\
+             - llama.cpp: llama-server -m <model.gguf> --port 8080, set endpoint http://localhost:8080/v1"
+        )
+    } else {
+        format!(
+            "Cannot reach remote model server at {endpoint} ({detail}). Check the URL, that the server is running, and your network connection."
+        )
+    }
 }
 
 /// Assembles the grounded system + user prompt for a Coach turn using
@@ -2971,8 +3259,42 @@ struct ModelsResponse {
 }
 
 #[derive(Debug, Deserialize)]
+struct ModelMeta {
+    #[serde(default)]
+    n_ctx: Option<usize>,
+    #[serde(default)]
+    context_length: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
 struct ModelItem {
     id: String,
+    #[serde(default)]
+    n_ctx: Option<usize>,
+    #[serde(default)]
+    context_length: Option<usize>,
+    #[serde(default)]
+    max_model_len: Option<usize>,
+    #[serde(default)]
+    max_context_length: Option<usize>,
+    #[serde(default)]
+    context_window: Option<usize>,
+    #[serde(default)]
+    meta: Option<ModelMeta>,
+}
+
+impl ModelItem {
+    fn reported_context_window(&self) -> Option<usize> {
+        let raw = self
+            .n_ctx
+            .or_else(|| self.meta.as_ref().and_then(|m| m.n_ctx))
+            .or(self.context_length)
+            .or(self.max_model_len)
+            .or(self.max_context_length)
+            .or(self.context_window)
+            .or_else(|| self.meta.as_ref().and_then(|m| m.context_length))?;
+        (raw >= 512).then_some(raw.min(262_144))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -3024,48 +3346,210 @@ struct ChatDelta {
     reasoning_content: Option<String>,
 }
 
-fn make_agent(timeout_secs: u64, status_as_error: bool) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(3)))
+fn make_agent(timeout_secs: u64, allow_redirects: bool) -> ureq::Agent {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut cfg = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(5)))
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
-        .http_status_as_error(status_as_error)
-        .build()
-        .into()
+        .http_status_as_error(false);
+    if !allow_redirects {
+        cfg = cfg.max_redirects(0);
+    }
+    cfg.build().into()
+}
+
+fn classify_transport_error(validated: &ValidatedEndpoint, err: &ureq::Error) -> String {
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    let is_tls = matches!(err, ureq::Error::Tls(_))
+        || lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("certificate")
+        || lower.contains("unknownissuer")
+        || lower.contains("badcertificate")
+        || lower.contains("notvalidforname")
+        || lower.contains("rustls");
+    if is_tls {
+        format!("TLS error connecting to {}: {raw}", validated.base_url)
+    } else {
+        unreachable_server_message(&validated.base_url, &raw)
+    }
+}
+
+fn check_redirect_or_http_error(
+    validated: &ValidatedEndpoint,
+    status_code: u16,
+    location: Option<&str>,
+    model: Option<&str>,
+    body: &str,
+) -> Option<String> {
+    if (300..400).contains(&status_code) {
+        let loc_lower = location.unwrap_or("").to_ascii_lowercase();
+        if loc_lower.contains("cloudflareaccess.com") || loc_lower.contains("/cdn-cgi/access") {
+            return Some(format!(
+                "Model server at {} redirected to Cloudflare Access login (HTTP {status_code}). Allow your IP or add a service token.",
+                validated.base_url
+            ));
+        }
+        return Some(format!(
+            "Model server at {} returned HTTP {status_code} redirect.",
+            validated.base_url
+        ));
+    }
+    if status_code >= 400 {
+        let detail = body.trim();
+        let subject = match model {
+            Some(m) => format!("for model '{m}'"),
+            None => "for /models".to_string(),
+        };
+        return Some(if detail.is_empty() {
+            format!(
+                "Model server at {} returned HTTP {status_code} {subject}.",
+                validated.base_url
+            )
+        } else {
+            format!(
+                "Model server at {} returned HTTP {status_code} {subject}: {detail}",
+                validated.base_url
+            )
+        });
+    }
+    None
+}
+
+fn looks_like_html_auth_gate(content_type: &str, body: &str) -> bool {
+    let ct = content_type.to_ascii_lowercase();
+    let b = body.trim_start();
+    let b_lower = b.to_ascii_lowercase();
+    ct.contains("text/html")
+        || b_lower.starts_with("<!doctype html")
+        || b_lower.starts_with("<html")
+        || b_lower.contains("cloudflareaccess.com")
+        || b_lower.contains("cloudflare access")
 }
 
 /// Queries `GET <endpoint>/models` on the configured localhost OpenAI-compatible server.
 pub fn fetch_local_models(endpoint: &str) -> Result<Vec<String>, String> {
     let base = validate_local_endpoint(endpoint)?;
-    let url = format!("{base}/models");
-    let agent = make_agent(5, true);
-    let mut resp = agent
-        .get(&url)
+    fetch_server_models(&base, &HashSet::new(), None).map(|r| r.models)
+}
+
+/// Queries `GET <endpoint>/models` on a validated local or confirmed remote OpenAI-compatible server.
+///
+/// Refuses to open any socket if `endpoint` is non-loopback and not present in `trusted_hosts`.
+/// Optional Cloudflare Access headers are attached ONLY when `cf_auth` is bound to the exact
+/// normalized host key, and redirects are disabled when credentials are present.
+pub fn fetch_server_models(
+    endpoint: &str,
+    trusted_hosts: &HashSet<String>,
+    cf_auth: Option<&CfAccessAuth>,
+) -> Result<ServerModelsResult, String> {
+    let validated = match check_server_endpoint_access(endpoint, trusted_hosts)? {
+        EndpointAccessCheck::Allowed(v) => v,
+        EndpointAccessCheck::NeedsConfirmation(v) => {
+            return Err(format!(
+                "Confirmation required before sending sketch code to remote host '{}'.",
+                v.host_key
+            ));
+        }
+    };
+    let url = format!("{}/models", validated.base_url);
+    let auth_headers = cf_auth.and_then(|a| a.headers_for_host(&validated.host_key));
+    let agent = make_agent(10, auth_headers.is_none());
+    let mut req = agent.get(&url).header("Accept", "application/json");
+    if let Some((client_id, client_secret)) = auth_headers {
+        req = req
+            .header("CF-Access-Client-Id", client_id)
+            .header("CF-Access-Client-Secret", client_secret);
+    }
+    let mut resp = req
         .call()
-        .map_err(|e| unreachable_server_message(&base, &e.to_string()))?;
+        .map_err(|e| classify_transport_error(&validated, &e))?;
+
+    let status_code = resp.status().as_u16();
+    let location = resp
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    if status_code >= 300 {
+        let body = resp.body_mut().read_to_string().unwrap_or_default();
+        if let Some(err) = check_redirect_or_http_error(
+            &validated,
+            status_code,
+            location.as_deref(),
+            None,
+            &body,
+        ) {
+            return Err(err);
+        }
+    }
 
     let body = resp
         .body_mut()
         .read_to_string()
         .map_err(|e| format!("Failed to read /models response: {e}"))?;
+    if looks_like_html_auth_gate(&content_type, &body) {
+        return Err(format!(
+            "Model server at {} returned an HTML authentication gate instead of /models JSON (possible Cloudflare Access).",
+            validated.base_url
+        ));
+    }
     let parsed: ModelsResponse = serde_json::from_str(&body)
-        .map_err(|e| format!("Unexpected /models JSON from {base}: {e}"))?;
+        .map_err(|e| format!("Unexpected /models JSON from {}: {e}", validated.base_url))?;
 
-    let mut ids: Vec<String> = parsed
-        .data
-        .unwrap_or_default()
-        .into_iter()
-        .map(|m| m.id.trim().to_string())
-        .filter(|id| !id.is_empty())
-        .collect();
+    let mut ids: Vec<String> = Vec::new();
+    let mut context_windows: HashMap<String, usize> = HashMap::new();
+    for item in parsed.data.unwrap_or_default() {
+        let id = item.id.trim().to_string();
+        if id.is_empty() {
+            continue;
+        }
+        if let Some(ctx) = item.reported_context_window() {
+            context_windows.insert(id.clone(), ctx);
+        }
+        ids.push(id);
+    }
     ids.sort();
     ids.dedup();
-    Ok(ids)
+    Ok(ServerModelsResult {
+        models: ids,
+        context_windows,
+    })
 }
 
-/// Streams a chat completion from `POST <endpoint>/chat/completions`, invoking
-/// `on_delta` for each token chunk and stopping promptly when `cancel_flag` is set.
+/// Streams a chat completion from a localhost OpenAI-compatible server.
 pub fn stream_local_chat<F>(
     endpoint: &str,
+    model: &str,
+    prompt: &AssembledPrompt,
+    cancel_flag: &AtomicBool,
+    on_delta: F,
+) -> Result<String, String>
+where
+    F: FnMut(&str),
+{
+    let base = validate_local_endpoint(endpoint)?;
+    stream_server_chat(&base, &HashSet::new(), None, model, prompt, cancel_flag, on_delta)
+}
+
+/// Streams a chat completion from `POST <endpoint>/chat/completions` on a local or confirmed
+/// remote server, invoking `on_delta` for each token chunk and stopping promptly when
+/// `cancel_flag` is set.
+///
+/// Refuses to open any socket if `endpoint` is non-loopback and not present in `trusted_hosts`.
+pub fn stream_server_chat<F>(
+    endpoint: &str,
+    trusted_hosts: &HashSet<String>,
+    cf_auth: Option<&CfAccessAuth>,
     model: &str,
     prompt: &AssembledPrompt,
     cancel_flag: &AtomicBool,
@@ -3074,13 +3558,21 @@ pub fn stream_local_chat<F>(
 where
     F: FnMut(&str),
 {
-    let base = validate_local_endpoint(endpoint)?;
+    let validated = match check_server_endpoint_access(endpoint, trusted_hosts)? {
+        EndpointAccessCheck::Allowed(v) => v,
+        EndpointAccessCheck::NeedsConfirmation(v) => {
+            return Err(format!(
+                "Confirmation required before sending sketch code to remote host '{}'.",
+                v.host_key
+            ));
+        }
+    };
     let model = model.trim();
     if model.is_empty() {
-        return Err("No model selected. Pick a model from your local server first.".to_string());
+        return Err("No model selected. Pick a model from your server first.".to_string());
     }
 
-    let url = format!("{base}/chat/completions");
+    let url = format!("{}/chat/completions", validated.base_url);
     let options = if prompt.context_window > 0 {
         Some(ChatCompletionOptions {
             num_ctx: prompt.context_window,
@@ -3120,27 +3612,38 @@ where
     let payload_str =
         serde_json::to_string(&payload).map_err(|e| format!("Failed to encode request: {e}"))?;
 
-    let agent = make_agent(120, false);
-    let mut resp = agent
+    let auth_headers = cf_auth.and_then(|a| a.headers_for_host(&validated.host_key));
+    let agent = make_agent(120, auth_headers.is_none());
+    let mut req = agent
         .post(&url)
         .header("Content-Type", "application/json")
-        .header("Accept", "text/event-stream, application/json")
+        .header("Accept", "text/event-stream, application/json");
+    if let Some((client_id, client_secret)) = auth_headers {
+        req = req
+            .header("CF-Access-Client-Id", client_id)
+            .header("CF-Access-Client-Secret", client_secret);
+    }
+    let mut resp = req
         .send(payload_str.as_str())
-        .map_err(|e| unreachable_server_message(&base, &e.to_string()))?;
+        .map_err(|e| classify_transport_error(&validated, &e))?;
 
     let status_code = resp.status().as_u16();
-    if status_code >= 400 {
+    let location = resp
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    if status_code >= 300 {
         let body = resp.body_mut().read_to_string().unwrap_or_default();
-        let detail = body.trim();
-        return Err(if detail.is_empty() {
-            format!(
-                "Local model server at {base} returned HTTP {status_code} for model '{model}'."
-            )
-        } else {
-            format!(
-                "Local model server at {base} returned HTTP {status_code} for model '{model}': {detail}"
-            )
-        });
+        if let Some(err) = check_redirect_or_http_error(
+            &validated,
+            status_code,
+            location.as_deref(),
+            Some(model),
+            &body,
+        ) {
+            return Err(err);
+        }
     }
 
     let content_type = resp
@@ -3149,6 +3652,12 @@ where
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
+    if content_type.contains("text/html") {
+        return Err(format!(
+            "Model server at {} returned an HTML authentication gate instead of a chat stream (possible Cloudflare Access).",
+            validated.base_url
+        ));
+    }
 
     let mut accumulated = String::new();
     let mut saw_reasoning_content = false;
@@ -3259,6 +3768,8 @@ fn extract_choice_text(chunk: &ChatStreamChunk) -> Option<String> {
 /// Spawns a background thread to list models from `GET <endpoint>/models`.
 pub fn spawn_fetch_models<F>(
     endpoint: String,
+    trusted_hosts: HashSet<String>,
+    cf_auth: Option<CfAccessAuth>,
     tx: mpsc::Sender<CoachEvent>,
     on_event: F,
 ) where
@@ -3267,7 +3778,7 @@ pub fn spawn_fetch_models<F>(
     let _ = thread::Builder::new()
         .name("hipparchia-coach-models".into())
         .spawn(move || {
-            let result = fetch_local_models(&endpoint);
+            let result = fetch_server_models(&endpoint, &trusted_hosts, cf_auth.as_ref());
             let _ = tx.send(CoachEvent::ModelsLoaded { endpoint, result });
             on_event();
         });
@@ -3335,6 +3846,8 @@ pub fn spawn_start_sidecar<F>(
 pub fn spawn_coach_request<F>(
     request_id: u64,
     endpoint: String,
+    trusted_hosts: HashSet<String>,
+    cf_auth: Option<CfAccessAuth>,
     model: String,
     mode: CoachMode,
     prompt: AssembledPrompt,
@@ -3351,20 +3864,28 @@ pub fn spawn_coach_request<F>(
         .spawn(move || {
             const MIN_REPAINT_INTERVAL: Duration = Duration::from_millis(40);
             let mut last_repaint: Option<Instant> = None;
-            let stream_res = stream_local_chat(&endpoint, &model, &prompt, &cancel_flag, |chunk| {
-                let _ = tx.send(CoachEvent::Delta {
-                    request_id,
-                    chunk: chunk.to_string(),
-                });
-                let now = Instant::now();
-                let should_repaint = last_repaint
-                    .map(|prev| now.duration_since(prev) >= MIN_REPAINT_INTERVAL)
-                    .unwrap_or(true);
-                if should_repaint {
-                    last_repaint = Some(now);
-                    on_event();
-                }
-            });
+            let stream_res = stream_server_chat(
+                &endpoint,
+                &trusted_hosts,
+                cf_auth.as_ref(),
+                &model,
+                &prompt,
+                &cancel_flag,
+                |chunk| {
+                    let _ = tx.send(CoachEvent::Delta {
+                        request_id,
+                        chunk: chunk.to_string(),
+                    });
+                    let now = Instant::now();
+                    let should_repaint = last_repaint
+                        .map(|prev| now.duration_since(prev) >= MIN_REPAINT_INTERVAL)
+                        .unwrap_or(true);
+                    if should_repaint {
+                        last_repaint = Some(now);
+                        on_event();
+                    }
+                },
+            );
 
             if cancel_flag.load(Ordering::Relaxed) {
                 let _ = tx.send(CoachEvent::Cancelled { request_id });
@@ -4687,5 +5208,302 @@ mod tests {
         assert!(format_hint_response(code_only, true)
             .to_ascii_lowercase()
             .contains("full code block instead of a short hint"));
+    }
+
+    #[test]
+    fn remote_endpoint_validation_loopback_detection_and_normalization() {
+        // Loopback addresses (no notice required)
+        let lh = validate_server_endpoint("http://localhost:11434/v1/").expect("localhost");
+        assert!(lh.is_loopback);
+        assert_eq!(lh.base_url, "http://localhost:11434/v1");
+        assert_eq!(lh.host_key, "localhost:11434");
+
+        let ip4 = validate_server_endpoint("http://127.0.0.1:8080/v1").expect("127.0.0.1");
+        assert!(ip4.is_loopback);
+        assert_eq!(ip4.host_key, "127.0.0.1:8080");
+
+        let ip4_other = validate_server_endpoint("http://127.0.1.2:11434").expect("127.0.1.2");
+        assert!(ip4_other.is_loopback);
+        assert_eq!(ip4_other.base_url, "http://127.0.1.2:11434/v1");
+
+        let ip6 = validate_server_endpoint("http://[::1]:1234/v1").expect("::1");
+        assert!(ip6.is_loopback);
+        assert_eq!(ip6.host_key, "[::1]:1234");
+
+        let sub_lh = validate_server_endpoint("https://ollama.localhost/v1").expect("sub.localhost");
+        assert!(sub_lh.is_loopback);
+
+        // Non-loopback remote URLs (http and https)
+        let https_bare = validate_server_endpoint("https://Ollama.Example.COM").expect("bare https");
+        assert!(!https_bare.is_loopback);
+        assert_eq!(https_bare.scheme, EndpointScheme::Https);
+        assert_eq!(https_bare.host_key, "ollama.example.com");
+        assert_eq!(https_bare.base_url, "https://ollama.example.com/v1");
+
+        let https_default_port =
+            validate_server_endpoint("https://ollama.example.com:443/v1/").expect("443 stripped");
+        assert_eq!(https_default_port.host_key, "ollama.example.com");
+        assert_eq!(https_default_port.base_url, "https://ollama.example.com/v1");
+
+        let lan = validate_server_endpoint("http://192.168.1.50:11434").expect("LAN IP");
+        assert!(!lan.is_loopback);
+        assert_eq!(lan.host_key, "192.168.1.50:11434");
+        assert_eq!(lan.base_url, "http://192.168.1.50:11434/v1");
+
+        let custom_path =
+            validate_server_endpoint("https://proxy.example.com:8443/openai/v1/").expect("custom path");
+        assert!(!custom_path.is_loopback);
+        assert_eq!(custom_path.host_key, "proxy.example.com:8443");
+        assert_eq!(
+            custom_path.base_url,
+            "https://proxy.example.com:8443/openai/v1"
+        );
+
+        let zero_addr = validate_server_endpoint("http://0.0.0.0:11434/v1").expect("0.0.0.0");
+        assert!(!zero_addr.is_loopback);
+
+        let remote_v6 =
+            validate_server_endpoint("http://[2001:db8::1]:11434/v1").expect("remote ipv6");
+        assert!(!remote_v6.is_loopback);
+        assert_eq!(remote_v6.host_key, "[2001:db8::1]:11434");
+
+        // Invalid URLs rejected
+        assert!(validate_server_endpoint("").is_err());
+        assert!(validate_server_endpoint("ftp://ollama.example.com/v1").is_err());
+        assert!(validate_server_endpoint("https://user:pass@ollama.example.com/v1").is_err());
+        assert!(validate_server_endpoint("https://ollama.example.com/v1?foo=bar").is_err());
+        assert!(validate_server_endpoint("https://ollama.example.com/v1#frag").is_err());
+        assert!(validate_server_endpoint("https://ollama.example.com:0/v1").is_err());
+        assert!(validate_server_endpoint("https://ollama.example.com/v1 extra").is_err());
+        assert!(validate_server_endpoint("http://::1:11434/v1").is_err());
+    }
+
+    #[test]
+    fn remote_confirmation_gate_blocks_untrusted_hosts_and_remembers_per_host() {
+        let mut trusted = HashSet::new();
+
+        // Loopback allowed immediately with no confirmation
+        assert!(matches!(
+            check_server_endpoint_access("http://localhost:11434/v1", &trusted),
+            Ok(EndpointAccessCheck::Allowed(_))
+        ));
+
+        // Remote host A requires confirmation first
+        let check_a = check_server_endpoint_access("https://ollama-a.example.com/v1", &trusted)
+            .expect("valid url");
+        assert!(matches!(check_a, EndpointAccessCheck::NeedsConfirmation(_)));
+
+        // Direct fetch/stream calls refuse to open any socket before confirmation
+        let err_models = fetch_server_models("http://192.0.2.10:11434/v1", &trusted, None)
+            .expect_err("must block untrusted host before connecting");
+        assert!(err_models.contains("Confirmation required"));
+        let prompt = assemble_prompt(&CoachPromptContext {
+            mode: CoachMode::Hint,
+            question: "help".to_string(),
+            sketch_source: "fn draw() {}".to_string(),
+            diagnostics: Vec::new(),
+            focused_diagnostic: None,
+            history: Vec::new(),
+        });
+        let cancel = AtomicBool::new(false);
+        let err_chat = stream_server_chat(
+            "http://192.0.2.10:11434/v1",
+            &trusted,
+            None,
+            "qwen4:32b",
+            &prompt,
+            &cancel,
+            |_| {},
+        )
+        .expect_err("must block untrusted chat before connecting");
+        assert!(err_chat.contains("Confirmation required"));
+
+        // Confirm host A -> host A is allowed, host B still requires confirmation
+        trusted.insert("ollama-a.example.com".to_string());
+        assert!(matches!(
+            check_server_endpoint_access("https://ollama-a.example.com/v1", &trusted),
+            Ok(EndpointAccessCheck::Allowed(_))
+        ));
+        assert!(matches!(
+            check_server_endpoint_access("https://ollama-b.example.com/v1", &trusted),
+            Ok(EndpointAccessCheck::NeedsConfirmation(_))
+        ));
+        assert_eq!(
+            remote_host_notice("ollama-a.example.com"),
+            "Your sketch code and questions will be sent to ollama-a.example.com. Only use servers you trust."
+        );
+    }
+
+    #[test]
+    fn server_models_reads_reported_context_and_maps_401_403_tls_and_remote_unreachable_errors() {
+        // 1. Reported context windows parsed from /v1/models
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = thread::spawn(move || {
+            // Request 1: /v1/models with context_length and n_ctx
+            let (mut s1, _) = listener.accept().expect("accept 1");
+            let _ = read_http_request(&mut s1);
+            let body = r#"{"object":"list","data":[{"id":"qwen4:32b","context_length":16384},{"id":"llama-ctx","meta":{"n_ctx":12288}},{"id":"plain-model"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s1.write_all(resp.as_bytes());
+
+            // Request 2: HTTP 403 from Cloudflare Access
+            let (mut s2, _) = listener.accept().expect("accept 2");
+            let _ = read_http_request(&mut s2);
+            let body403 = "Forbidden";
+            let resp403 = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body403.len(),
+                body403
+            );
+            let _ = s2.write_all(resp403.as_bytes());
+        });
+
+        let endpoint = format!("http://{addr}/v1");
+        let loaded = fetch_server_models(&endpoint, &HashSet::new(), None).expect("models");
+        assert_eq!(loaded.models, vec!["llama-ctx", "plain-model", "qwen4:32b"]);
+        assert_eq!(loaded.context_windows.get("qwen4:32b"), Some(&16_384));
+        assert_eq!(loaded.context_windows.get("llama-ctx"), Some(&12_288));
+        assert_eq!(loaded.context_windows.get("plain-model"), None);
+
+        let err403 = fetch_server_models(&endpoint, &HashSet::new(), None)
+            .expect_err("expected 403 error");
+        let mapped403 = format_coach_error(&err403);
+        assert!(
+            mapped403.summary.contains("Cloudflare Access")
+                && mapped403.summary.contains("allow your IP")
+                && mapped403.summary.contains("service token"),
+            "unexpected 403 summary: {}",
+            mapped403.summary
+        );
+        server.join().expect("server thread");
+
+        // 2. Error mapping for 401, TLS, and remote unreachable
+        let mapped401 = format_coach_error("Model server at https://ai.example.com/v1 returned HTTP 401 for /models.");
+        assert!(mapped401.summary.contains("Cloudflare Access"));
+
+        let mapped_tls = format_coach_error("TLS error connecting to https://ai.example.com/v1: invalid peer certificate: UnknownIssuer");
+        assert!(
+            mapped_tls.summary.contains("TLS connection")
+                && mapped_tls.summary.contains("certificate"),
+            "unexpected TLS summary: {}",
+            mapped_tls.summary
+        );
+
+        let remote_unreach = unreachable_server_message(
+            "https://ai.example.com/v1",
+            "dns failed: no such host",
+        );
+        assert!(!remote_unreach.contains("ollama serve"));
+        let mapped_remote = format_coach_error(&remote_unreach);
+        assert!(
+            mapped_remote.summary.contains("Cannot reach the remote model server"),
+            "unexpected remote unreachable summary: {}",
+            mapped_remote.summary
+        );
+    }
+
+    #[test]
+    fn cf_access_headers_sent_only_to_configured_host_absent_when_empty_and_never_logged() {
+        // Empty fields produce None
+        assert!(CfAccessAuth::new("ai.example.com", "", "").is_none());
+        assert!(CfAccessAuth::new("ai.example.com", "only-id", "").is_none());
+        assert!(CfAccessAuth::new("ai.example.com", "", "only-secret").is_none());
+        assert!(CfAccessAuth::new("ai.example.com", "bad\nid", "secret").is_none());
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let host_key = format!("127.0.0.1:{}", addr.port());
+
+        let matching_auth =
+            CfAccessAuth::new(&host_key, "cf-id-secret-123", "cf-secret-token-999").expect("valid auth");
+        let other_host_auth =
+            CfAccessAuth::new("other.example.com", "cf-id-other", "cf-secret-other").expect("other auth");
+
+        // Debug output must never leak credentials
+        let debug_text = format!("{matching_auth:?}");
+        assert!(!debug_text.contains("cf-id-secret-123"));
+        assert!(!debug_text.contains("cf-secret-token-999"));
+
+        let server = thread::spawn(move || {
+            let mut captured = Vec::new();
+            for i in 0..4 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let req = read_http_request(&mut stream);
+                captured.push(req);
+                if i == 3 {
+                    // 302 redirect to Cloudflare Access login must NOT be followed with CF headers
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: https://team.cloudflareaccess.com/cdn-cgi/access/login\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if i == 1 {
+                    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let body = r#"{"object":"list","data":[{"id":"qwen4:32b"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+            captured
+        });
+
+        let endpoint = format!("http://{addr}/v1");
+        let prompt = assemble_prompt(&CoachPromptContext {
+            mode: CoachMode::Hint,
+            question: "hi".to_string(),
+            sketch_source: "fn draw() {}".to_string(),
+            diagnostics: Vec::new(),
+            focused_diagnostic: None,
+            history: Vec::new(),
+        });
+        let cancel = AtomicBool::new(false);
+
+        // 0: GET /v1/models with matching host -> headers present
+        fetch_server_models(&endpoint, &HashSet::new(), Some(&matching_auth)).expect("models matching");
+        // 1: POST /v1/chat/completions with matching host -> headers present
+        stream_server_chat(
+            &endpoint,
+            &HashSet::new(),
+            Some(&matching_auth),
+            "qwen4:32b",
+            &prompt,
+            &cancel,
+            |_| {},
+        )
+        .expect("chat matching");
+        // 2: GET /v1/models with credentials bound to a DIFFERENT host -> headers absent
+        fetch_server_models(&endpoint, &HashSet::new(), Some(&other_host_auth)).expect("models other host");
+        // 3: 302 redirect to Cloudflare Access login -> stops without following, maps to CF error, never leaks secrets
+        let redir_err = fetch_server_models(&endpoint, &HashSet::new(), Some(&matching_auth))
+            .expect_err("redirect must error");
+        assert!(!redir_err.contains("cf-id-secret-123"));
+        assert!(!redir_err.contains("cf-secret-token-999"));
+        assert!(format_coach_error(&redir_err).summary.contains("Cloudflare Access"));
+
+        let reqs = server.join().expect("server thread");
+        let req0_lower = reqs[0].to_ascii_lowercase();
+        assert!(req0_lower.contains("cf-access-client-id: cf-id-secret-123"));
+        assert!(req0_lower.contains("cf-access-client-secret: cf-secret-token-999"));
+
+        let req1_lower = reqs[1].to_ascii_lowercase();
+        assert!(req1_lower.contains("cf-access-client-id: cf-id-secret-123"));
+        assert!(req1_lower.contains("cf-access-client-secret: cf-secret-token-999"));
+
+        let req2_lower = reqs[2].to_ascii_lowercase();
+        assert!(!req2_lower.contains("cf-access-client-id"));
+        assert!(!req2_lower.contains("cf-access-client-secret"));
     }
 }

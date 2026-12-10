@@ -1870,6 +1870,73 @@ body {
   color: var(--bg) !important;
 }
 
+.coach-engine-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.coach-remote-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-bottom: 8px;
+}
+
+.coach-remote-url-row,
+.coach-remote-model-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.coach-remote-model-bar-select {
+  max-width: 155px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.coach-cf-details {
+  margin: 6px 0;
+  padding: 4px 6px;
+  border: 1px solid var(--muted);
+  background: var(--bg);
+}
+
+.coach-cf-details summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.coach-cf-body {
+  margin-top: 6px;
+}
+
+.coach-remote-confirm-box {
+  margin-top: 6px;
+  margin-bottom: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--fg);
+  background: var(--surface);
+  color: var(--fg);
+}
+
+.coach-remote-confirm-text {
+  font-weight: 700;
+  white-space: normal;
+  word-break: break-word;
+}
+
+.coach-remote-confirm-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
 @media (max-width: 860px) {
   .pane-coach {
     flex: 1 1 0;

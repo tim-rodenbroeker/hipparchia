@@ -39,6 +39,7 @@ export {
 } from "./coach_format.js";
 
 export type CoachMode = "hint" | "explain" | "code" | "ask";
+export type CoachEngineKind = "webllm" | "remote";
 
 export const WEBLLM_VERSION = "0.2.89";
 export const WEBLLM_MODULE_URL = `https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@${WEBLLM_VERSION}/+esm`;
@@ -1964,16 +1965,69 @@ export function formatCoachError(err: unknown): CoachErrorDisplay {
   const lower = details.toLowerCase();
 
   if (
+    lower.includes("confirmation required before sending sketch code") ||
+    lower.includes("mixed content") ||
+    lower.includes("only https://") ||
+    lower.includes("plain http://") ||
+    lower.includes("server url cannot be empty") ||
+    lower.includes("invalid server url") ||
+    lower.includes("cannot contain embedded credentials") ||
+    lower.includes("cannot include query strings") ||
+    lower.includes("no model selected")
+  ) {
+    return {
+      summary: details.replace(/^Error:\s*/i, ""),
+      details,
+    };
+  }
+
+  if (
     lower.includes("contextwindowsizeexceedederror") ||
     lower.includes("context window size") ||
     lower.includes("exceeds the available context") ||
     lower.includes("maximum context length") ||
     lower.includes("prompt is too long") ||
-    lower.includes("too many tokens")
+    lower.includes("too many tokens") ||
+    lower.includes("n_ctx")
   ) {
     return {
       summary:
         "This request is too large for the current model's context window. Try a shorter question, switch to HINT mode, or choose a model with a larger context.",
+      details,
+    };
+  }
+
+  if (
+    lower.includes("http 401") ||
+    lower.includes("http 403") ||
+    lower.includes("cloudflare access") ||
+    lower.includes("cloudflareaccess.com") ||
+    lower.includes("cf-access") ||
+    lower.includes("authentication gate") ||
+    lower.includes("opaque redirect")
+  ) {
+    return {
+      summary:
+        "The remote server refused the connection (HTTP 401/403). If it is behind Cloudflare Access, allow your IP or add a service token.",
+      details,
+    };
+  }
+
+  if (lower.includes("remote server request failed") || lower.includes("cors")) {
+    return {
+      summary:
+        "Cannot reach the remote model server (unreachable host, TLS error, or blocked by CORS). Check that the server is running and allows this editor's origin (for Ollama: set OLLAMA_ORIGINS).",
+      details,
+    };
+  }
+
+  if (
+    lower.includes("http 404") ||
+    (lower.includes("remote server") && lower.includes("not found"))
+  ) {
+    return {
+      summary:
+        "The selected model was not found on the remote server. Check that it is pulled/loaded and click [REFRESH].",
       details,
     };
   }
@@ -2015,6 +2069,13 @@ export function formatCoachError(err: unknown): CoachErrorDisplay {
     };
   }
 
+  if (lower.includes("remote server") && (lower.includes("http 5") || lower.includes("http 4"))) {
+    return {
+      summary: "The remote model server returned an error. Check your server URL, model name, or server logs.",
+      details,
+    };
+  }
+
   if (
     lower.includes("failed to fetch") ||
     lower.includes("networkerror") ||
@@ -2050,7 +2111,7 @@ export function formatCoachError(err: unknown): CoachErrorDisplay {
   }
 
   return {
-    summary: "The local model could not complete this request. Try again or switch models.",
+    summary: "The model could not complete this request. Try again or switch models.",
     details,
   };
 }
@@ -2580,7 +2641,7 @@ export interface CoachStreamOptions {
 }
 
 export interface CoachBackend {
-  readonly kind: "webllm" | "fake";
+  readonly kind: "webllm" | "remote" | "fake";
   isModelLoaded(modelId: string): boolean;
   activeContextWindow(modelId: string): number;
   hasModelCached(modelId: string): Promise<boolean>;
@@ -2950,6 +3011,643 @@ export class WebLlmCoachBackend implements CoachBackend {
       }
     }
     cachedWebLlmModule = null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Remote OpenAI-compatible server backend (never imports or loads WebLLM)
+// ---------------------------------------------------------------------------
+
+export interface PageLocationLike {
+  readonly protocol: string;
+  readonly hostname: string;
+}
+
+export interface ValidatedWebEndpoint {
+  readonly ok: true;
+  readonly baseUrl: string;
+  readonly protocol: "http:" | "https:";
+  readonly hostname: string;
+  /** Normalized lowercase host key (`host` or `host:port`, default port omitted). */
+  readonly hostKey: string;
+  readonly isLoopback: boolean;
+}
+
+export type WebEndpointValidationResult =
+  | ValidatedWebEndpoint
+  | { readonly ok: false; readonly error: string };
+
+export interface CfAccessCredentials {
+  readonly hostKey: string;
+  readonly clientId: string;
+  readonly clientSecret: string;
+}
+
+export interface RemoteModelsResult {
+  readonly models: string[];
+  readonly contextWindows: Map<string, number>;
+}
+
+/**
+ * Returns true when `hostname` refers to a loopback address (`localhost`,
+ * `*.localhost`, `127.0.0.0/8`, or `::1`).
+ */
+export function isLoopbackHostname(hostname: string): boolean {
+  const clean = hostname.trim().replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+  if (!clean) return false;
+  if (clean === "localhost" || clean.endsWith(".localhost")) {
+    return true;
+  }
+  if (clean === "::1" || clean === "0:0:0:0:0:0:0:1") {
+    return true;
+  }
+  const v4 = clean.split(".");
+  if (v4.length === 4 && v4.every((part) => /^\d+$/.test(part) && Number(part) >= 0 && Number(part) <= 255)) {
+    return Number(v4[0]) === 127;
+  }
+  return false;
+}
+
+/**
+ * One-time confirmation notice shown before sending sketch code to a remote host.
+ */
+export function remoteHostNoticeMessage(hostKey: string): string {
+  return `Your sketch code and questions will be sent to ${hostKey}. Only use servers you trust.`;
+}
+
+/**
+ * Parses a persisted trusted-host list from browser storage (JSON array or comma-separated).
+ */
+export function parseTrustedRemoteHosts(raw: string | null): Set<string> {
+  const out = new Set<string>();
+  if (!raw || !raw.trim()) return out;
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (typeof item === "string" && item.trim()) {
+            out.add(item.trim().toLowerCase());
+          }
+        }
+        return out;
+      }
+    } catch {
+      // Fall through to comma-separated parsing.
+    }
+  }
+  for (const part of trimmed.split(",")) {
+    const clean = part.trim().toLowerCase();
+    if (clean) out.add(clean);
+  }
+  return out;
+}
+
+export function serializeTrustedRemoteHosts(hosts: ReadonlySet<string>): string {
+  const sorted = Array.from(hosts)
+    .map((h) => h.trim().toLowerCase())
+    .filter((h) => h.length > 0)
+    .sort();
+  return JSON.stringify(sorted);
+}
+
+/**
+ * Validates a remote OpenAI-compatible server URL for the web editor:
+ * - Requires `https://` when the editor is served over HTTPS (explaining mixed-content).
+ * - Allows `http://` only when the editor is served from localhost for development.
+ * - Normalizes bare origins (e.g. `https://ollama.example.com`) to `/v1`.
+ */
+export function validateWebRemoteEndpoint(
+  rawEndpoint: string,
+  pageLocation?: PageLocationLike,
+): WebEndpointValidationResult {
+  const trimmed = rawEndpoint.trim();
+  if (!trimmed) {
+    return { ok: false, error: "Server URL cannot be empty." };
+  }
+  if (/\s/.test(trimmed)) {
+    return { ok: false, error: "Invalid server URL: URL cannot contain whitespace." };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      ok: false,
+      error: "Invalid server URL. Enter a full https:// (or http:// on localhost) URL, e.g. https://ollama.example.com/v1.",
+    };
+  }
+
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return {
+      ok: false,
+      error: `Only https:// or http:// server URLs are supported; got '${parsed.protocol}'.`,
+    };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: "Server URL cannot contain embedded credentials." };
+  }
+  if (parsed.search || parsed.hash) {
+    return { ok: false, error: "Server URL cannot include query strings or fragments." };
+  }
+
+  const loc: PageLocationLike = pageLocation ??
+    (typeof window !== "undefined" && window.location
+      ? { protocol: window.location.protocol, hostname: window.location.hostname }
+      : { protocol: "https:", hostname: "timrodenbroeker.github.io" });
+
+  const isPageHttps = loc.protocol.toLowerCase() === "https:";
+  const isPageLocalhost = isLoopbackHostname(loc.hostname);
+
+  if (parsed.protocol === "http:") {
+    if (isPageHttps) {
+      return {
+        ok: false,
+        error:
+          "Plain http:// servers are blocked when the editor is served over HTTPS (browsers block mixed content). Use an https:// server URL, or run the editor locally on http://localhost for development.",
+      };
+    }
+    if (!isPageLocalhost) {
+      return {
+        ok: false,
+        error:
+          "Plain http:// model servers are only allowed when the editor is served from localhost for development. Use an https:// server URL.",
+      };
+    }
+  }
+
+  const hostKey = parsed.host.toLowerCase();
+  const hostname = parsed.hostname.toLowerCase();
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  const normalizedPath = cleanPath.length === 0 ? "/v1" : cleanPath;
+  const baseUrl = `${parsed.protocol}//${hostKey}${normalizedPath}`;
+
+  return {
+    ok: true,
+    baseUrl,
+    protocol: parsed.protocol,
+    hostname,
+    hostKey,
+    isLoopback: isLoopbackHostname(hostname),
+  };
+}
+
+/**
+ * Returns Cloudflare Access headers ONLY when both ID and Secret are non-empty,
+ * contain no CR/LF characters, and `creds.hostKey` matches `targetHostKey`.
+ */
+export function buildCfAccessHeadersForHost(
+  creds: CfAccessCredentials | null | undefined,
+  targetHostKey: string,
+): Record<string, string> {
+  if (!creds) return {};
+  const boundHost = creds.hostKey.trim().toLowerCase();
+  const target = targetHostKey.trim().toLowerCase();
+  const clientId = creds.clientId.trim();
+  const clientSecret = creds.clientSecret.trim();
+  if (
+    !boundHost ||
+    boundHost !== target ||
+    !clientId ||
+    !clientSecret ||
+    /[\r\n]/.test(clientId) ||
+    /[\r\n]/.test(clientSecret)
+  ) {
+    return {};
+  }
+  return {
+    "CF-Access-Client-Id": clientId,
+    "CF-Access-Client-Secret": clientSecret,
+  };
+}
+
+function extractModelContextWindow(item: Record<string, unknown>): number | null {
+  const meta =
+    item.meta && typeof item.meta === "object"
+      ? (item.meta as Record<string, unknown>)
+      : null;
+  const candidates = [
+    item.n_ctx,
+    meta?.n_ctx,
+    item.context_length,
+    item.max_model_len,
+    item.max_context_length,
+    item.context_window,
+    meta?.context_length,
+  ];
+  for (const val of candidates) {
+    if (typeof val === "number" && Number.isFinite(val) && val >= 512) {
+      return Math.min(262_144, Math.floor(val));
+    }
+  }
+  return null;
+}
+
+function looksLikeHtmlAuthGate(contentType: string, body: string): boolean {
+  const ct = contentType.toLowerCase();
+  const trimmed = body.trimStart().toLowerCase();
+  return (
+    ct.includes("text/html") ||
+    trimmed.startsWith("<!doctype html") ||
+    trimmed.startsWith("<html") ||
+    trimmed.includes("cloudflareaccess.com") ||
+    trimmed.includes("cloudflare access")
+  );
+}
+
+export interface RemoteCoachBackendOptions {
+  endpoint?: string;
+  trustedHosts?: Set<string>;
+  cfAccess?: CfAccessCredentials | null;
+  pageLocation?: PageLocationLike;
+  fetchFn?: typeof fetch;
+}
+
+/**
+ * OpenAI-compatible remote server backend for the web editor.
+ * Never imports or loads WebLLM. Enforces HTTPS-only on HTTPS pages,
+ * per-host user confirmation before any request, and host-scoped optional
+ * Cloudflare Access service-token headers.
+ */
+export class RemoteCoachBackend implements CoachBackend {
+  readonly kind = "remote" as const;
+  private endpoint: string;
+  private trustedHosts: Set<string>;
+  private cfAccess: CfAccessCredentials | null;
+  private pageLocation?: PageLocationLike;
+  private fetchFn: typeof fetch;
+  private availableModels: string[] = [];
+  private modelContextWindows = new Map<string, number>();
+  private activeAbort: AbortController | null = null;
+
+  constructor(opts: RemoteCoachBackendOptions = {}) {
+    this.endpoint = opts.endpoint ?? "";
+    this.trustedHosts = opts.trustedHosts ?? new Set<string>();
+    this.cfAccess = opts.cfAccess ?? null;
+    this.pageLocation = opts.pageLocation;
+    this.fetchFn =
+      opts.fetchFn ??
+      ((input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init));
+  }
+
+  getEndpoint(): string {
+    return this.endpoint;
+  }
+
+  setEndpoint(endpoint: string): void {
+    const trimmed = endpoint.trim();
+    if (trimmed !== this.endpoint) {
+      this.endpoint = trimmed;
+      this.availableModels = [];
+      this.modelContextWindows.clear();
+    }
+  }
+
+  setTrustedHosts(hosts: Set<string>): void {
+    this.trustedHosts = hosts;
+  }
+
+  trustHost(hostKey: string): void {
+    const clean = hostKey.trim().toLowerCase();
+    if (clean) {
+      this.trustedHosts.add(clean);
+    }
+  }
+
+  isHostTrusted(hostKey: string): boolean {
+    return this.trustedHosts.has(hostKey.trim().toLowerCase());
+  }
+
+  setCfAccess(creds: CfAccessCredentials | null): void {
+    this.cfAccess = creds;
+  }
+
+  getAvailableModels(): string[] {
+    return [...this.availableModels];
+  }
+
+  validateEndpoint(rawEndpoint = this.endpoint): WebEndpointValidationResult {
+    return validateWebRemoteEndpoint(rawEndpoint, this.pageLocation);
+  }
+
+  private assertConfirmedEndpoint(rawEndpoint = this.endpoint): ValidatedWebEndpoint {
+    const res = this.validateEndpoint(rawEndpoint);
+    if (!res.ok) {
+      throw new Error(res.error);
+    }
+    if (!this.trustedHosts.has(res.hostKey)) {
+      throw new Error(
+        `Confirmation required before sending sketch code to remote host '${res.hostKey}'.`,
+      );
+    }
+    return res;
+  }
+
+  isModelLoaded(modelId: string): boolean {
+    if (!modelId.trim()) return false;
+    const res = this.validateEndpoint();
+    return res.ok && this.trustedHosts.has(res.hostKey);
+  }
+
+  activeContextWindow(modelId: string): number {
+    return this.modelContextWindows.get(modelId.trim()) ?? DEFAULT_COACH_CONTEXT_WINDOW;
+  }
+
+  async hasModelCached(_modelId: string): Promise<boolean> {
+    return false;
+  }
+
+  async loadModel(_modelId: string, onProgress: (p: CoachInitProgress) => void): Promise<void> {
+    // Remote server requires no WebLLM download or browser weights.
+    this.assertConfirmedEndpoint();
+    onProgress({ progress: 1, text: "Remote server ready." });
+  }
+
+  async fetchModels(rawEndpoint = this.endpoint): Promise<RemoteModelsResult> {
+    const validated = this.assertConfirmedEndpoint(rawEndpoint);
+    const cfHeaders = buildCfAccessHeadersForHost(this.cfAccess, validated.hostKey);
+    const hasCfAuth = Object.keys(cfHeaders).length > 0;
+    const url = `${validated.baseUrl}/models`;
+
+    let resp: Response;
+    try {
+      resp = await this.fetchFn(url, {
+        method: "GET",
+        mode: "cors",
+        redirect: hasCfAuth ? "manual" : "follow",
+        headers: {
+          Accept: "application/json",
+          ...cfHeaders,
+        },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`Remote server request failed (${validated.baseUrl}/models): ${msg}`);
+    }
+
+    if (resp.type === "opaqueredirect" || (resp.status >= 300 && resp.status < 400)) {
+      throw new Error(
+        `Remote server at ${validated.baseUrl} returned an authentication redirect (opaque redirect / HTTP ${resp.status}; possible Cloudflare Access).`,
+      );
+    }
+    if (!resp.ok) {
+      const detail = (await resp.text().catch(() => "")).trim();
+      throw new Error(
+        detail
+          ? `Remote server at ${validated.baseUrl} returned HTTP ${resp.status} for /models: ${detail}`
+          : `Remote server at ${validated.baseUrl} returned HTTP ${resp.status} for /models.`,
+      );
+    }
+
+    const contentType = resp.headers.get("content-type") ?? "";
+    const body = await resp.text();
+    if (looksLikeHtmlAuthGate(contentType, body)) {
+      throw new Error(
+        `Remote server at ${validated.baseUrl} returned an HTML authentication gate instead of /models JSON (possible Cloudflare Access).`,
+      );
+    }
+
+    let parsed: { data?: unknown };
+    try {
+      parsed = JSON.parse(body) as { data?: unknown };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`Unexpected /models JSON from ${validated.baseUrl}: ${msg}`);
+    }
+
+    const ids = new Set<string>();
+    const contextWindows = new Map<string, number>();
+    if (Array.isArray(parsed.data)) {
+      for (const rawItem of parsed.data) {
+        if (!rawItem || typeof rawItem !== "object") continue;
+        const item = rawItem as Record<string, unknown>;
+        const id = typeof item.id === "string" ? item.id.trim() : "";
+        if (!id) continue;
+        ids.add(id);
+        const ctx = extractModelContextWindow(item);
+        if (ctx !== null) {
+          contextWindows.set(id, ctx);
+        }
+      }
+    }
+
+    const sorted = Array.from(ids).sort();
+    this.availableModels = sorted;
+    this.modelContextWindows = contextWindows;
+    return { models: sorted, contextWindows };
+  }
+
+  async streamChat(opts: CoachStreamOptions): Promise<string> {
+    const validated = this.assertConfirmedEndpoint();
+    const modelId = opts.modelId.trim();
+    if (!modelId) {
+      throw new Error("No model selected. Pick a model from your remote server first.");
+    }
+
+    const messages: Array<{ role: "system" | "user" | "assistant"; content: string }> = [
+      { role: "system", content: opts.prompt.systemPrompt },
+      ...opts.prompt.historyMessages.map((m) => ({ role: m.role, content: m.content })),
+      { role: "user", content: opts.prompt.userPrompt },
+    ];
+
+    const disableThinking = isThinkingCapableModel(modelId);
+    const payload: Record<string, unknown> = {
+      model: modelId,
+      stream: true,
+      temperature: 0.2,
+      messages,
+    };
+    if (opts.prompt.contextWindow > 0) {
+      payload.options = { num_ctx: opts.prompt.contextWindow };
+    }
+    if (disableThinking) {
+      payload.chat_template_kwargs = { enable_thinking: false };
+      payload.reasoning_effort = "none";
+    }
+
+    const cfHeaders = buildCfAccessHeadersForHost(this.cfAccess, validated.hostKey);
+    const hasCfAuth = Object.keys(cfHeaders).length > 0;
+    const url = `${validated.baseUrl}/chat/completions`;
+
+    const localAbort = new AbortController();
+    this.activeAbort = localAbort;
+    const onExternalAbort = (): void => localAbort.abort();
+    opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+
+    try {
+      let resp: Response;
+      try {
+        resp = await this.fetchFn(url, {
+          method: "POST",
+          mode: "cors",
+          redirect: hasCfAuth ? "manual" : "follow",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "text/event-stream, application/json",
+            ...cfHeaders,
+          },
+          body: JSON.stringify(payload),
+          signal: localAbort.signal,
+        });
+      } catch (err) {
+        if (opts.signal.aborted || localAbort.signal.aborted) {
+          return "";
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(`Remote server request failed (${validated.baseUrl}/chat/completions): ${msg}`);
+      }
+
+      if (resp.type === "opaqueredirect" || (resp.status >= 300 && resp.status < 400)) {
+        throw new Error(
+          `Remote server at ${validated.baseUrl} returned an authentication redirect (opaque redirect / HTTP ${resp.status}; possible Cloudflare Access).`,
+        );
+      }
+      if (!resp.ok) {
+        const detail = (await resp.text().catch(() => "")).trim();
+        throw new Error(
+          detail
+            ? `Remote server at ${validated.baseUrl} returned HTTP ${resp.status} for model '${modelId}': ${detail}`
+            : `Remote server at ${validated.baseUrl} returned HTTP ${resp.status} for model '${modelId}'.`,
+        );
+      }
+
+      const contentType = (resp.headers.get("content-type") ?? "").toLowerCase();
+      if (contentType.includes("text/html")) {
+        throw new Error(
+          `Remote server at ${validated.baseUrl} returned an HTML authentication gate instead of a chat stream (possible Cloudflare Access).`,
+        );
+      }
+
+      let accumulated = "";
+      let sawReasoningContent = false;
+
+      const handleParsedChunk = (parsed: unknown): void => {
+        if (!parsed || typeof parsed !== "object") return;
+        const choices = (parsed as { choices?: unknown }).choices;
+        if (!Array.isArray(choices) || choices.length === 0) return;
+        const first = choices[0] as {
+          delta?: { content?: string | null; reasoning_content?: string | null };
+          message?: { content?: string | null; reasoning_content?: string | null };
+        };
+        if (first.delta?.reasoning_content || first.message?.reasoning_content) {
+          sawReasoningContent = true;
+        }
+        const piece = first.delta?.content ?? first.message?.content ?? "";
+        if (piece) {
+          accumulated += piece;
+          opts.onDelta(piece);
+        }
+      };
+
+      if (contentType.includes("application/json") && !contentType.includes("event-stream")) {
+        const rawText = await resp.text();
+        try {
+          handleParsedChunk(JSON.parse(rawText));
+        } catch {
+          // Ignore malformed JSON body.
+        }
+        if (!opts.signal.aborted && accumulated.trim().length === 0 && sawReasoningContent) {
+          throw new Error(
+            "The model returned only hidden reasoning tokens and no visible answer.",
+          );
+        }
+        return accumulated;
+      }
+
+      const processLine = (line: string): boolean => {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith(":")) return false;
+        let data: string;
+        if (trimmed.startsWith("data:")) {
+          data = trimmed.slice(5).trim();
+        } else if (trimmed.startsWith("{")) {
+          data = trimmed;
+        } else {
+          return false;
+        }
+        if (data === "[DONE]") {
+          return true;
+        }
+        try {
+          handleParsedChunk(JSON.parse(data));
+        } catch {
+          // Ignore non-JSON keepalive lines.
+        }
+        return false;
+      };
+
+      if (resp.body && typeof resp.body.getReader === "function") {
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let done = false;
+        while (!done) {
+          if (opts.signal.aborted || localAbort.signal.aborted) {
+            try {
+              await reader.cancel();
+            } catch {
+              // Ignore cancel errors.
+            }
+            break;
+          }
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          buffer += decoder.decode(chunk.value, { stream: true });
+          let nl = buffer.indexOf("\n");
+          while (nl !== -1) {
+            const line = buffer.slice(0, nl);
+            buffer = buffer.slice(nl + 1);
+            if (processLine(line)) {
+              done = true;
+              break;
+            }
+            nl = buffer.indexOf("\n");
+          }
+        }
+        buffer += decoder.decode();
+        if (!done && buffer.trim()) {
+          for (const line of buffer.split("\n")) {
+            if (processLine(line)) break;
+          }
+        }
+      } else {
+        const fullText = await resp.text();
+        for (const line of fullText.split("\n")) {
+          if (processLine(line)) break;
+        }
+      }
+
+      if (!opts.signal.aborted && accumulated.trim().length === 0 && sawReasoningContent) {
+        throw new Error(
+          "The model returned only hidden reasoning tokens and no visible answer.",
+        );
+      }
+      return accumulated;
+    } finally {
+      opts.signal.removeEventListener("abort", onExternalAbort);
+      if (this.activeAbort === localAbort) {
+        this.activeAbort = null;
+      }
+    }
+  }
+
+  interrupt(): void {
+    if (this.activeAbort) {
+      this.activeAbort.abort();
+      this.activeAbort = null;
+    }
+  }
+
+  async unload(): Promise<void> {
+    this.interrupt();
+  }
+
+  async removeModel(_modelId: string): Promise<void> {
+    this.interrupt();
+    this.availableModels = [];
+    this.modelContextWindows.clear();
   }
 }
 
