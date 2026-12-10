@@ -190,7 +190,15 @@ for p in "${RLIB_PREFIXES[@]}"; do
 done
 
 echo "Precompiling libhipparchia_sketch.rlib and allocator_shim.o with rustc.wasm..."
-node --no-warnings --input-type=module - "$DIST_DIR/rustc.wasm" "$SYSROOT_FULL" "$WORK_DIR" "$REPO_ROOT" <<'JS'
+# Node 20/22 (V8 11/12) can trigger synchronous GC inside node:wasi V8 Fast API
+# callbacks (NgLibMemoryManager -> AdjustAmountOfExternalAllocatedMemory ->
+# CollectGarbage), crashing with SIGABRT (Node 20) or SIGSEGV (Node 22).
+# Disabling TurboFan fast API calls keeps WASI syscalls on safepointed slow paths.
+NODE_WASI_FLAGS=(--no-warnings)
+if node --no-turbo-fast-api-calls -e "" >/dev/null 2>&1; then
+  NODE_WASI_FLAGS+=(--no-turbo-fast-api-calls)
+fi
+node "${NODE_WASI_FLAGS[@]}" --input-type=module - "$DIST_DIR/rustc.wasm" "$SYSROOT_FULL" "$WORK_DIR" "$REPO_ROOT" <<'JS'
 import { WASI } from "node:wasi";
 import { readFileSync, readdirSync, copyFileSync } from "node:fs";
 import { join } from "node:path";
