@@ -59,6 +59,11 @@ pub struct EditorSettings {
     /// Optional explicit `-ngl` GPU layer offload for the built-in `llama-server`
     /// (`None` = full offload; lower values reduce GPU contention with animating sketches).
     pub ai_gpu_layers: Option<u32>,
+    /// Cached max GPU memory (in MiB) reported by bundled `llama-server --list-devices`
+    /// (`Some(0)` means detection ran and found no qualifying GPU or failed).
+    pub ai_gpu_vram_mib: Option<u64>,
+    /// App version (`CARGO_PKG_VERSION`) under which `ai_gpu_vram_mib` was probed.
+    pub ai_gpu_vram_app_version: Option<String>,
     /// Off switch (`update_check=off`) disabling automatic update checks on launch.
     pub update_check_disabled: bool,
     /// Unix timestamp (seconds) of the last completed GitHub release update check.
@@ -68,6 +73,18 @@ pub struct EditorSettings {
 }
 
 impl EditorSettings {
+    /// Returns the cached GPU VRAM detection result for `app_version`:
+    /// - `None` if no probe has been cached for this app version yet.
+    /// - `Some(Some(mib))` if a GPU with `mib > 0` MiB was cached for this app version.
+    /// - `Some(None)` if detection ran for this app version and found no GPU / failed.
+    pub fn cached_gpu_vram_mib(&self, app_version: &str) -> Option<Option<u64>> {
+        if self.ai_gpu_vram_app_version.as_deref() != Some(app_version) {
+            return None;
+        }
+        let mib = self.ai_gpu_vram_mib?;
+        Some((mib > 0).then_some(mib))
+    }
+
     /// Default cross-platform settings file path:
     /// `<config_dir>/hipparchia-editor/settings.txt`.
     pub fn default_path() -> PathBuf {
@@ -159,6 +176,14 @@ impl EditorSettings {
                         settings.ai_gpu_layers = Some(n);
                     }
                 }
+                "ai_gpu_vram_mib" => {
+                    if let Ok(n) = value.parse::<u64>() {
+                        settings.ai_gpu_vram_mib = Some(n);
+                    }
+                }
+                "ai_gpu_vram_app_version" if !value.is_empty() => {
+                    settings.ai_gpu_vram_app_version = Some(value.to_string());
+                }
                 "update_check" => match value.to_ascii_lowercase().as_str() {
                     "off" | "disabled" | "false" | "0" => settings.update_check_disabled = true,
                     "on" | "enabled" | "true" | "1" => settings.update_check_disabled = false,
@@ -217,6 +242,14 @@ impl EditorSettings {
         if let Some(layers) = self.ai_gpu_layers {
             out.push_str(&format!("ai_gpu_layers={layers}\n"));
         }
+        if let Some(vram) = self.ai_gpu_vram_mib {
+            out.push_str(&format!("ai_gpu_vram_mib={vram}\n"));
+        }
+        if let Some(ver) = &self.ai_gpu_vram_app_version {
+            if !ver.trim().is_empty() {
+                out.push_str(&format!("ai_gpu_vram_app_version={}\n", ver.trim()));
+            }
+        }
         if self.update_check_disabled {
             out.push_str("update_check=off\n");
         }
@@ -255,6 +288,8 @@ mod tests {
             ai_endpoint: Some("http://localhost:8080/v1".to_string()),
             ai_model: Some("llama3.2:1b".to_string()),
             ai_gpu_layers: Some(16),
+            ai_gpu_vram_mib: Some(32_579),
+            ai_gpu_vram_app_version: Some("0.1.0".to_string()),
             update_check_disabled: true,
             update_last_check: Some(1_700_000_123),
             update_skipped_version: Some("0.2.0".to_string()),
@@ -276,6 +311,8 @@ mod tests {
 
         let loaded = EditorSettings::load_from(&file);
         assert_eq!(loaded, original);
+        assert_eq!(loaded.cached_gpu_vram_mib("0.1.0"), Some(Some(32_579)));
+        assert_eq!(loaded.cached_gpu_vram_mib("0.2.0"), None);
     }
 
     #[test]

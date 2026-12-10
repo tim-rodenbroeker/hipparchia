@@ -11,8 +11,8 @@
 
 use crate::coach::{
     format_coach_error, format_code_rationale_with_state, format_explain_response,
-    CoachHistoryTurn, CoachMode, CodeDiffSummary, CodeVerifyResult, DiffLineKind,
-    DEFAULT_COACH_CONTEXT_WINDOW, DEFAULT_COACH_ENDPOINT, DEFAULT_COACH_MODEL,
+    format_hint_response, CoachHistoryTurn, CoachMode, CodeDiffSummary, CodeVerifyResult,
+    DiffLineKind, DEFAULT_COACH_CONTEXT_WINDOW, DEFAULT_COACH_ENDPOINT, DEFAULT_COACH_MODEL,
 };
 use crate::coach_catalogue::CoachRefDoc;
 use crate::coach_format::{
@@ -20,8 +20,8 @@ use crate::coach_format::{
 };
 use crate::coach_models::{
     check_disk_space_for_model, default_builtin_model, default_models_dir, format_bytes_compact,
-    is_model_downloaded, resolve_builtin_model, visible_builtin_models, CoachBuiltinModel,
-    DiskSpaceCheck, COACH_BUILTIN_MODELS,
+    is_model_downloaded, resolve_builtin_model, visible_builtin_models_for_gpu, CoachBuiltinModel,
+    DiskSpaceCheck, COACH_BUILTIN_MODELS, RETIRED_BUILTIN_MODELS,
 };
 use crate::plugin::{CommandSpec, EditorPlugin, KeybindingSpec, PaneSlot, PaneSpec, PluginRegistry};
 use crate::settings::CoachEngine;
@@ -175,7 +175,8 @@ impl CoachTurn {
                     format_code_rationale_with_state(&self.raw_response, true)
                 }
             }
-            CoachMode::Hint => split.answer,
+            CoachMode::Hint => format_hint_response(&self.raw_response, !self.streaming),
+            CoachMode::Ask => split.answer,
         };
 
         let key = (self.answer_text.len(), hash_str(&self.answer_text));
@@ -203,6 +204,7 @@ pub struct CoachPaneState {
     pub builtin_model_id: String,
     pub draft_builtin_model_id: String,
     pub experimental_models: bool,
+    pub detected_gpu_vram_mib: Option<u64>,
     pub pending_download_confirm_model_id: Option<String>,
     pub downloaded_model_ids: HashSet<String>,
     pub disk_space_check: Option<DiskSpaceCheck>,
@@ -264,6 +266,7 @@ impl Default for CoachPaneState {
             builtin_model_id: default_builtin.clone(),
             draft_builtin_model_id: default_builtin,
             experimental_models: false,
+            detected_gpu_vram_mib: None,
             pending_download_confirm_model_id: None,
             downloaded_model_ids: HashSet::new(),
             disk_space_check: None,
@@ -309,10 +312,13 @@ impl CoachPaneState {
         self.bundled_llama_path.is_some()
     }
 
-    /// Re-scans `models_dir` to update which curated GGUF models exist on disk.
+    /// Re-scans `models_dir` to update which curated and retired GGUF models exist on disk.
     pub fn refresh_downloaded_models(&mut self) {
         self.downloaded_model_ids.clear();
-        for model in COACH_BUILTIN_MODELS {
+        for model in COACH_BUILTIN_MODELS
+            .iter()
+            .chain(RETIRED_BUILTIN_MODELS.iter())
+        {
             if is_model_downloaded(&self.models_dir, model) {
                 self.downloaded_model_ids.insert(model.id.to_string());
             }
@@ -331,13 +337,21 @@ impl CoachPaneState {
     }
 
     /// Returns the curated models currently visible in the picker (hides experimental
-    /// models unless `experimental_models` is enabled or already downloaded).
+    /// models unless `experimental_models` is enabled or already downloaded, hides
+    /// GPU-VRAM-gated models unless detected GPU memory meets the threshold or already
+    /// downloaded, and shows retired models only when already downloaded on disk).
     pub fn visible_models(&self) -> Vec<&'static CoachBuiltinModel> {
-        let mut models = visible_builtin_models(self.experimental_models);
+        let mut models =
+            visible_builtin_models_for_gpu(self.experimental_models, self.detected_gpu_vram_mib);
         for m in COACH_BUILTIN_MODELS {
-            if m.experimental
-                && !self.experimental_models
-                && self.is_builtin_downloaded(m.id)
+            if self.is_builtin_downloaded(m.id)
+                && !models.iter().any(|existing| existing.id == m.id)
+            {
+                models.push(m);
+            }
+        }
+        for m in RETIRED_BUILTIN_MODELS {
+            if self.is_builtin_downloaded(m.id)
                 && !models.iter().any(|existing| existing.id == m.id)
             {
                 models.push(m);
@@ -349,8 +363,12 @@ impl CoachPaneState {
     /// Requests a download for `model_id`: returns `Some(CoachAction::DownloadBuiltinModel)`
     /// immediately for standard models, or arms `pending_download_confirm_model_id` and
     /// returns `None` when the model requires an explicit pre-download confirmation.
+    /// Retired models are never offered for download.
     pub fn request_model_download(&mut self, model_id: &str) -> Option<CoachAction> {
         let model = resolve_builtin_model(Some(model_id));
+        if model.retired {
+            return None;
+        }
         if model.requires_download_confirm && !self.is_builtin_downloaded(model.id) {
             self.pending_download_confirm_model_id = Some(model.id.to_string());
             None
@@ -667,17 +685,31 @@ pub fn show_coach_opt_in_dialog(
                         desc.push_str(" [INSTALLED]");
                     }
                     let text_color = if selected { palette.fg } else { palette.muted };
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(desc).color(text_color).small())
-                                .frame(false),
-                        )
-                        .clicked()
-                    {
-                        state.draft_builtin_model_id = model.id.to_string();
-                        state.pending_download_confirm_model_id = None;
-                        state.refresh_disk_space_check(model.id);
-                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(desc).color(text_color).small())
+                                    .frame(false),
+                            )
+                            .clicked()
+                        {
+                            state.draft_builtin_model_id = model.id.to_string();
+                            state.pending_download_confirm_model_id = None;
+                            state.refresh_disk_space_check(model.id);
+                        }
+                        if model.retired && installed {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("[REMOVE]").clicked() {
+                                        action = Some(CoachAction::RemoveBuiltinModel(
+                                            model.id.to_string(),
+                                        ));
+                                    }
+                                },
+                            );
+                        }
+                    });
                 }
 
                 ui.add_space(6.0);
@@ -712,9 +744,14 @@ pub fn show_coach_opt_in_dialog(
                         .stroke(palette.strong_rule())
                         .inner_margin(Margin::same(6))
                         .show(ui, |ui| {
+                            let kind = if selected_model.experimental {
+                                "experimental"
+                            } else {
+                                "large"
+                            };
                             ui.label(
                                 RichText::new(format!(
-                                    "Confirm experimental download: {} ({})",
+                                    "Confirm {kind} download: {} ({})",
                                     selected_model.label,
                                     format_bytes_compact(selected_model.size_bytes),
                                 ))
@@ -726,7 +763,7 @@ pub fn show_coach_opt_in_dialog(
                                 RichText::new(format!(
                                     "Licence: {}. {}.",
                                     selected_model.license,
-                                    selected_model.note.unwrap_or("Experimental model")
+                                    selected_model.note.unwrap_or("Large model download")
                                 ))
                                 .color(palette.muted)
                                 .small(),
@@ -948,12 +985,19 @@ pub fn show_coach_panel(
                             CoachEngine::BuiltIn => {
                                 let current = resolve_builtin_model(Some(&state.builtin_model_id));
                                 let mut selected = current.id.to_string();
+                                let selected_label = if current.retired {
+                                    format!("{} [no longer offered]", current.label)
+                                } else {
+                                    current.label.to_string()
+                                };
                                 egui::ComboBox::from_id_salt("coach_builtin_model_combo")
-                                    .selected_text(RichText::new(current.label).small())
+                                    .selected_text(RichText::new(selected_label).small())
                                     .width(155.0)
                                     .show_ui(ui, |ui| {
                                         for m in state.visible_models() {
-                                            let suffix = if state.is_builtin_downloaded(m.id) {
+                                            let suffix = if m.retired {
+                                                " [no longer offered]"
+                                            } else if state.is_builtin_downloaded(m.id) {
                                                 ""
                                             } else if m.experimental {
                                                 " [experimental]"
@@ -1159,12 +1203,15 @@ pub fn show_coach_panel(
                                     ui.horizontal(|ui| {
                                         let name_color =
                                             if is_selected { palette.fg } else { palette.muted };
-                                        let label = format!(
+                                        let mut label = format!(
                                             "{} ({}, {})",
                                             model.label,
                                             format_bytes_compact(model.size_bytes),
                                             model.license
                                         );
+                                        if model.retired {
+                                            label.push_str(" [no longer offered]");
+                                        }
                                         ui.label(RichText::new(label).color(name_color).small());
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
@@ -1189,7 +1236,8 @@ pub fn show_coach_panel(
                                                             ),
                                                         );
                                                     }
-                                                } else if downloading_id.is_none()
+                                                } else if !model.retired
+                                                    && downloading_id.is_none()
                                                     && ui.small_button("[DOWNLOAD]").clicked()
                                                 {
                                                     if let Some(dl_act) =
@@ -1201,7 +1249,9 @@ pub fn show_coach_panel(
                                             },
                                         );
                                     });
-                                    if model.experimental {
+                                    if (model.experimental || model.requires_download_confirm)
+                                        && !model.retired
+                                    {
                                         if let Some(note) = model.note {
                                             ui.label(
                                                 RichText::new(format!("  {note}"))
@@ -1209,6 +1259,31 @@ pub fn show_coach_panel(
                                                     .small(),
                                             );
                                         }
+                                    }
+                                    if !is_downloaded
+                                        && model.requires_download_confirm
+                                        && state.pending_download_confirm_model_id.as_deref()
+                                            == Some(model.id)
+                                    {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "  Confirm {} download?",
+                                                    format_bytes_compact(model.size_bytes)
+                                                ))
+                                                .color(palette.fg)
+                                                .small(),
+                                            );
+                                            if ui.small_button("[CONFIRM & DOWNLOAD]").clicked() {
+                                                state.pending_download_confirm_model_id = None;
+                                                action = Some(CoachAction::DownloadBuiltinModel(
+                                                    model.id.to_string(),
+                                                ));
+                                            }
+                                            if ui.small_button("[CANCEL]").clicked() {
+                                                state.pending_download_confirm_model_id = None;
+                                            }
+                                        });
                                     }
                                 }
                                 ui.add_space(2.0);
@@ -1544,6 +1619,9 @@ pub fn show_coach_panel(
                                     }
                                     CoachMode::Code => {
                                         "CODE mode: suggests a minimal fix, shows changed lines, and compiles with rustc before [APPLY] appears."
+                                    }
+                                    CoachMode::Ask => {
+                                        "Ask a question about your sketch, or choose [HINT], [EXPLAIN], or [CODE]."
                                     }
                                 };
                                 ui.add(
@@ -2198,6 +2276,34 @@ mod tests {
             state.pending_download_confirm_model_id.as_deref(),
             Some("codestral-22b")
         );
+    }
+
+    #[test]
+    fn retired_models_hidden_until_present_on_disk_and_never_downloadable() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut state = CoachPaneState {
+            models_dir: temp.path().to_path_buf(),
+            ..CoachPaneState::default()
+        };
+        state.refresh_downloaded_models();
+        assert!(!state.visible_models().iter().any(|m| m.id == "qwen2.5-coder-1.5b"));
+        assert_eq!(state.request_model_download("qwen2.5-coder-1.5b"), None);
+
+        // Once present on disk, the retired model appears with its "no longer offered" tag.
+        let legacy = crate::coach_models::find_builtin_model("qwen2.5-coder-1.5b").expect("legacy");
+        std::fs::write(
+            crate::coach_models::model_file_path(temp.path(), legacy),
+            b"gguf",
+        )
+        .expect("write");
+        state.refresh_downloaded_models();
+        let listed = state
+            .visible_models()
+            .into_iter()
+            .find(|m| m.id == "qwen2.5-coder-1.5b")
+            .expect("installed retired model should stay visible for removal");
+        assert!(listed.retired);
+        assert_eq!(listed.note, Some("no longer offered"));
     }
 
     #[test]

@@ -8,74 +8,162 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+/// Metadata for one file part of a curated GGUF model (single-file models have 1 part;
+/// split GGUFs such as Qwen4-35B-A3B have multiple sequential parts loaded via part 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoachModelPart {
+    pub filename: &'static str,
+    pub url: &'static str,
+    pub size_bytes: u64,
+    pub sha256: &'static str,
+}
+
+/// Minimum detected GPU memory (in MiB) required before offering `Qwen4-35B-A3B`.
+/// 31 GiB (31,744 MiB) admits 32 GB GPUs (e.g. RTX 5090 reporting 32,579 MiB) and
+/// 48–64+ GB Apple Silicon Macs while hiding it on 24 GB GPUs and 24 GB Macs.
+pub const QWEN4_35B_A3B_MIN_VRAM_MIB: u64 = 31 * 1024;
+
+const QWEN4_35B_A3B_PARTS: &[CoachModelPart] = &[
+    CoachModelPart {
+        filename: "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+        url: "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+        size_bytes: 10_948_032,
+        sha256: "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c",
+    },
+    CoachModelPart {
+        filename: "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+        url: "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+        size_bytes: 27_989_660_224,
+        sha256: "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634",
+    },
+    CoachModelPart {
+        filename: "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+        url: "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+        size_bytes: 4_897_230_240,
+        sha256: "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7",
+    },
+];
+
 /// Metadata for a curated GGUF (Q4_K_M) model supported by the built-in `llama-server`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoachBuiltinModel {
     pub id: &'static str,
     pub label: &'static str,
     pub quant: &'static str,
+    /// Filename passed to `llama-server -m` (for split GGUFs, this is part 1).
     pub filename: &'static str,
     pub url: &'static str,
+    /// Total download size in bytes across all parts.
     pub size_bytes: u64,
     pub sha256: &'static str,
+    /// Optional explicit multi-part list for split GGUFs (empty for single-file models).
+    pub parts: &'static [CoachModelPart],
     pub license: &'static str,
     pub recommended_ram_gb: u32,
     pub note: Option<&'static str>,
     pub is_default: bool,
     pub experimental: bool,
     pub requires_download_confirm: bool,
+    pub retired: bool,
+    /// Optional minimum detected GPU VRAM (in MiB) required to show this model in the picker.
+    pub min_gpu_vram_mib: Option<u64>,
 }
 
-/// Editable list of curated GGUF Q4_K_M models (mirrors `web/editor/src/coach.ts`,
-/// plus desktop-only larger/experimental picks).
+/// Editable list of curated GGUF Q4_K_M models, ordered best-first
+/// (mirrors `web/editor/src/coach.ts`, plus desktop-only larger/experimental picks).
 ///
 /// Every URL is pinned to an exact Hugging Face commit SHA with its verified
 /// LFS byte size and SHA-256 digest.
 pub const COACH_BUILTIN_MODELS: &[CoachBuiltinModel] = &[
     CoachBuiltinModel {
-        id: "qwen2.5-coder-1.5b",
-        label: "Qwen2.5-Coder 1.5B",
+        id: "gemma-4-e4b",
+        label: "Gemma 4 E4B",
         quant: "Q4_K_M",
-        filename: "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf",
-        url: "https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/f86cb2c1fa58255f8052cc32aeede1b7482d4361/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf",
-        size_bytes: 1_117_320_768,
-        sha256: "cc324af070c2ecbfd324a30884d2f951a7ff756aba85cb811a6ec436933bb046",
+        filename: "gemma-4-E4B-it-Q4_K_M.gguf",
+        url: "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/bfc15c382204943c3a8fff0c750b94ae2364d7a3/gemma-4-E4B-it-Q4_K_M.gguf",
+        size_bytes: 4_977_171_584,
+        sha256: "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87",
+        parts: &[],
         license: "Apache-2.0",
-        recommended_ram_gb: 8,
+        recommended_ram_gb: 12,
         note: Some("default"),
         is_default: true,
         experimental: false,
         requires_download_confirm: false,
+        retired: false,
+        min_gpu_vram_mib: None,
     },
     CoachBuiltinModel {
-        id: "qwen2.5-coder-0.5b",
-        label: "Qwen2.5-Coder 0.5B",
+        id: "qwen4-35b-a3b",
+        label: "Qwen4-35B-A3B",
         quant: "Q4_K_M",
-        filename: "qwen2.5-coder-0.5b-instruct-q4_k_m.gguf",
-        url: "https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF/resolve/ebb2015119c907b064c512bf053e945850b5875f/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf",
-        size_bytes: 491_400_064,
-        sha256: "1d9614638d18024d0fbb36575a15f1302a3adf044df10345688ec4f6e1c4ff32",
+        filename: "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+        url: "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+        size_bytes: 32_897_838_496,
+        sha256: "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c",
+        parts: QWEN4_35B_A3B_PARTS,
         license: "Apache-2.0",
-        recommended_ram_gb: 4,
-        note: Some("lightweight"),
+        recommended_ram_gb: 32,
+        note: Some("large, ~31 GB download"),
+        is_default: false,
+        experimental: false,
+        requires_download_confirm: true,
+        retired: false,
+        min_gpu_vram_mib: Some(QWEN4_35B_A3B_MIN_VRAM_MIB),
+    },
+    CoachBuiltinModel {
+        id: "gemma-4-e2b",
+        label: "Gemma 4 E2B",
+        quant: "Q4_K_M",
+        filename: "gemma-4-E2B-it-Q4_K_M.gguf",
+        url: "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/0314792d7f1f7e229411f620751375812bb9faf2/gemma-4-E2B-it-Q4_K_M.gguf",
+        size_bytes: 3_106_738_272,
+        sha256: "740185b21d22ceb83a11c3aa62ad5842ef32c70f6096d756bbee85a1e4ec34b8",
+        parts: &[],
+        license: "Apache-2.0",
+        recommended_ram_gb: 8,
+        note: Some("lighter"),
         is_default: false,
         experimental: false,
         requires_download_confirm: false,
+        retired: false,
+        min_gpu_vram_mib: None,
     },
     CoachBuiltinModel {
-        id: "qwen3.5-2b",
-        label: "Qwen3.5 2B",
+        id: "qwen3.5-4b",
+        label: "Qwen3.5 4B",
         quant: "Q4_K_M",
-        filename: "Qwen3.5-2B-Q4_K_M.gguf",
-        url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf",
-        size_bytes: 1_280_835_840,
-        sha256: "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
+        filename: "Qwen3.5-4B-Q4_K_M.gguf",
+        url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf",
+        size_bytes: 2_740_937_888,
+        sha256: "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
+        parts: &[],
         license: "Apache-2.0",
-        recommended_ram_gb: 12,
+        recommended_ram_gb: 8,
         note: None,
         is_default: false,
         experimental: false,
         requires_download_confirm: false,
+        retired: false,
+        min_gpu_vram_mib: None,
+    },
+    CoachBuiltinModel {
+        id: "qwen3-4b",
+        label: "Qwen3 4B",
+        quant: "Q4_K_M",
+        filename: "Qwen3-4B-Q4_K_M.gguf",
+        url: "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/bc640142c66e1fdd12af0bd68f40445458f3869b/Qwen3-4B-Q4_K_M.gguf",
+        size_bytes: 2_497_280_256,
+        sha256: "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5",
+        parts: &[],
+        license: "Apache-2.0",
+        recommended_ram_gb: 8,
+        note: None,
+        is_default: false,
+        experimental: false,
+        requires_download_confirm: false,
+        retired: false,
+        min_gpu_vram_mib: None,
     },
     CoachBuiltinModel {
         id: "ministral-3-3b",
@@ -85,42 +173,15 @@ pub const COACH_BUILTIN_MODELS: &[CoachBuiltinModel] = &[
         url: "https://huggingface.co/mistralai/Ministral-3-3B-Instruct-2512-GGUF/resolve/eb599d408350ea2bb60452cb86be7c7b2fc28227/Ministral-3-3B-Instruct-2512-Q4_K_M.gguf",
         size_bytes: 2_147_023_008,
         sha256: "9ed150d4367e68df0ac8e1540f6ddc65b42d0ee26378329d1ecbca60f93fc5f8",
+        parts: &[],
         license: "Apache-2.0",
         recommended_ram_gb: 8,
         note: None,
         is_default: false,
         experimental: false,
         requires_download_confirm: false,
-    },
-    CoachBuiltinModel {
-        id: "smollm2-1.7b",
-        label: "SmolLM2 1.7B",
-        quant: "Q4_K_M",
-        filename: "smollm2-1.7b-instruct-q4_k_m.gguf",
-        url: "https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B-Instruct-GGUF/resolve/2d4a76a30b4af41ecd395c35725ac11688d4cfe4/smollm2-1.7b-instruct-q4_k_m.gguf",
-        size_bytes: 1_055_609_536,
-        sha256: "decd2598bc2c8ed08c19adc3c8fdd461ee19ed5708679d1c54ef54a5a30d4f33",
-        license: "Apache-2.0",
-        recommended_ram_gb: 8,
-        note: None,
-        is_default: false,
-        experimental: false,
-        requires_download_confirm: false,
-    },
-    CoachBuiltinModel {
-        id: "llama-3.2-1b",
-        label: "Llama 3.2 1B",
-        quant: "Q4_K_M",
-        filename: "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
-        url: "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/067b946cf014b7c697f3654f621d577a3e3afd1c/Llama-3.2-1B-Instruct-Q4_K_M.gguf",
-        size_bytes: 807_694_464,
-        sha256: "6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83",
-        license: "Llama-3.2",
-        recommended_ram_gb: 4,
-        note: None,
-        is_default: false,
-        experimental: false,
-        requires_download_confirm: false,
+        retired: false,
+        min_gpu_vram_mib: None,
     },
     CoachBuiltinModel {
         id: "codestral-22b",
@@ -130,24 +191,150 @@ pub const COACH_BUILTIN_MODELS: &[CoachBuiltinModel] = &[
         url: "https://huggingface.co/bartowski/Codestral-22B-v0.1-GGUF/resolve/0e6abe14d6aeaf2c99d5dc9973205e8e38692d90/Codestral-22B-v0.1-Q4_K_M.gguf",
         size_bytes: 13_341_237_600,
         sha256: "003e48ed892850b80994fcddca2bd6b833b092a4ef2db2853c33a3144245e06c",
+        parts: &[],
         license: "Mistral AI Non-Production License",
         recommended_ram_gb: 16,
         note: Some("experimental - non-production licence, ~13 GB download, needs 16+ GB RAM"),
         is_default: false,
         experimental: true,
         requires_download_confirm: true,
+        retired: false,
+        min_gpu_vram_mib: None,
     },
 ];
 
-/// Returns models visible in the picker for the current `include_experimental` setting.
-pub fn visible_builtin_models(include_experimental: bool) -> Vec<&'static CoachBuiltinModel> {
+/// Previously offered models kept only for users who already downloaded them.
+/// Never offered for new downloads; shown as "no longer offered" with `[REMOVE]`
+/// when present on disk so existing installations keep working and can clean up.
+pub const RETIRED_BUILTIN_MODELS: &[CoachBuiltinModel] = &[
+    CoachBuiltinModel {
+        id: "qwen2.5-coder-1.5b",
+        label: "Qwen2.5-Coder 1.5B",
+        quant: "Q4_K_M",
+        filename: "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf",
+        url: "https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/f86cb2c1fa58255f8052cc32aeede1b7482d4361/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf",
+        size_bytes: 1_117_320_768,
+        sha256: "cc324af070c2ecbfd324a30884d2f951a7ff756aba85cb811a6ec436933bb046",
+        parts: &[],
+        license: "Apache-2.0",
+        recommended_ram_gb: 8,
+        note: Some("no longer offered"),
+        is_default: false,
+        experimental: false,
+        requires_download_confirm: false,
+        retired: true,
+        min_gpu_vram_mib: None,
+    },
+    CoachBuiltinModel {
+        id: "qwen2.5-coder-0.5b",
+        label: "Qwen2.5-Coder 0.5B",
+        quant: "Q4_K_M",
+        filename: "qwen2.5-coder-0.5b-instruct-q4_k_m.gguf",
+        url: "https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF/resolve/ebb2015119c907b064c512bf053e945850b5875f/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf",
+        size_bytes: 491_400_064,
+        sha256: "1d9614638d18024d0fbb36575a15f1302a3adf044df10345688ec4f6e1c4ff32",
+        parts: &[],
+        license: "Apache-2.0",
+        recommended_ram_gb: 4,
+        note: Some("no longer offered"),
+        is_default: false,
+        experimental: false,
+        requires_download_confirm: false,
+        retired: true,
+        min_gpu_vram_mib: None,
+    },
+    CoachBuiltinModel {
+        id: "qwen3.5-2b",
+        label: "Qwen3.5 2B",
+        quant: "Q4_K_M",
+        filename: "Qwen3.5-2B-Q4_K_M.gguf",
+        url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf",
+        size_bytes: 1_280_835_840,
+        sha256: "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
+        parts: &[],
+        license: "Apache-2.0",
+        recommended_ram_gb: 12,
+        note: Some("no longer offered"),
+        is_default: false,
+        experimental: false,
+        requires_download_confirm: false,
+        retired: true,
+        min_gpu_vram_mib: None,
+    },
+    CoachBuiltinModel {
+        id: "smollm2-1.7b",
+        label: "SmolLM2 1.7B",
+        quant: "Q4_K_M",
+        filename: "smollm2-1.7b-instruct-q4_k_m.gguf",
+        url: "https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B-Instruct-GGUF/resolve/2d4a76a30b4af41ecd395c35725ac11688d4cfe4/smollm2-1.7b-instruct-q4_k_m.gguf",
+        size_bytes: 1_055_609_536,
+        sha256: "decd2598bc2c8ed08c19adc3c8fdd461ee19ed5708679d1c54ef54a5a30d4f33",
+        parts: &[],
+        license: "Apache-2.0",
+        recommended_ram_gb: 8,
+        note: Some("no longer offered"),
+        is_default: false,
+        experimental: false,
+        requires_download_confirm: false,
+        retired: true,
+        min_gpu_vram_mib: None,
+    },
+    CoachBuiltinModel {
+        id: "llama-3.2-1b",
+        label: "Llama 3.2 1B",
+        quant: "Q4_K_M",
+        filename: "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/067b946cf014b7c697f3654f621d577a3e3afd1c/Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+        size_bytes: 807_694_464,
+        sha256: "6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83",
+        parts: &[],
+        license: "Llama-3.2",
+        recommended_ram_gb: 4,
+        note: Some("no longer offered"),
+        is_default: false,
+        experimental: false,
+        requires_download_confirm: false,
+        retired: true,
+        min_gpu_vram_mib: None,
+    },
+];
+
+/// Returns all GGUF file parts for `model` (1 part for single-file models, N parts for split GGUFs).
+pub fn model_parts(model: &CoachBuiltinModel) -> Vec<CoachModelPart> {
+    if !model.parts.is_empty() {
+        model.parts.to_vec()
+    } else {
+        vec![CoachModelPart {
+            filename: model.filename,
+            url: model.url,
+            size_bytes: model.size_bytes,
+            sha256: model.sha256,
+        }]
+    }
+}
+
+/// Returns models visible in the picker for the current `include_experimental` setting
+/// and detected GPU memory (`gpu_vram_mib`, `None` hides GPU-gated models).
+pub fn visible_builtin_models_for_gpu(
+    include_experimental: bool,
+    gpu_vram_mib: Option<u64>,
+) -> Vec<&'static CoachBuiltinModel> {
     COACH_BUILTIN_MODELS
         .iter()
-        .filter(|m| include_experimental || !m.experimental)
+        .filter(|m| {
+            (include_experimental || !m.experimental)
+                && m.min_gpu_vram_mib
+                    .is_none_or(|min| gpu_vram_mib.is_some_and(|vram| vram >= min))
+        })
         .collect()
 }
 
-/// Returns the default built-in model (`Qwen2.5-Coder 1.5B`).
+/// Returns models visible in the picker without GPU-gated models (conservative default).
+pub fn visible_builtin_models(include_experimental: bool) -> Vec<&'static CoachBuiltinModel> {
+    visible_builtin_models_for_gpu(include_experimental, None)
+}
+
+/// Returns the default built-in model (`Gemma 4 E4B`).
 pub fn default_builtin_model() -> &'static CoachBuiltinModel {
     COACH_BUILTIN_MODELS
         .iter()
@@ -155,15 +342,47 @@ pub fn default_builtin_model() -> &'static CoachBuiltinModel {
         .unwrap_or(&COACH_BUILTIN_MODELS[0])
 }
 
-/// Finds a built-in model by ID, returning `None` if unknown.
+/// Finds a built-in model by ID across offered and retired models, returning `None` if unknown.
 pub fn find_builtin_model(id: &str) -> Option<&'static CoachBuiltinModel> {
-    COACH_BUILTIN_MODELS.iter().find(|m| m.id == id)
+    COACH_BUILTIN_MODELS
+        .iter()
+        .chain(RETIRED_BUILTIN_MODELS.iter())
+        .find(|m| m.id == id)
 }
 
 /// Finds a built-in model by ID, falling back to [`default_builtin_model`].
 pub fn resolve_builtin_model(id: Option<&str>) -> &'static CoachBuiltinModel {
     id.and_then(find_builtin_model)
         .unwrap_or_else(default_builtin_model)
+}
+
+/// Resolves the initial built-in model at startup:
+/// - Saved offered models are preserved.
+/// - Saved retired models are preserved only while their `.gguf` file is still on disk
+///   so existing users keep working without a forced re-download.
+/// - When no model was saved explicitly and the new default is not downloaded yet,
+///   an already-downloaded retired model is preserved instead of breaking the setup.
+/// - Fresh setups (and removed retired models) fall back to [`default_builtin_model`].
+pub fn resolve_initial_builtin_model(
+    saved_id: Option<&str>,
+    models_dir: &Path,
+) -> &'static CoachBuiltinModel {
+    if let Some(model) = saved_id.and_then(find_builtin_model) {
+        if !model.retired || is_model_downloaded(models_dir, model) {
+            return model;
+        }
+        return default_builtin_model();
+    }
+    let default_model = default_builtin_model();
+    if saved_id.is_none() && !is_model_downloaded(models_dir, default_model) {
+        if let Some(installed_retired) = RETIRED_BUILTIN_MODELS
+            .iter()
+            .find(|m| is_model_downloaded(models_dir, m))
+        {
+            return installed_retired;
+        }
+    }
+    default_model
 }
 
 /// Default local app data directory where downloaded GGUF models are stored:
@@ -186,21 +405,27 @@ pub fn model_part_path(models_dir: &Path, model: &CoachBuiltinModel) -> PathBuf 
     models_dir.join(format!("{}.part", model.filename))
 }
 
-/// Returns `true` when `model`'s `.gguf` file exists on disk with a non-zero size.
+/// Returns `true` when every `.gguf` file part for `model` exists on disk with a non-zero size.
 pub fn is_model_downloaded(models_dir: &Path, model: &CoachBuiltinModel) -> bool {
-    let path = model_file_path(models_dir, model);
-    fs::metadata(&path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+    model_parts(model).into_iter().all(|part| {
+        let path = models_dir.join(part.filename);
+        fs::metadata(&path)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false)
+    })
 }
 
-/// Deletes a downloaded model file (and any leftover `.part` file) from `models_dir`.
+/// Deletes every downloaded `.gguf` part (and any leftover `.part` temp files) from `models_dir`.
 pub fn remove_downloaded_model(models_dir: &Path, model: &CoachBuiltinModel) -> io::Result<()> {
-    let path = model_file_path(models_dir, model);
-    if path.exists() {
-        fs::remove_file(&path)?;
-    }
-    let part = model_part_path(models_dir, model);
-    if part.exists() {
-        let _ = fs::remove_file(&part);
+    for part in model_parts(model) {
+        let path = models_dir.join(part.filename);
+        if path.exists() {
+            fs::remove_file(&path)?;
+        }
+        let temp_part = models_dir.join(format!("{}.part", part.filename));
+        if temp_part.exists() {
+            let _ = fs::remove_file(&temp_part);
+        }
     }
     Ok(())
 }
@@ -387,9 +612,10 @@ impl std::fmt::Display for ModelDownloadError {
     }
 }
 
-/// Downloads `model` into `models_dir`, streaming to `<filename>.part`, computing
-/// SHA-256 incrementally, checking `cancel_flag`, and atomically renaming to the
-/// final `.gguf` path only after the digest matches.
+/// Downloads `model` (all parts for split GGUFs) into `models_dir`, streaming each part
+/// to `<filename>.part`, verifying SHA-256 incrementally, checking `cancel_flag`, and
+/// atomically renaming to the final `.gguf` path only after the digest matches.
+/// Returns the path of the primary `.gguf` file (part 1 for split GGUFs, which `llama-server -m` loads).
 pub fn download_model_with_progress<F>(
     models_dir: &Path,
     model: &CoachBuiltinModel,
@@ -399,15 +625,98 @@ pub fn download_model_with_progress<F>(
 where
     F: FnMut(DownloadProgress),
 {
-    download_url_verified(
-        models_dir,
-        model.filename,
-        model.url,
-        model.size_bytes,
-        model.sha256,
-        cancel_flag,
-        on_progress,
-    )
+    let parts = model_parts(model);
+    let specs: Vec<(&str, &str, u64, &str)> = parts
+        .iter()
+        .map(|p| (p.filename, p.url, p.size_bytes, p.sha256))
+        .collect();
+    download_parts_verified(models_dir, &specs, cancel_flag, on_progress)
+}
+
+/// Downloads and SHA-256-verifies one or more sequential GGUF parts, emitting cumulative
+/// progress across all parts and returning the path of the first part.
+pub fn download_parts_verified<F>(
+    models_dir: &Path,
+    parts: &[(&str, &str, u64, &str)],
+    cancel_flag: &AtomicBool,
+    mut on_progress: F,
+) -> Result<PathBuf, ModelDownloadError>
+where
+    F: FnMut(DownloadProgress),
+{
+    if parts.is_empty() {
+        return Err(ModelDownloadError::Io("Model has no file parts.".to_string()));
+    }
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(ModelDownloadError::Cancelled);
+    }
+
+    fs::create_dir_all(models_dir)
+        .map_err(|e| ModelDownloadError::Io(format!("Failed to create models dir: {e}")))?;
+
+    let total_bytes: u64 = parts
+        .iter()
+        .fold(0u64, |acc, (_, _, sz, _)| acc.saturating_add(*sz));
+    let mut already_verified_bytes: u64 = 0;
+    let mut part_already_ok = Vec::with_capacity(parts.len());
+    for &(filename, _, size_bytes, sha256) in parts {
+        let path = models_dir.join(filename);
+        let ok = fs::metadata(&path)
+            .map(|m| m.is_file() && m.len() == size_bytes)
+            .unwrap_or(false)
+            && verify_file_sha256(&path, sha256).is_ok();
+        if ok {
+            already_verified_bytes = already_verified_bytes.saturating_add(size_bytes);
+        }
+        part_already_ok.push(ok);
+    }
+
+    let remaining_bytes = total_bytes.saturating_sub(already_verified_bytes);
+    if remaining_bytes > 0 {
+        let needed = remaining_bytes.saturating_add(64 * 1024 * 1024);
+        if let Some(avail) = available_disk_space(models_dir) {
+            if avail < needed {
+                return Err(ModelDownloadError::InsufficientSpace(format!(
+                    "Not enough free disk space ({} free, need {}).",
+                    format_bytes_compact(avail),
+                    format_bytes_compact(needed)
+                )));
+            }
+        }
+    }
+
+    let mut completed_bytes: u64 = 0;
+    for (idx, &(filename, url, size_bytes, sha256)) in parts.iter().enumerate() {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(ModelDownloadError::Cancelled);
+        }
+        if part_already_ok[idx] {
+            completed_bytes = completed_bytes.saturating_add(size_bytes);
+            on_progress(DownloadProgress {
+                downloaded_bytes: completed_bytes,
+                total_bytes,
+            });
+            continue;
+        }
+        let base = completed_bytes;
+        download_url_verified(
+            models_dir,
+            filename,
+            url,
+            size_bytes,
+            sha256,
+            cancel_flag,
+            |p| {
+                on_progress(DownloadProgress {
+                    downloaded_bytes: base.saturating_add(p.downloaded_bytes),
+                    total_bytes,
+                });
+            },
+        )?;
+        completed_bytes = completed_bytes.saturating_add(size_bytes);
+    }
+
+    Ok(models_dir.join(parts[0].0))
 }
 
 /// Core verified streaming downloader (separated so unit tests can drive it against
@@ -580,19 +889,53 @@ mod tests {
     #[test]
     fn model_catalogue_has_valid_pinned_entries_and_single_default() {
         assert_eq!(COACH_BUILTIN_MODELS.len(), 7);
+        let offered_ids: Vec<&str> = COACH_BUILTIN_MODELS.iter().map(|m| m.id).collect();
+        assert_eq!(
+            offered_ids,
+            vec![
+                "gemma-4-e4b",
+                "qwen4-35b-a3b",
+                "gemma-4-e2b",
+                "qwen3.5-4b",
+                "qwen3-4b",
+                "ministral-3-3b",
+                "codestral-22b",
+            ],
+            "desktop models should be ordered best-first with retired models removed"
+        );
         let defaults: Vec<_> = COACH_BUILTIN_MODELS
             .iter()
             .filter(|m| m.is_default)
             .collect();
         assert_eq!(defaults.len(), 1);
-        assert_eq!(defaults[0].id, "qwen2.5-coder-1.5b");
-        assert_eq!(default_builtin_model().id, "qwen2.5-coder-1.5b");
+        assert_eq!(defaults[0].id, "gemma-4-e4b");
+        assert_eq!(default_builtin_model().id, "gemma-4-e4b");
 
-        // Ministral 3 3B is visible by default (Apache-2.0); Codestral 22B is hidden unless experimental models are enabled.
-        let standard = visible_builtin_models(false);
-        assert!(standard.iter().any(|m| m.id == "ministral-3-3b"));
-        assert!(!standard.iter().any(|m| m.id == "codestral-22b"));
-        let all_visible = visible_builtin_models(true);
+        // Qwen4-35B-A3B is hidden unless GPU VRAM >= 31 GiB (no experimental toggle needed).
+        let standard_no_gpu = visible_builtin_models_for_gpu(false, None);
+        assert!(standard_no_gpu.iter().any(|m| m.id == "ministral-3-3b"));
+        assert!(!standard_no_gpu.iter().any(|m| m.id == "codestral-22b"));
+        assert!(!standard_no_gpu.iter().any(|m| m.id == "qwen4-35b-a3b"));
+        assert!(standard_no_gpu.iter().all(|m| !m.retired));
+
+        let standard_24gb = visible_builtin_models_for_gpu(false, Some(24_564));
+        assert!(!standard_24gb.iter().any(|m| m.id == "qwen4-35b-a3b"));
+        let standard_32gb = visible_builtin_models_for_gpu(false, Some(32_579));
+        assert!(standard_32gb.iter().any(|m| m.id == "qwen4-35b-a3b"));
+        assert!(!standard_32gb.iter().any(|m| m.id == "codestral-22b"));
+
+        let qwen4 = find_builtin_model("qwen4-35b-a3b").expect("qwen4 entry");
+        assert!(!qwen4.experimental);
+        assert!(qwen4.requires_download_confirm);
+        assert_eq!(qwen4.license, "Apache-2.0");
+        assert_eq!(qwen4.note, Some("large, ~31 GB download"));
+        assert_eq!(qwen4.min_gpu_vram_mib, Some(QWEN4_35B_A3B_MIN_VRAM_MIB));
+        assert_eq!(qwen4.parts.len(), 3);
+        let parts_sum: u64 = qwen4.parts.iter().map(|p| p.size_bytes).sum();
+        assert_eq!(qwen4.size_bytes, parts_sum);
+        assert_eq!(qwen4.filename, qwen4.parts[0].filename);
+
+        let all_visible = visible_builtin_models_for_gpu(true, Some(32_579));
         assert_eq!(all_visible.len(), COACH_BUILTIN_MODELS.len());
         let codestral = find_builtin_model("codestral-22b").expect("codestral entry");
         assert!(codestral.experimental);
@@ -605,33 +948,140 @@ mod tests {
 
         let mut ids = HashSet::new();
         let mut filenames = HashSet::new();
-        for m in COACH_BUILTIN_MODELS {
+        for m in COACH_BUILTIN_MODELS
+            .iter()
+            .chain(RETIRED_BUILTIN_MODELS.iter())
+        {
             assert!(ids.insert(m.id), "duplicate model id: {}", m.id);
-            assert!(
-                filenames.insert(m.filename),
-                "duplicate filename: {}",
-                m.filename
-            );
-            assert!(m.filename.ends_with(".gguf"));
-            assert!(m.url.starts_with("https://huggingface.co/"));
-            assert!(
-                m.url.contains("/resolve/"),
-                "URL must be pinned resolve URL: {}",
-                m.url
-            );
-            assert!(
-                !m.url.contains("/resolve/main/"),
-                "URL must pin commit SHA instead of moving main branch: {}",
-                m.url
-            );
+            for part in model_parts(m) {
+                assert!(
+                    filenames.insert(part.filename),
+                    "duplicate filename: {}",
+                    part.filename
+                );
+                assert!(part.filename.ends_with(".gguf"));
+                assert!(part.url.starts_with("https://huggingface.co/"));
+                assert!(
+                    part.url.contains("/resolve/"),
+                    "URL must be pinned resolve URL: {}",
+                    part.url
+                );
+                assert!(
+                    !part.url.contains("/resolve/main/"),
+                    "URL must pin commit SHA instead of moving main branch: {}",
+                    part.url
+                );
+                assert!(part.size_bytes > 1_000_000);
+                assert_eq!(part.sha256.len(), 64);
+                assert!(part
+                    .sha256
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+            }
             assert!(m.size_bytes > 100_000_000);
-            assert_eq!(m.sha256.len(), 64);
-            assert!(m
-                .sha256
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
             assert!(!m.license.is_empty());
         }
+        assert!(RETIRED_BUILTIN_MODELS.iter().all(|m| m.retired && !m.is_default));
+    }
+
+    #[test]
+    fn split_gguf_download_verifies_all_parts_and_returns_first_part() {
+        let p1 = b"SPLIT-GGUF-PART-1-".repeat(32);
+        let p2 = b"SPLIT-GGUF-PART-2-".repeat(48);
+        let p3 = b"SPLIT-GGUF-PART-3-".repeat(24);
+        let sha1 = hex_lower(&Sha256::digest(&p1));
+        let sha2 = hex_lower(&Sha256::digest(&p2));
+        let sha3 = hex_lower(&Sha256::digest(&p3));
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let payloads = vec![p1.clone(), p2.clone(), p3.clone()];
+        let server = thread::spawn(move || {
+            for body in payloads {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let models_dir = temp.path().join("models");
+        let url1 = format!("http://{addr}/part1.gguf");
+        let url2 = format!("http://{addr}/part2.gguf");
+        let url3 = format!("http://{addr}/part3.gguf");
+        let cancel = AtomicBool::new(false);
+        let mut progress = Vec::new();
+
+        let specs = [
+            ("m-00001-of-00003.gguf", url1.as_str(), p1.len() as u64, sha1.as_str()),
+            ("m-00002-of-00003.gguf", url2.as_str(), p2.len() as u64, sha2.as_str()),
+            ("m-00003-of-00003.gguf", url3.as_str(), p3.len() as u64, sha3.as_str()),
+        ];
+        let first_path = download_parts_verified(&models_dir, &specs, &cancel, |p| {
+            progress.push(p);
+        })
+        .expect("split download");
+
+        assert_eq!(first_path, models_dir.join("m-00001-of-00003.gguf"));
+        assert_eq!(fs::read(models_dir.join("m-00001-of-00003.gguf")).unwrap(), p1);
+        assert_eq!(fs::read(models_dir.join("m-00002-of-00003.gguf")).unwrap(), p2);
+        assert_eq!(fs::read(models_dir.join("m-00003-of-00003.gguf")).unwrap(), p3);
+        let total = (p1.len() + p2.len() + p3.len()) as u64;
+        assert_eq!(progress.last().map(|p| p.downloaded_bytes), Some(total));
+        assert_eq!(progress.last().map(|p| p.total_bytes), Some(total));
+        server.join().expect("server thread");
+
+        // Also check is_model_downloaded / remove_downloaded_model require all 3 parts for Qwen4-35B-A3B.
+        let qwen4 = find_builtin_model("qwen4-35b-a3b").expect("qwen4");
+        let qdir = temp.path().join("qwen4");
+        fs::create_dir_all(&qdir).expect("mkdir");
+        fs::write(qdir.join(qwen4.parts[0].filename), b"p1").expect("w1");
+        fs::write(qdir.join(qwen4.parts[1].filename), b"p2").expect("w2");
+        assert!(!is_model_downloaded(&qdir, qwen4), "missing part 3 must not count as downloaded");
+        fs::write(qdir.join(qwen4.parts[2].filename), b"p3").expect("w3");
+        assert!(is_model_downloaded(&qdir, qwen4));
+        remove_downloaded_model(&qdir, qwen4).expect("remove all parts");
+        assert!(!is_model_downloaded(&qdir, qwen4));
+        for part in qwen4.parts {
+            assert!(!qdir.join(part.filename).exists());
+        }
+    }
+
+    #[test]
+    fn resolve_initial_builtin_model_preserves_downloaded_retired_model_and_defaults_fresh_setup() {
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        // Fresh setup -> new default (Gemma 4 E4B)
+        assert_eq!(
+            resolve_initial_builtin_model(None, temp.path()).id,
+            "gemma-4-e4b"
+        );
+        // Saved retired model that is NOT on disk -> fall back to new default
+        assert_eq!(
+            resolve_initial_builtin_model(Some("qwen2.5-coder-1.5b"), temp.path()).id,
+            "gemma-4-e4b"
+        );
+
+        // Simulate existing user who already downloaded Qwen2.5-Coder 1.5B
+        let legacy = find_builtin_model("qwen2.5-coder-1.5b").expect("legacy model");
+        assert!(legacy.retired);
+        fs::write(model_file_path(temp.path(), legacy), b"gguf-bytes").expect("write legacy");
+
+        // Both explicit saved ID and implicit None keep the installed retired model working
+        assert_eq!(
+            resolve_initial_builtin_model(Some("qwen2.5-coder-1.5b"), temp.path()).id,
+            "qwen2.5-coder-1.5b"
+        );
+        assert_eq!(
+            resolve_initial_builtin_model(None, temp.path()).id,
+            "qwen2.5-coder-1.5b"
+        );
     }
 
     #[test]
@@ -771,7 +1221,7 @@ mod tests {
     #[test]
     fn remove_downloaded_model_deletes_gguf_and_part() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let model = &COACH_BUILTIN_MODELS[1];
+        let model = &COACH_BUILTIN_MODELS[0];
         let gguf = model_file_path(temp.path(), model);
         let part = model_part_path(temp.path(), model);
         fs::write(&gguf, b"weights").expect("write gguf");

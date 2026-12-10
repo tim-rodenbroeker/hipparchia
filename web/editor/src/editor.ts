@@ -24,10 +24,12 @@ import {
   detectWebGpuSupport,
   FakeCoachBackend,
   findCoachModel,
+  resolveInitialCoachModel,
   formatCoachError,
   formatCodeDiffSummary,
   formatCodeRationale,
   formatExplainResponse,
+  formatHintResponse,
   formatHistoryUserText,
   formatSizeMB,
   formatUserTurnLabel,
@@ -849,7 +851,17 @@ function renderCoachOptInDialog(): void {
     typeof (navigator as Navigator & { deviceMemory?: number }).deviceMemory === "number" &&
     ((navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 16) <= 8;
 
-  for (const m of COACH_WEB_MODELS) {
+  const dialogModels = [...COACH_WEB_MODELS];
+  const currentSelected = findCoachModel(coachSelectedModelId);
+  if (
+    coachOptedIn &&
+    currentSelected.retired &&
+    !dialogModels.some((m) => m.id === currentSelected.id)
+  ) {
+    dialogModels.push(currentSelected);
+  }
+
+  for (const m of dialogModels) {
     const label = document.createElement("label");
     label.className =
       m.id === coachDraftModelId ? "coach-model-option is-selected" : "coach-model-option";
@@ -870,16 +882,30 @@ function renderCoachOptInDialog(): void {
 
     const title = document.createElement("div");
     const tag = m.note ? ` [${m.note}]` : "";
-    const lowRamTip = lowRam && m.downloadMB <= 350 ? " (recommended for <=8 GB RAM)" : "";
+    const lowRamTip = lowRam && m.note === "lighter" ? " (recommended for <=8 GB RAM)" : "";
     title.textContent = `${m.label}${tag}${lowRamTip}`;
 
     const meta = document.createElement("div");
     meta.className = "small muted";
     const ctxLabel = `${Math.round(m.contextWindow / 1024)}K ctx`;
-    meta.textContent = `Download: ~${formatSizeMB(m.downloadMB)} | VRAM: ~${formatSizeMB(m.vramMB)} | ${ctxLabel} | ${m.recommendedRamGB}+ GB RAM | ${m.license}`;
+    meta.textContent = m.retired
+      ? `Installed earlier (no longer offered) | ${ctxLabel} | ${m.license}`
+      : `Download: ~${formatSizeMB(m.downloadMB)} | VRAM: ~${formatSizeMB(m.vramMB)} | ${ctxLabel} | ${m.recommendedRamGB}+ GB RAM | ${m.license}`;
 
     main.append(title, meta);
     label.append(radio, main);
+    if (m.retired) {
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "btn btn-sm";
+      removeBtn.textContent = "[REMOVE]";
+      removeBtn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        void removeCoachModel();
+      });
+      label.append(removeBtn);
+    }
     frag.appendChild(label);
   }
   coachModelListEl.replaceChildren(frag);
@@ -968,6 +994,12 @@ async function removeCoachModel(): Promise<void> {
   coachLoadingModel = false;
   coachProgressWrap.hidden = true;
   await coachBackend.removeModel(modelId);
+  const removed = findCoachModel(modelId);
+  if (removed.retired) {
+    coachSelectedModelId = defaultCoachModel().id;
+    coachDraftModelId = coachSelectedModelId;
+    storageRemove("coachModel");
+  }
   coachOptedIn = false;
   coachGlobalError = null;
   coachHistories.clear();
@@ -990,6 +1022,23 @@ function toggleCoachButton(): void {
     return;
   }
   setCoachOpen(true);
+}
+
+function validateWgslViaWasm(
+  wgslSrc: string,
+  uniformsSpec: string,
+): { message: string; line?: number; column?: number } | null {
+  const err = validate_wgsl_shader(wgslSrc, uniformsSpec);
+  if (!err) return null;
+  try {
+    return {
+      message: err.message,
+      line: err.line,
+      column: err.column,
+    };
+  } finally {
+    err.free();
+  }
 }
 
 function compileCandidateViaWorker(
@@ -1033,7 +1082,9 @@ function syncTurnDerivedFields(turn: CoachUiTurn): void {
   turn.isThinking = split.isThinking;
   turn.thoughts = split.thoughts;
 
-  if (turn.mode === "explain") {
+  if (turn.mode === "hint") {
+    turn.answerText = formatHintResponse(turn.rawResponse, !turn.streaming);
+  } else if (turn.mode === "explain") {
     turn.answerText = formatExplainResponse(turn.rawResponse, !turn.streaming);
   } else if (turn.mode === "code") {
     if (turn.codeDiff !== null) {
@@ -1085,7 +1136,9 @@ async function runCoachRequest(
 ): Promise<void> {
   if (!isCoachAvailable() || !coachOpen) return;
   cancelActiveCoachRequest();
-  coachMode = mode;
+  if (mode !== "ask") {
+    coachMode = mode;
+  }
   coachGlobalError = null;
 
   const sketchKey = currentCoachSketchKey();
@@ -1190,10 +1243,15 @@ async function runCoachRequest(
         basePromptCtx.diagnostics.find((d) => d.severity === "error")?.line ??
         basePromptCtx.diagnostics[0]?.line ??
         null;
-      const verify = await verifyCodeFixWith(turn.rawResponse, compileCandidateViaWorker, {
-        originalSource: sketchAtRequest,
-        errorLine,
-      });
+      const verify = await verifyCodeFixWith(
+        turn.rawResponse,
+        compileCandidateViaWorker,
+        {
+          originalSource: sketchAtRequest,
+          errorLine,
+        },
+        wgslWasmReady ? validateWgslViaWasm : null,
+      );
       if (mySeq !== coachRequestSeq || abort.signal.aborted) {
         return;
       }
@@ -1546,7 +1604,9 @@ function updateCoachTurnDom(turn: CoachUiTurn): void {
 
 function renderCoachPane(): void {
   const model = findCoachModel(coachSelectedModelId);
-  coachModelLabelEl.textContent = model.label;
+  coachModelLabelEl.textContent = model.retired
+    ? `${model.label} (no longer offered)`
+    : model.label;
 
   coachModeHintBtn.textContent = coachMode === "hint" ? "[HINT*]" : "[HINT]";
   coachModeExplainBtn.textContent = coachMode === "explain" ? "[EXPLAIN*]" : "[EXPLAIN]";
@@ -2069,19 +2129,7 @@ function runWgslValidationNow(): void {
   }
   wgslCacheKey = nextKey;
 
-  const nextDiags = buildWgslDiagnostics(source, currentFilename(), (wgslSrc, uniformsSpec) => {
-    const err = validate_wgsl_shader(wgslSrc, uniformsSpec);
-    if (!err) return null;
-    try {
-      return {
-        message: err.message,
-        line: err.line,
-        column: err.column,
-      };
-    } finally {
-      err.free();
-    }
-  });
+  const nextDiags = buildWgslDiagnostics(source, currentFilename(), validateWgslViaWasm);
 
   const changed =
     nextDiags.length !== wgslDiagnostics.length ||
@@ -4064,8 +4112,11 @@ function bindEvents(): void {
     ev.preventDefault();
     const q = coachInputEl.value;
     coachInputEl.value = "";
-    const diag = q.trim().length === 0 ? currentCoachDiag() : null;
-    void runCoachRequest(coachMode, q, diag);
+    if (q.trim().length > 0) {
+      void runCoachRequest("ask", q, null);
+    } else {
+      void runCoachRequest(coachMode, "", currentCoachDiag());
+    }
   });
 
   btnCoachOptInClose.addEventListener("click", () => setCoachOptInOpen(false));
@@ -4357,10 +4408,8 @@ async function boot(): Promise<void> {
   aiPolicy = parseAiPolicy(window.location.search, storageGet("ai"));
   coachOptedIn = storageGet("coachOptedIn") === "true";
   const savedCoachModel = storageGet("coachModel");
-  if (savedCoachModel) {
-    coachSelectedModelId = findCoachModel(savedCoachModel).id;
-    coachDraftModelId = coachSelectedModelId;
-  }
+  coachSelectedModelId = resolveInitialCoachModel(savedCoachModel, coachOptedIn).id;
+  coachDraftModelId = coachSelectedModelId;
 
   loadUserSketches();
   renderHelpOverlayContent();

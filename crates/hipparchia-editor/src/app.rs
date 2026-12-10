@@ -10,9 +10,12 @@ use crate::coach::{
 use crate::coach_format::{format_history_user_text, format_user_turn_label};
 use crate::coach_models::{
     default_builtin_model, default_models_dir, is_model_downloaded, model_file_path,
-    remove_downloaded_model, resolve_builtin_model, ModelDownloadError,
+    remove_downloaded_model, resolve_builtin_model, resolve_initial_builtin_model,
+    ModelDownloadError,
 };
-use crate::coach_sidecar::{discover_llama_server, LlamaSidecar, SidecarStartConfig};
+use crate::coach_sidecar::{
+    detect_llama_max_gpu_vram_mib, discover_llama_server, LlamaSidecar, SidecarStartConfig,
+};
 use crate::coach_ui::{
     show_coach_opt_in_dialog, show_coach_panel, CoachAction, CoachPaneState, CoachPlugin,
 };
@@ -326,7 +329,7 @@ impl EditorApp {
     pub fn with_options(cc: &eframe::CreationContext<'_>, options: LaunchOptions) -> Self {
         install_embedded_font(&cc.egui_ctx);
 
-        let settings = EditorSettings::load();
+        let mut settings = EditorSettings::load();
         let dark_mode = settings
             .dark_mode
             .unwrap_or_else(|| cc.egui_ctx.global_style().visuals.dark_mode);
@@ -334,19 +337,36 @@ impl EditorApp {
 
         let coach_allowed = options.coach_allowed(&settings);
         let bundled_llama_path = discover_llama_server();
+        let detected_gpu_vram_mib = if let Some(llama_bin) = bundled_llama_path.as_deref() {
+            let app_ver = env!("CARGO_PKG_VERSION");
+            if let Some(cached) = settings.cached_gpu_vram_mib(app_ver) {
+                cached
+            } else {
+                let detected = detect_llama_max_gpu_vram_mib(llama_bin);
+                settings.ai_gpu_vram_mib = Some(detected.unwrap_or(0));
+                settings.ai_gpu_vram_app_version = Some(app_ver.to_string());
+                let _ = settings.save();
+                detected
+            }
+        } else {
+            None
+        };
         let initial_engine = resolve_coach_engine(settings.ai_engine, bundled_llama_path.is_some());
-        let initial_builtin_model = resolve_builtin_model(settings.ai_builtin_model.as_deref())
-            .id
-            .to_string();
+        let models_dir = default_models_dir();
+        let initial_builtin_model =
+            resolve_initial_builtin_model(settings.ai_builtin_model.as_deref(), &models_dir)
+                .id
+                .to_string();
         let mut coach = CoachPaneState {
             opted_in: settings.ai_opted_in,
             bundled_llama_path,
-            models_dir: default_models_dir(),
+            models_dir,
             engine: initial_engine,
             draft_engine: initial_engine,
             builtin_model_id: initial_builtin_model.clone(),
             draft_builtin_model_id: initial_builtin_model,
             experimental_models: settings.ai_experimental_models,
+            detected_gpu_vram_mib,
             endpoint: settings
                 .ai_endpoint
                 .clone()
@@ -1175,7 +1195,9 @@ impl EditorApp {
         let model = self.coach.active_chat_model().to_string();
 
         self.cancel_active_coach_request();
-        self.coach.mode = mode;
+        if mode != CoachMode::Ask {
+            self.coach.mode = mode;
+        }
 
         let request_id = self.coach.active_request_id;
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -1534,6 +1556,9 @@ impl EditorApp {
                 }
             }
             CoachAction::DownloadBuiltinModel(model_id) => {
+                if resolve_builtin_model(Some(&model_id)).retired {
+                    return;
+                }
                 self.settings.ai_builtin_model = Some(model_id.clone());
                 let _ = self.settings.save();
                 self.start_coach_model_download(&model_id, ctx);
@@ -1551,6 +1576,17 @@ impl EditorApp {
                 }
                 let _ = remove_downloaded_model(&self.coach.models_dir, model);
                 self.coach.refresh_downloaded_models();
+                if model.retired {
+                    let fallback = default_builtin_model().id.to_string();
+                    if self.coach.builtin_model_id == model.id {
+                        self.coach.builtin_model_id = fallback.clone();
+                        self.settings.ai_builtin_model = Some(fallback.clone());
+                        let _ = self.settings.save();
+                    }
+                    if self.coach.draft_builtin_model_id == model.id {
+                        self.coach.draft_builtin_model_id = fallback;
+                    }
+                }
                 self.coach
                     .refresh_disk_space_check(&self.coach.builtin_model_id.clone());
             }
@@ -1587,15 +1623,16 @@ impl EditorApp {
                 self.coach.clear_current_history();
             }
             CoachAction::SubmitQuestion(question) => {
-                let diag = if question.trim().is_empty() {
-                    self.diagnostics
+                if question.trim().is_empty() {
+                    let diag = self
+                        .diagnostics
                         .get(self.output_state.selected_idx)
                         .or_else(|| self.diagnostics.first())
-                        .cloned()
+                        .cloned();
+                    self.submit_coach_request(self.coach.mode, question, diag, ctx);
                 } else {
-                    None
-                };
-                self.submit_coach_request(self.coach.mode, question, diag, ctx);
+                    self.submit_coach_request(CoachMode::Ask, question, None, ctx);
+                }
             }
             CoachAction::CancelRequest => {
                 self.cancel_active_coach_request();

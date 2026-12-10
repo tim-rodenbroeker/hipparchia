@@ -21,9 +21,10 @@ use std::time::{Duration, Instant};
 pub const LLAMA_SERVER_ENV: &str = "HIPPARCHIA_LLAMA_SERVER";
 
 /// Default context window passed to `llama-server` (`-c`).
-/// Large enough for the API card + retrieved reference snippets + sketch + reply
-/// while keeping KV cache memory modest on laptops.
-pub const DEFAULT_CONTEXT_SIZE: u32 = 4096;
+/// Paired with `-np 1 --reasoning off`, 8192 tokens uses roughly the same KV-cache
+/// memory as the old `-c 4096` default (which allocated 4 slots) while fitting the
+/// full API card, reference docs, sketch, history, and reply without truncation.
+pub const DEFAULT_CONTEXT_SIZE: u32 = 8192;
 
 /// Default maximum wait for `/health` to return HTTP 200 while loading a model.
 pub const DEFAULT_HEALTH_TIMEOUT: Duration = Duration::from_secs(45);
@@ -85,6 +86,93 @@ pub const fn platform_prefers_gpu() -> bool {
     cfg!(all(target_os = "macos", target_arch = "aarch64"))
         || cfg!(target_os = "windows")
         || cfg!(target_os = "linux")
+}
+
+/// Parses the output of `llama-server --list-devices` (b13146 format, e.g.
+/// `  CUDA0: NVIDIA GeForce RTX 5090 (32579 MiB, 30991 MiB free)` or
+/// `  MTL0: Apple M4 Pro (16384 MiB, 16384 MiB free)`) and returns the largest
+/// non-CPU GPU device's total memory in MiB. Returns `None` if parsing fails
+/// or no GPU device is listed.
+pub fn parse_llama_list_devices_max_vram_mib(output: &str) -> Option<u64> {
+    let mut max_mib: Option<u64> = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let Some((dev_tag, rest)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let tag = dev_tag.trim();
+        if tag.is_empty()
+            || tag.chars().any(char::is_whitespace)
+            || tag.to_ascii_uppercase().starts_with("CPU")
+        {
+            continue;
+        }
+        let Some(open_paren) = rest.rfind('(') else {
+            continue;
+        };
+        let Some(close_rel) = rest[open_paren + 1..].find(')') else {
+            continue;
+        };
+        let inside = &rest[open_paren + 1..open_paren + 1 + close_rel];
+        let total_part = inside.split(',').next().unwrap_or("").trim();
+        let mut parts = total_part.split_whitespace();
+        let Some(num_str) = parts.next() else {
+            continue;
+        };
+        let Some(unit) = parts.next() else {
+            continue;
+        };
+        let mib = match unit.to_ascii_lowercase().as_str() {
+            "mib" | "mb" => num_str.parse::<u64>().ok(),
+            "gib" | "gb" => num_str
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| (v * 1024.0).round() as u64),
+            _ => None,
+        };
+        if let Some(val) = mib.filter(|&v| v > 0) {
+            max_mib = Some(max_mib.map_or(val, |prev| prev.max(val)));
+        }
+    }
+    max_mib
+}
+
+/// Runs the bundled `llama-server --list-devices` and returns the largest GPU
+/// device's total memory in MiB (or `None` if execution/parsing fails or times out).
+pub fn detect_llama_max_gpu_vram_mib(llama_binary: &Path) -> Option<u64> {
+    let mut cmd = new_hidden_command(llama_binary);
+    cmd.arg("--list-devices")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let output = child.wait_with_output().ok()?;
+    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.stderr.is_empty() {
+        combined.push('\n');
+        combined.push_str(&String::from_utf8_lossy(&output.stderr));
+    }
+    parse_llama_list_devices_max_vram_mib(&combined)
 }
 
 /// Configuration for starting a managed `llama-server` sidecar.
@@ -263,6 +351,44 @@ pub fn start_sidecar(
     })
 }
 
+pub(crate) fn build_sidecar_args(
+    config: &SidecarStartConfig,
+    port: u16,
+    use_gpu: bool,
+) -> Vec<std::ffi::OsString> {
+    use std::ffi::OsString;
+    let mut args: Vec<OsString> = vec![
+        "--host".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        port.to_string().into(),
+        "-m".into(),
+        config.model_path.as_os_str().to_os_string(),
+        "-a".into(),
+        config.model_alias.clone().into(),
+        "-c".into(),
+        config.context_size.to_string().into(),
+        "-np".into(),
+        "1".into(),
+        "--reasoning".into(),
+        "off".into(),
+        "--no-webui".into(),
+    ];
+
+    let ngl = config.gpu_layers.unwrap_or(99);
+    if use_gpu && ngl > 0 {
+        args.push("-ngl".into());
+        args.push(ngl.to_string().into());
+    } else {
+        args.push("-ngl".into());
+        args.push("0".into());
+        args.push("--device".into());
+        args.push("none".into());
+    }
+
+    args
+}
+
 fn spawn_and_wait_health(
     config: &SidecarStartConfig,
     use_gpu: bool,
@@ -278,24 +404,7 @@ fn spawn_and_wait_health(
         cmd.current_dir(bin_dir);
     }
 
-    cmd.arg("--host")
-        .arg("127.0.0.1")
-        .arg("--port")
-        .arg(port.to_string())
-        .arg("-m")
-        .arg(&config.model_path)
-        .arg("-a")
-        .arg(&config.model_alias)
-        .arg("-c")
-        .arg(config.context_size.to_string())
-        .arg("--no-webui");
-
-    let ngl = config.gpu_layers.unwrap_or(99);
-    if use_gpu && ngl > 0 {
-        cmd.arg("-ngl").arg(ngl.to_string());
-    } else {
-        cmd.arg("-ngl").arg("0").arg("--device").arg("none");
-    }
+    cmd.args(build_sidecar_args(config, port, use_gpu));
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -909,6 +1018,36 @@ fn main() {
     }
 
     #[test]
+    fn sidecar_defaults_to_8192_context_single_slot_and_reasoning_off() {
+        assert_eq!(DEFAULT_CONTEXT_SIZE, 8192);
+        let cfg = SidecarStartConfig::new(
+            PathBuf::from("/app/llama-server"),
+            PathBuf::from("/models/gemma-4-e2b.gguf"),
+            "gemma-4-e2b".to_string(),
+        );
+        assert_eq!(cfg.context_size, 8192);
+
+        let gpu_args: Vec<String> = build_sidecar_args(&cfg, 18080, true)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(gpu_args.windows(2).any(|w| w == ["-c", "8192"]), "args: {gpu_args:?}");
+        assert!(gpu_args.windows(2).any(|w| w == ["-np", "1"]), "args: {gpu_args:?}");
+        assert!(gpu_args.windows(2).any(|w| w == ["--reasoning", "off"]), "args: {gpu_args:?}");
+        assert!(gpu_args.iter().any(|a| a == "--no-webui"), "args: {gpu_args:?}");
+        assert!(gpu_args.windows(2).any(|w| w == ["-ngl", "99"]), "args: {gpu_args:?}");
+
+        let cpu_args: Vec<String> = build_sidecar_args(&cfg, 18080, false)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(cpu_args.windows(2).any(|w| w == ["-np", "1"]), "args: {cpu_args:?}");
+        assert!(cpu_args.windows(2).any(|w| w == ["--reasoning", "off"]), "args: {cpu_args:?}");
+        assert!(cpu_args.windows(2).any(|w| w == ["-ngl", "0"]), "args: {cpu_args:?}");
+        assert!(cpu_args.windows(2).any(|w| w == ["--device", "none"]), "args: {cpu_args:?}");
+    }
+
+    #[test]
     fn sidecar_surfaces_clear_error_when_binary_crashes() {
         let fake_bin = build_fake_server_binary();
         let temp = tempfile::tempdir().expect("tempdir");
@@ -1048,5 +1187,56 @@ fn main() {
             "[live-check] stopped llama-server (no orphan) and deleted {} model",
             model.id
         );
+    }
+
+    #[test]
+    fn gpu_vram_detection_parses_recorded_llama_list_devices_and_gates_qwen4() {
+        use crate::coach_models::visible_builtin_models_for_gpu;
+
+        // 1. RTX 5090 32 GB (actual b13146 output) -> shown
+        let rtx5090 = "Available devices:\n  CUDA0: NVIDIA GeForce RTX 5090 (32579 MiB, 30991 MiB free)\n";
+        let vram_5090 = parse_llama_list_devices_max_vram_mib(rtx5090);
+        assert_eq!(vram_5090, Some(32_579));
+        assert!(visible_builtin_models_for_gpu(false, vram_5090)
+            .iter()
+            .any(|m| m.id == "qwen4-35b-a3b"));
+
+        // 2. 24 GB GPU -> hidden
+        let gpu24 = "Available devices:\n  CUDA0: NVIDIA GeForce RTX 4090 (24564 MiB, 23800 MiB free)\n";
+        let vram_24 = parse_llama_list_devices_max_vram_mib(gpu24);
+        assert_eq!(vram_24, Some(24_564));
+        assert!(!visible_builtin_models_for_gpu(false, vram_24)
+            .iter()
+            .any(|m| m.id == "qwen4-35b-a3b"));
+
+        // 3. M4 Pro 24 GB Mac (Metal recommended working-set size ~16 GiB) -> hidden
+        let m4_pro_24 = "Available devices:\n  MTL0: Apple M4 Pro (16384 MiB, 16384 MiB free)\n";
+        let vram_m4_24 = parse_llama_list_devices_max_vram_mib(m4_pro_24);
+        assert_eq!(vram_m4_24, Some(16_384));
+        assert!(!visible_builtin_models_for_gpu(false, vram_m4_24)
+            .iter()
+            .any(|m| m.id == "qwen4-35b-a3b"));
+
+        // 4. 64 GB Mac (Metal recommended working-set size ~48 GiB) -> shown
+        let mac_64 = "Available devices:\n  MTL0: Apple M3 Max (49152 MiB, 49152 MiB free)\n";
+        let vram_mac_64 = parse_llama_list_devices_max_vram_mib(mac_64);
+        assert_eq!(vram_mac_64, Some(49_152));
+        assert!(visible_builtin_models_for_gpu(false, vram_mac_64)
+            .iter()
+            .any(|m| m.id == "qwen4-35b-a3b"));
+
+        // 5. Parse failure / CPU-only / empty -> hidden
+        for bad in [
+            "",
+            "error: unknown argument --list-devices\n",
+            "Available devices:\n  CPU0: Apple Silicon (65536 MiB, 32000 MiB free)\n",
+            "Available devices:\n",
+        ] {
+            let parsed = parse_llama_list_devices_max_vram_mib(bad);
+            assert_eq!(parsed, None, "expected None for: {bad:?}");
+            assert!(!visible_builtin_models_for_gpu(false, parsed)
+                .iter()
+                .any(|m| m.id == "qwen4-35b-a3b"));
+        }
     }
 }

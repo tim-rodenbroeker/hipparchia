@@ -7,8 +7,8 @@ use crate::coach::CoachMode;
 use crate::diagnostics::CompilerDiagnostic;
 
 /// Returns `true` when `model_id` belongs to a thinking/reasoning-capable model family
-/// (Qwen3, Qwen3.5, DeepSeek-R1, QwQ, MiniCPM5) where thinking should be disabled via
-/// chat template kwargs / reasoning effort options.
+/// (Gemma 4, Qwen3, Qwen3.5, Qwen4, SmolLM3, DeepSeek-R1, QwQ, MiniCPM5) where thinking
+/// should be disabled via chat template kwargs / reasoning effort options.
 pub fn is_thinking_capable_model(model_id: &str) -> bool {
     let lower = model_id.trim().to_ascii_lowercase();
     if lower.is_empty() {
@@ -17,6 +17,12 @@ pub fn is_thinking_capable_model(model_id: &str) -> bool {
     if lower.contains("qwen3.5")
         || lower.contains("qwen3-")
         || lower.contains("qwen3:")
+        || lower.contains("qwen4")
+        || lower.contains("gemma-4")
+        || lower.contains("gemma4")
+        || lower.contains("gemma_4")
+        || lower.contains("smollm3")
+        || lower.contains("smollm-3")
         || lower.contains("deepseek-r1")
         || lower.contains("minicpm5")
     {
@@ -650,6 +656,7 @@ pub fn format_user_turn_label(
         CoachMode::Hint => format!("{tag} Hint for current sketch"),
         CoachMode::Explain => format!("{tag} Explain current sketch"),
         CoachMode::Code => format!("{tag} Fix current sketch"),
+        CoachMode::Ask => format!("{tag} Question about current sketch"),
     }
 }
 
@@ -675,6 +682,11 @@ mod tests {
         assert!(is_thinking_capable_model("qwen3.5-2b"));
         assert!(is_thinking_capable_model("Qwen3.5-2B-q4f16_1-MLC"));
         assert!(is_thinking_capable_model("qwen3:4b"));
+        assert!(is_thinking_capable_model("qwen4-35b-a3b"));
+        assert!(is_thinking_capable_model("gemma-4-e2b"));
+        assert!(is_thinking_capable_model("gemma4:e4b"));
+        assert!(is_thinking_capable_model("gemma-4-E2B-it-q4f16_1-MLC"));
+        assert!(is_thinking_capable_model("smollm3:3b"));
         assert!(is_thinking_capable_model("deepseek-r1:7b"));
         assert!(!is_thinking_capable_model("qwen2.5-coder-1.5b"));
         assert!(!is_thinking_capable_model("Qwen2.5-Coder-1.5B-Instruct-q4f16_1-MLC"));
@@ -775,5 +787,21 @@ fn draw() {
         if let MdBlock::Paragraph(inlines) = &unsafe_blocks[0] {
             assert!(!inlines.iter().any(|n| matches!(n, MdInline::Link { .. })));
         }
+    }
+
+    #[test]
+    fn format_user_turn_label_tags_typed_questions_as_ask() {
+        assert_eq!(
+            format_user_turn_label(
+                CoachMode::Ask,
+                "the canvas is white and the ball is bouncing correctly in black.",
+                None
+            ),
+            "[ASK] the canvas is white and the ball is bouncing correctly in black."
+        );
+        assert_eq!(
+            format_user_turn_label(CoachMode::Hint, "", None),
+            "[HINT] Hint for current sketch"
+        );
     }
 }

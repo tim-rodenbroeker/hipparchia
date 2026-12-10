@@ -9,7 +9,7 @@ use crate::coach_models::{
 };
 use crate::coach_sidecar::{start_sidecar, SidecarStartConfig, SidecarStartOutcome};
 use crate::compiler::{compile_sketch, CompilerConfig};
-use crate::diagnostics::CompilerDiagnostic;
+use crate::diagnostics::{CompilerDiagnostic, DiagnosticSeverity};
 use crate::settings::CoachEngine;
 use crate::toolchain::Toolchain;
 use serde::{Deserialize, Serialize};
@@ -28,9 +28,9 @@ pub const DEFAULT_COACH_ENDPOINT: &str = "http://localhost:11434/v1";
 /// Default suggested model name (any model served by the local endpoint works).
 pub const DEFAULT_COACH_MODEL: &str = "qwen2.5-coder:1.5b";
 
-/// Conservative default context window for desktop local model servers
-/// (Ollama default `num_ctx` / `llama-server` `-c 4096`).
-pub const DEFAULT_COACH_CONTEXT_WINDOW: usize = 4096;
+/// Default context window for desktop local model servers
+/// (built-in `llama-server` `-c 8192 -np 1 --reasoning off` and external Ollama `num_ctx`).
+pub const DEFAULT_COACH_CONTEXT_WINDOW: usize = 8192;
 
 /// Overhead reserved for chat-template role tags and separators.
 pub const CHAT_FRAMING_OVERHEAD_TOKENS: usize = 64;
@@ -45,9 +45,12 @@ pub enum CoachMode {
     Explain,
     /// Minimal fix as a Rust code block, gated by the editor's own compiler before `[APPLY]`.
     Code,
+    /// Free-form user question typed in the Coach input box (labeled `[ASK]`).
+    Ask,
 }
 
 impl CoachMode {
+    /// Diagnostic/action modes shown in the mode selector bar.
     pub const ALL: [CoachMode; 3] = [CoachMode::Hint, CoachMode::Explain, CoachMode::Code];
 
     pub const fn label(self) -> &'static str {
@@ -55,19 +58,23 @@ impl CoachMode {
             Self::Hint => "HINT",
             Self::Explain => "EXPLAIN",
             Self::Code => "CODE",
+            Self::Ask => "ASK",
         }
     }
 
     pub const fn system_instruction(self) -> &'static str {
         match self {
             Self::Hint => {
-                "Mode: HINT. Give a concise, beginner-friendly nudge in 2-4 sentences pointing the learner toward the cause and the relevant Hipparchia function or concept. Include the exact reference page URL from the provided Hipparchia Reference snippets. Do NOT provide the full fixed sketch or complete solution code."
+                "Mode: HINT. Give a concise, beginner-friendly nudge in 2-4 sentences pointing the learner toward the cause and the relevant Hipparchia function or concept. Include the exact reference page URL from the provided Hipparchia Reference snippets. Do NOT provide the full fixed sketch, multi-line code blocks, or complete solution code (keep at most a single one-line snippet)."
             }
             Self::Explain => {
                 "Mode: EXPLAIN. Answer in plain prose only: explain in beginner-friendly terms what the compiler error or Hipparchia concept means and why it happens, grounded in the Hipparchia API card and reference snippets below. Mention the relevant Hipparchia reference link. Do NOT include any fenced code blocks or rewritten sketch code (short inline identifier names in backticks are fine)."
             }
             Self::Code => {
                 "Mode: CODE. Fix ONLY the broken line(s) using real Hipparchia APIs from the API card below. Reply with one short sentence stating what changed, then put ONLY the corrected line(s) (or corrected function) inside a single fenced ```rust ... ``` code block on its own lines. Do NOT repeat unchanged parts of the sketch or invent extra structs."
+            }
+            Self::Ask => {
+                "Mode: ASK. Answer the user's message directly and concisely, grounded in the Hipparchia API card, reference snippets, and current sketch below. Take the user's description of the visual output at face value. If the sketch compiles and runs with no errors and the user is not reporting a problem, confirm plainly that nothing needs fixing and do NOT invent bugs or suggest unsolicited rewrites. Mention relevant Hipparchia reference links when helpful."
             }
         }
     }
@@ -78,20 +85,22 @@ impl CoachMode {
             Self::Hint => 384,
             Self::Explain => 640,
             Self::Code => 1024,
+            Self::Ask => 512,
         }
     }
 }
 
 /// Conservative token estimator for Rust/WGSL code + English prompts.
 ///
-/// Dense Rust/WGSL prompts tokenize around ~2.8-2.9 chars/token in Qwen/Llama
-/// BPE tokenizers, so `ceil(bytes * 3 / 8)` (~2.67 chars/token) stays
-/// conservatively above the real token count.
+/// Empirical measurements across Gemma 4, Qwen3.5, Qwen3, Qwen2.5, and Ministral
+/// show dense Rust/WGSL prompts tokenize as tightly as ~2.40 bytes/token, so
+/// `ceil(bytes / 2)` (2.0 bytes/token) stays safely above real token counts and
+/// prevents context-window truncation.
 pub fn estimate_tokens(text: &str) -> usize {
     if text.is_empty() {
         return 0;
     }
-    (text.len() * 3).div_ceil(8)
+    text.len().div_ceil(2)
 }
 
 /// Maximum estimated prompt tokens allowed for a request given `context_window`
@@ -104,7 +113,7 @@ pub fn prompt_token_budget(context_window: usize, mode: CoachMode) -> usize {
 }
 
 fn max_bytes_for_tokens(max_tokens: usize) -> usize {
-    (max_tokens * 8) / 3
+    max_tokens.saturating_mul(2)
 }
 
 fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
@@ -344,6 +353,8 @@ pub fn format_coach_error(raw: &str) -> CoachErrorDisplay {
         || lower.contains("no model selected")
     {
         "The selected model was not found on the local server. Check that it is pulled/loaded and click [REFRESH]."
+    } else if lower.contains("reasoning tokens") {
+        "The model spent its reply on hidden reasoning tokens and produced no visible answer. Disable thinking/reasoning on your local server or increase its context size."
     } else if lower.contains("refusing to send sketch code")
         || lower.contains("only local http://")
         || lower.contains("cannot be empty")
@@ -512,6 +523,124 @@ pub fn format_explain_response(raw: &str, finished: bool) -> String {
     let stripped = strip_code_blocks_for_explain(&cleaned);
     if stripped.is_empty() && finished && !cleaned.trim().is_empty() {
         return "The model returned only a code block instead of an explanation. Switch to CODE mode to see a suggested fix.".to_string();
+    }
+    stripped
+}
+
+fn hint_block_is_allowed_one_liner(body_lines: &[&str]) -> bool {
+    let non_empty: Vec<&str> = body_lines
+        .iter()
+        .copied()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if non_empty.len() != 1 {
+        return false;
+    }
+    let line = non_empty[0].trim();
+    if line.len() > 140 {
+        return false;
+    }
+    !(line.contains("use hipparchia::prelude::*")
+        || line.contains("sketch!(")
+        || line.starts_with("impl ")
+        || line.starts_with("struct ")
+        || line.starts_with("fn draw")
+        || line.starts_with("fn setup"))
+}
+
+fn drop_preceding_fence_lead_in(out: &mut Vec<String>) {
+    while out.last().is_some_and(|l| l.trim().is_empty()) {
+        out.pop();
+    }
+    while out
+        .last()
+        .is_some_and(|l| parse_replace_directive(l).is_some())
+    {
+        out.pop();
+        while out.last().is_some_and(|l| l.trim().is_empty()) {
+            out.pop();
+        }
+    }
+    if let Some(prev) = out.pop() {
+        if let Some(cleaned) = trim_dangling_lead_in_line(&prev) {
+            out.push(cleaned);
+        }
+    }
+}
+
+/// Strips multi-line / full-sketch fenced code blocks from HINT mode output,
+/// keeping at most a single concise one-line snippet (and hiding unclosed
+/// fences while streaming).
+pub fn strip_long_code_blocks_for_hint(text: &str) -> String {
+    let normalized = normalize_inline_fences(text);
+    let lines: Vec<&str> = normalized.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut kept_snippet = false;
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let line = lines[i];
+        if line.trim_start().starts_with("```") {
+            let open_line = line;
+            i += 1;
+            let mut body: Vec<&str> = Vec::new();
+            let mut closed = false;
+            while i < lines.len() {
+                if lines[i].trim_start().starts_with("```") {
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                body.push(lines[i]);
+                i += 1;
+            }
+            if closed && !kept_snippet && hint_block_is_allowed_one_liner(&body) {
+                kept_snippet = true;
+                out.push(open_line.to_string());
+                for b in body {
+                    out.push(b.to_string());
+                }
+                out.push("```".to_string());
+            } else {
+                drop_preceding_fence_lead_in(&mut out);
+            }
+            continue;
+        }
+        if parse_replace_directive(line).is_some() {
+            i += 1;
+            continue;
+        }
+        out.push(line.to_string());
+        i += 1;
+    }
+
+    let joined = out.join("\n");
+    let mut collapsed = String::with_capacity(joined.len());
+    let mut blank_run = 0usize;
+    for line in joined.lines() {
+        if line.trim().is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !collapsed.is_empty() {
+                collapsed.push('\n');
+            }
+        } else {
+            if !collapsed.is_empty() {
+                collapsed.push('\n');
+            }
+            collapsed.push_str(line);
+            blank_run = 0;
+        }
+    }
+    collapsed.trim().to_string()
+}
+
+/// Formats a HINT response, stripping `<think>` blocks and any full/multi-line
+/// fenced code blocks so HINT mode never dumps a full solution sketch.
+pub fn format_hint_response(raw: &str, finished: bool) -> String {
+    let cleaned = split_thinking_output(raw, !finished).answer;
+    let stripped = strip_long_code_blocks_for_hint(&cleaned);
+    if stripped.is_empty() && finished && !cleaned.trim().is_empty() {
+        return "The model returned a full code block instead of a short hint. Switch to CODE mode to see a suggested fix.".to_string();
     }
     stripped
 }
@@ -813,13 +942,18 @@ pub fn format_code_diff_summary(
 }
 
 /// Tokenizes text for BM25 indexing and querying (splits identifiers on punctuation,
-/// `snake_case`, and `CamelCase` while retaining full compound tokens).
+/// `snake_case`, and `CamelCase` while retaining full compound tokens and skipping
+/// pure numeric literals).
 pub fn tokenize_bm25(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
 
     let flush = |word: &mut String, out: &mut Vec<String>| {
         if word.is_empty() {
+            return;
+        }
+        if word.bytes().all(|b| b.is_ascii_digit()) {
+            word.clear();
             return;
         }
         let lower = word.to_ascii_lowercase();
@@ -829,17 +963,33 @@ pub fn tokenize_bm25(text: &str) -> Vec<String> {
         // Also add snake_case sub-parts (e.g. `rect_mode` -> `rect`, `mode`).
         if lower.contains('_') {
             for part in lower.split('_') {
-                if part.len() >= 2 && !is_stopword(part) {
+                if part.len() >= 2
+                    && !part.bytes().all(|b| b.is_ascii_digit())
+                    && !is_stopword(part)
+                {
                     out.push(part.to_string());
                 }
             }
         }
-        // Also add CamelCase sub-parts (e.g. `PixelShader` -> `pixel`, `shader`).
+        // Also add CamelCase -> snake_case compound & sub-parts
+        // (e.g. `strokeWeight` -> `stroke_weight`, `stroke`, `weight`).
         let camel_parts = split_camel_case(word);
         if camel_parts.len() > 1 {
+            let snake = camel_parts
+                .iter()
+                .map(|p| p.to_ascii_lowercase())
+                .collect::<Vec<_>>()
+                .join("_");
+            if snake.len() >= 2 && !is_stopword(&snake) && snake != lower {
+                out.push(snake);
+            }
             for part in camel_parts {
                 let p = part.to_ascii_lowercase();
-                if p.len() >= 2 && !is_stopword(&p) && p != lower {
+                if p.len() >= 2
+                    && !p.bytes().all(|b| b.is_ascii_digit())
+                    && !is_stopword(&p)
+                    && p != lower
+                {
                     out.push(p);
                 }
             }
@@ -856,6 +1006,30 @@ pub fn tokenize_bm25(text: &str) -> Vec<String> {
     }
     flush(&mut current, &mut tokens);
     tokens
+}
+
+fn light_query_stems(tok: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(base) = tok.strip_suffix("ing") {
+        if tok.len() > 5 {
+            out.push(base.to_string());
+            out.push(format!("{base}e"));
+            let bytes = base.as_bytes();
+            if bytes.len() >= 3 && bytes[bytes.len() - 1] == bytes[bytes.len() - 2] {
+                out.push(base[..base.len() - 1].to_string());
+            }
+        }
+    } else if let Some(base) = tok.strip_suffix("ed") {
+        if tok.len() > 4 {
+            out.push(base.to_string());
+            out.push(format!("{base}e"));
+        }
+    } else if let Some(base) = tok.strip_suffix('s') {
+        if tok.len() > 5 && !tok.ends_with("ss") {
+            out.push(base.to_string());
+        }
+    }
+    out
 }
 
 fn split_camel_case(word: &str) -> Vec<String> {
@@ -908,11 +1082,48 @@ fn is_stopword(tok: &str) -> bool {
             | "line"
             | "src"
             | "rs"
+            | "is"
+            | "to"
+            | "in"
+            | "of"
+            | "on"
+            | "or"
+            | "as"
+            | "at"
+            | "by"
+            | "be"
+            | "do"
+            | "if"
+            | "it"
+            | "my"
+            | "so"
+            | "an"
+            | "we"
+            | "me"
+            | "us"
+            | "up"
+            | "am"
+            | "was"
+            | "has"
+            | "had"
+            | "its"
     )
 }
 
 /// Retrieves the top `top_k` Hipparchia reference pages using Okapi BM25.
 pub fn retrieve_reference_docs(query: &str, top_k: usize) -> Vec<&'static CoachRefDoc> {
+    retrieve_reference_docs_with_priority(query, &HashSet::new(), top_k)
+}
+
+/// Retrieves the top `top_k` Hipparchia reference pages using Okapi BM25 over
+/// the generated `COACH_REFERENCE_DOCS` catalogue, giving an extra boost to
+/// exact symbol matches from `priority_idents` (such as identifiers appearing
+/// in diagnostics or on the failing source line).
+pub fn retrieve_reference_docs_with_priority(
+    query: &str,
+    priority_idents: &HashSet<String>,
+    top_k: usize,
+) -> Vec<&'static CoachRefDoc> {
     if top_k == 0 || COACH_REFERENCE_DOCS.is_empty() {
         return Vec::new();
     }
@@ -920,19 +1131,22 @@ pub fn retrieve_reference_docs(query: &str, top_k: usize) -> Vec<&'static CoachR
     // Expand query with light domain hints for common Rust/WGSL diagnostics.
     let mut expanded_query = query.to_string();
     let lower_q = query.to_ascii_lowercase();
+    let mut extra_priority: HashSet<String> = priority_idents.clone();
     if lower_q.contains("e0601") || lower_q.contains("main` function not found") {
-        expanded_query.push_str(" sketch entry point main");
+        expanded_query.push_str(" sketch entry point");
+        extra_priority.insert("sketch".to_string());
     }
     if lower_q.contains("wgsl") || lower_q.contains("fn shade") || lower_q.contains("shader") {
         expanded_query.push_str(" pixel_shader draw_shader uniform");
+        extra_priority.insert("pixel_shader".to_string());
     }
 
-    let query_tokens = tokenize_bm25(&expanded_query);
-    if query_tokens.is_empty() {
+    let raw_query_tokens = tokenize_bm25(&expanded_query);
+    if raw_query_tokens.is_empty() {
         return Vec::new();
     }
 
-    // Build per-doc term frequencies (title/slug weighted 4x so exact symbol names win).
+    // Build per-doc term frequencies (title/slug weighted 5x so exact symbol names win).
     let n_docs = COACH_REFERENCE_DOCS.len() as f64;
     let mut doc_tfs: Vec<HashMap<String, usize>> = Vec::with_capacity(COACH_REFERENCE_DOCS.len());
     let mut doc_lens: Vec<usize> = Vec::with_capacity(COACH_REFERENCE_DOCS.len());
@@ -981,6 +1195,32 @@ pub fn retrieve_reference_docs(query: &str, top_k: usize) -> Vec<&'static CoachR
         doc_lens.push(total_len.max(1));
     }
 
+    // Cap repeated query terms and expand inflected query words (e.g. `rotating` -> `rotate`)
+    // only when the stem exists in the generated reference corpus.
+    let mut query_counts: HashMap<String, usize> = HashMap::new();
+    let mut query_tokens: Vec<String> = Vec::with_capacity(raw_query_tokens.len());
+    let mut push_query_tok = |tok: String| {
+        let count = query_counts.entry(tok.clone()).or_insert(0);
+        if *count < 2 {
+            *count += 1;
+            query_tokens.push(tok);
+        }
+    };
+    for tok in raw_query_tokens {
+        let missing_in_corpus = !df.contains_key(&tok);
+        let stems = if missing_in_corpus {
+            light_query_stems(&tok)
+        } else {
+            Vec::new()
+        };
+        push_query_tok(tok);
+        for stem in stems {
+            if df.contains_key(&stem) && !is_stopword(&stem) {
+                push_query_tok(stem);
+            }
+        }
+    }
+
     let avg_dl = doc_lens.iter().sum::<usize>() as f64 / n_docs;
     let k1 = 1.5_f64;
     let b = 0.75_f64;
@@ -1004,13 +1244,19 @@ pub fn retrieve_reference_docs(query: &str, top_k: usize) -> Vec<&'static CoachR
             score += idf * (tf * (k1 + 1.0)) / denom;
         }
 
-        // Exact symbol title or slug match boost (e.g. `rect` in error snippet -> `rect.md`).
+        // Exact symbol title or slug match boost (e.g. `rect` in query -> `rect.md`).
         let title_clean = doc.title.trim_end_matches('!').to_ascii_lowercase();
         let slug_lower = doc.slug.to_ascii_lowercase();
         if unique_query_set.contains(title_clean.as_str())
             || unique_query_set.contains(slug_lower.as_str())
         {
             score += 6.0;
+        }
+        // Stronger exact boost when the symbol appears in diagnostics / failing error line.
+        if extra_priority.contains(title_clean.as_str())
+            || extra_priority.contains(slug_lower.as_str())
+        {
+            score += 10.0;
         }
 
         if score > 0.0 {
@@ -1069,41 +1315,77 @@ pub fn assemble_prompt_with_budget(
     let sketch_lines: Vec<&str> = ctx.sketch_source.lines().collect();
 
     let mut retrieval_query = String::new();
+    let mut diag_priority_idents: HashSet<String> = HashSet::new();
     if !ctx.question.trim().is_empty() {
         retrieval_query.push_str(ctx.question.trim());
         retrieval_query.push('\n');
     }
+    let mut query_diags: Vec<&CompilerDiagnostic> = Vec::new();
     if let Some(diag) = &ctx.focused_diagnostic {
-        append_diagnostic_query_text(diag, &ctx.sketch_source, &mut retrieval_query);
+        query_diags.push(diag);
     }
     for diag in ctx.diagnostics.iter().take(4) {
+        if !query_diags.contains(&diag) {
+            query_diags.push(diag);
+        }
+    }
+    for diag in query_diags {
         append_diagnostic_query_text(diag, &ctx.sketch_source, &mut retrieval_query);
+        collect_priority_identifiers(&diag.message, &mut diag_priority_idents);
+        if let Some(label) = &diag.label {
+            collect_priority_identifiers(label, &mut diag_priority_idents);
+        }
+        if let Some(src_line) = sketch_lines.get(diag.line_start.saturating_sub(1)) {
+            collect_priority_identifiers(src_line, &mut diag_priority_idents);
+        }
     }
     if retrieval_query.trim().is_empty() {
         retrieval_query.push_str(&ctx.sketch_source);
     }
-    let candidate_docs = retrieve_reference_docs(&retrieval_query, 3);
+    let mut candidate_docs =
+        retrieve_reference_docs_with_priority(&retrieval_query, &diag_priority_idents, 3);
+    if candidate_docs.is_empty() && !ctx.sketch_source.trim().is_empty() {
+        candidate_docs = retrieve_reference_docs(&ctx.sketch_source, 3);
+    }
 
     // Priority 1: System + mode instructions + user question/task footer
     let sys_base = format!(
-        "You are the local Hipparchia Coach inside the Hipparchia creative-coding editor.\n{}\nOnly use real Hipparchia APIs from the API card below. Never invent Processing/p5.js functions (like createCanvas or background(r,g,b)) or GLSL syntax.",
+        "You are the local Hipparchia Coach inside the Hipparchia creative-coding editor.\n{}\nOnly use real Hipparchia APIs from the API card below. Never invent Processing/p5.js functions (like createCanvas or background(r,g,b)) or GLSL syntax. Take the user's description of the visual output at face value, never invent compiler errors or bugs that are not present, and say plainly when nothing needs fixing.",
         ctx.mode.system_instruction()
     );
 
+    let has_errors = ctx.focused_diagnostic.is_some()
+        || ctx
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Error);
     let trimmed_q = ctx.question.trim();
     let raw_footer = if trimmed_q.is_empty() {
         match ctx.mode {
-            CoachMode::Hint => {
+            CoachMode::Hint if has_errors => {
                 "Give me a short hint for the current error or sketch, plus the relevant reference link."
                     .to_string()
             }
-            CoachMode::Explain => {
+            CoachMode::Hint => {
+                "Give a short, helpful tip or observation about the current sketch (it currently compiles and runs with no errors), plus the relevant reference link."
+                    .to_string()
+            }
+            CoachMode::Explain if has_errors => {
                 "Explain the current error clearly and why it happens in Hipparchia.".to_string()
             }
-            CoachMode::Code => {
+            CoachMode::Explain => {
+                "Explain clearly how the current sketch works in Hipparchia (it currently compiles and runs with no errors)."
+                    .to_string()
+            }
+            CoachMode::Code if has_errors => {
                 "Fix the error on the failing line and reply with one short sentence plus ONLY the fixed line(s) inside a ```rust code block."
                     .to_string()
             }
+            CoachMode::Code => {
+                "The current sketch compiles and runs with no errors; only suggest a change if there is a clear issue, otherwise say plainly that nothing needs fixing."
+                    .to_string()
+            }
+            CoachMode::Ask => "Answer the user's question about the current sketch.".to_string(),
         }
     } else {
         format!("Question: {trimmed_q}")
@@ -1116,8 +1398,23 @@ pub fn assemble_prompt_with_budget(
         .saturating_sub(estimate_tokens(&user_footer))
         .saturating_sub(4);
 
-    // Priority 2: Diagnostics (focused first, then up to 8 diagnostics)
+    // Priority 2: Diagnostics or explicit clean-build status
     let mut diagnostics_text = String::new();
+    if ctx.focused_diagnostic.is_none() && ctx.diagnostics.is_empty() && remaining > 16 {
+        let clean_status = "Sketch status: The sketch compiles and runs with no errors or warnings.\n\n";
+        let cost = estimate_tokens(clean_status);
+        if cost <= remaining {
+            diagnostics_text.push_str(clean_status);
+            remaining -= cost;
+        }
+    } else if ctx.focused_diagnostic.is_none() && !has_errors && remaining > 16 {
+        let warn_status = "Sketch status: The sketch compiles and runs with no errors (only warnings below).\n";
+        let cost = estimate_tokens(warn_status);
+        if cost <= remaining {
+            diagnostics_text.push_str(warn_status);
+            remaining -= cost;
+        }
+    }
     if let Some(diag) = &ctx.focused_diagnostic {
         if remaining > 16 {
             let focused_cap = (remaining / 2).max(96).min(remaining);
@@ -1179,7 +1476,11 @@ pub fn assemble_prompt_with_budget(
     let full_sketch_est =
         estimate_tokens(&ctx.sketch_source) + sketch_lines.len().saturating_mul(3) + 24;
     let sketch_budget = if full_sketch_est > remaining && remaining > 260 {
-        let api_reserve = (remaining / 5).min(320);
+        let api_reserve = if remaining > 400 {
+            (remaining / 4).min(560)
+        } else {
+            (remaining / 5).min(320)
+        };
         remaining.saturating_sub(api_reserve).max(128)
     } else {
         remaining
@@ -1192,7 +1493,9 @@ pub fn assemble_prompt_with_budget(
     const HISTORY_MSG_OVERHEAD: usize = 6;
     let mut history_messages: Vec<OwnedChatMessage> = Vec::new();
     if !ctx.history.is_empty() && remaining > 40 {
-        let api_reserve = if remaining > 300 {
+        let api_reserve = if remaining > 500 {
+            (remaining / 3).min(480)
+        } else if remaining > 300 {
             (remaining / 4).min(240)
         } else {
             0
@@ -1259,13 +1562,26 @@ pub fn assemble_prompt_with_budget(
     }
 
     // Priority 5: API card (full if fits, else trimmed to identifiers in sketch/diagnostics/question/history)
+    // Reserve a minimum slice for at least one retrieved reference page when candidate docs exist
+    // so the full API card never crowds out all reference docs (especially in CODE mode at 4K).
+    let docs_heading = "\n\nRelevant Hipparchia Reference pages:";
+    let heading_cost = estimate_tokens(docs_heading);
+    let min_doc_reserve = if !candidate_docs.is_empty() && remaining > heading_cost + 160 {
+        let first_doc_cost = estimate_tokens(&format_ref_doc_full(candidate_docs[0]));
+        let desired = heading_cost + first_doc_cost.clamp(80, 180);
+        desired.min(remaining / 4)
+    } else {
+        0
+    };
+    let api_card_budget = remaining.saturating_sub(min_doc_reserve);
+
     let mut api_card_text = String::new();
     let mut api_card_trimmed = false;
     let full_card_cost = estimate_tokens(&format!("\n\n{COACH_API_CARD}"));
-    if full_card_cost <= remaining {
+    if full_card_cost <= api_card_budget {
         api_card_text = COACH_API_CARD.to_string();
         remaining -= full_card_cost;
-    } else if remaining > 24 {
+    } else if api_card_budget > 24 {
         let mut idents = HashSet::new();
         collect_identifiers(&ctx.sketch_source, &mut idents);
         collect_identifiers(&ctx.question, &mut idents);
@@ -1278,7 +1594,7 @@ pub fn assemble_prompt_with_budget(
         for diag in ctx.diagnostics.iter().take(8) {
             collect_identifiers(&format_diagnostic_for_prompt(diag, &sketch_lines), &mut idents);
         }
-        let trimmed_card = build_trimmed_api_card(&idents, remaining.saturating_sub(2));
+        let trimmed_card = build_trimmed_api_card(&idents, api_card_budget.saturating_sub(2));
         if !trimmed_card.is_empty() {
             let cost = estimate_tokens(&format!("\n\n{trimmed_card}"));
             if cost <= remaining {
@@ -1294,8 +1610,6 @@ pub fn assemble_prompt_with_budget(
     // Priority 6: Retrieved reference pages (fewer / shorter when tight)
     let mut retrieved_docs: Vec<&'static CoachRefDoc> = Vec::new();
     let mut doc_blocks: Vec<String> = Vec::new();
-    let docs_heading = "\n\nRelevant Hipparchia Reference pages:";
-    let heading_cost = estimate_tokens(docs_heading);
     if !candidate_docs.is_empty() && remaining > heading_cost + 24 {
         let mut docs_remaining = remaining - heading_cost;
         for doc in candidate_docs {
@@ -1394,24 +1708,83 @@ pub fn assemble_prompt_with_budget(
 }
 
 fn collect_identifiers(text: &str, out: &mut HashSet<String>) {
+    let flush = |word: &mut String, out: &mut HashSet<String>| {
+        if word.is_empty() {
+            return;
+        }
+        let lower = word.to_ascii_lowercase();
+        if lower.len() >= 2 {
+            out.insert(lower);
+        }
+        let camel_parts = split_camel_case(word);
+        if camel_parts.len() > 1 {
+            let snake = camel_parts
+                .iter()
+                .map(|p| p.to_ascii_lowercase())
+                .collect::<Vec<_>>()
+                .join("_");
+            if snake.len() >= 2 {
+                out.insert(snake);
+            }
+            for part in camel_parts {
+                let p = part.to_ascii_lowercase();
+                if p.len() >= 2 && !is_stopword(&p) {
+                    out.insert(p);
+                }
+            }
+        }
+        word.clear();
+    };
+
     let mut cur = String::new();
     for ch in text.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
             if cur.is_empty() && ch.is_ascii_digit() {
                 continue;
             }
-            cur.push(ch.to_ascii_lowercase());
-        } else if !cur.is_empty() {
-            if cur.len() >= 2 {
-                out.insert(std::mem::take(&mut cur));
-            } else {
-                cur.clear();
-            }
+            cur.push(ch);
+        } else {
+            flush(&mut cur, out);
         }
     }
-    if cur.len() >= 2 {
-        out.insert(cur);
+    flush(&mut cur, out);
+}
+
+fn collect_priority_identifiers(text: &str, out: &mut HashSet<String>) {
+    let flush = |word: &mut String, out: &mut HashSet<String>| {
+        if word.is_empty() {
+            return;
+        }
+        let lower = word.to_ascii_lowercase();
+        if lower.len() >= 2 && !is_stopword(&lower) {
+            out.insert(lower);
+        }
+        let camel_parts = split_camel_case(word);
+        if camel_parts.len() > 1 {
+            let snake = camel_parts
+                .iter()
+                .map(|p| p.to_ascii_lowercase())
+                .collect::<Vec<_>>()
+                .join("_");
+            if snake.len() >= 2 && !is_stopword(&snake) {
+                out.insert(snake);
+            }
+        }
+        word.clear();
+    };
+
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            if cur.is_empty() && ch.is_ascii_digit() {
+                continue;
+            }
+            cur.push(ch);
+        } else {
+            flush(&mut cur, out);
+        }
     }
+    flush(&mut cur, out);
 }
 
 fn is_signature_line(line: &str) -> bool {
@@ -2569,7 +2942,17 @@ pub fn compile_candidate_sketch(
         .map_err(|e| format!("Failed to write candidate sketch: {e}"))?;
 
     match compile_sketch(toolchain, config, &candidate_path) {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            let wgsl_diags = crate::autocomplete::validate_wgsl_blocks(candidate_source);
+            if let Some(first) = wgsl_diags.first() {
+                return Err(format!(
+                    "line {}: {}",
+                    first.line_start,
+                    first.display_headline()
+                ));
+            }
+            Ok(())
+        }
         Err(fail) => {
             let detail = fail
                 .diagnostics
@@ -2637,6 +3020,8 @@ struct ChatStreamChoice {
 #[derive(Debug, Deserialize)]
 struct ChatDelta {
     content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
 }
 
 fn make_agent(timeout_secs: u64, status_as_error: bool) -> ureq::Agent {
@@ -2766,6 +3151,7 @@ where
         .to_ascii_lowercase();
 
     let mut accumulated = String::new();
+    let mut saw_reasoning_content = false;
     let reader = BufReader::new(resp.into_body().into_reader());
 
     if content_type.contains("application/json") && !content_type.contains("event-stream") {
@@ -2779,10 +3165,19 @@ where
             raw.push('\n');
         }
         if let Ok(parsed) = serde_json::from_str::<ChatStreamChunk>(&raw) {
+            if choice_has_reasoning_content(&parsed) {
+                saw_reasoning_content = true;
+            }
             if let Some(text) = extract_choice_text(&parsed) {
                 on_delta(&text);
                 accumulated.push_str(&text);
             }
+        }
+        if accumulated.trim().is_empty() && saw_reasoning_content {
+            return Err(
+                "The model returned only hidden reasoning tokens and no visible answer. Disable thinking/reasoning on your local server or increase its context window."
+                    .to_string(),
+            );
         }
         return Ok(accumulated);
     }
@@ -2807,6 +3202,9 @@ where
             break;
         }
         if let Ok(parsed) = serde_json::from_str::<ChatStreamChunk>(data) {
+            if choice_has_reasoning_content(&parsed) {
+                saw_reasoning_content = true;
+            }
             if let Some(text) = extract_choice_text(&parsed) {
                 if !text.is_empty() {
                     on_delta(&text);
@@ -2816,7 +3214,31 @@ where
         }
     }
 
+    if accumulated.trim().is_empty() && saw_reasoning_content {
+        return Err(
+            "The model returned only hidden reasoning tokens and no visible answer. Disable thinking/reasoning on your local server or increase its context window."
+                .to_string(),
+        );
+    }
+
     Ok(accumulated)
+}
+
+fn choice_has_reasoning_content(chunk: &ChatStreamChunk) -> bool {
+    let Some(choice) = chunk.choices.first() else {
+        return false;
+    };
+    let delta_has = choice
+        .delta
+        .as_ref()
+        .and_then(|d| d.reasoning_content.as_deref())
+        .is_some_and(|s| !s.is_empty());
+    let msg_has = choice
+        .message
+        .as_ref()
+        .and_then(|m| m.reasoning_content.as_deref())
+        .is_some_and(|s| !s.is_empty());
+    delta_has || msg_has
 }
 
 fn extract_choice_text(chunk: &ChatStreamChunk) -> Option<String> {
@@ -3813,5 +4235,457 @@ mod tests {
             !reqs[1].contains("reasoning_effort"),
             "non-thinking model must not receive reasoning_effort"
         );
+    }
+
+    #[test]
+    fn estimate_tokens_stays_above_recorded_real_tokenizer_counts() {
+        // Empirical prompt_tokens recorded on `01_circle_int_literals` (HINT, 9,708 bytes):
+        // Gemma 4 = 4,049; Ministral 3 = 3,853; Qwen3.5 = 3,836; Qwen2.5 = 3,751.
+        let synthetic_9708 = "a".repeat(9_708);
+        let est_9708 = estimate_tokens(&synthetic_9708);
+        for (model, real_tokens) in [
+            ("Gemma 4", 4_049usize),
+            ("Ministral 3", 3_853),
+            ("Qwen3.5", 3_836),
+            ("Qwen2.5", 3_751),
+        ] {
+            assert!(
+                est_9708 >= real_tokens,
+                "estimate_tokens ({est_9708}) underestimated {model} ({real_tokens})"
+            );
+        }
+
+        // Also check real assembled prompts (dense Rust/WGSL code + API card) stay well above
+        // the tightest observed 2.40 bytes/token rate (Gemma 4).
+        let sketch = "use hipparchia::prelude::*;\nfn draw() {\n    background(0);\n    fill(127);\n    circle(64, 64, 40);\n}\nsketch!(fn draw);\n";
+        let prompt = assemble_prompt_with_budget(
+            &CoachPromptContext {
+                mode: CoachMode::Hint,
+                question: String::new(),
+                sketch_source: sketch.to_string(),
+                diagnostics: vec![CompilerDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: Some("E0308".to_string()),
+                    message: "arguments to this function are incorrect".to_string(),
+                    label: None,
+                    notes: vec!["help: use a float literal".to_string()],
+                    line_start: 5,
+                    line_end: 5,
+                    column_start: 5,
+                    column_end: 11,
+                    rendered: String::new(),
+                }],
+                focused_diagnostic: None,
+                history: Vec::new(),
+            },
+            8192,
+        );
+        let total_bytes = prompt.system_prompt.len() + prompt.user_prompt.len();
+        let worst_case_real_tokens = (total_bytes * 100).div_ceil(240);
+        assert!(
+            prompt.estimated_tokens >= worst_case_real_tokens,
+            "estimated {} < worst-case real {} for {} bytes",
+            prompt.estimated_tokens,
+            worst_case_real_tokens,
+            total_bytes
+        );
+    }
+
+    #[test]
+    fn trimmed_api_card_matches_processing_camel_case_identifiers() {
+        let sketch = [
+            "use hipparchia::prelude::*;",
+            "",
+            "fn draw() {",
+            "    background(0);",
+            "    rectMode(CENTER);",
+            "    noFill();",
+            "    stroke(127);",
+            "    strokeWeight(2.0);",
+            "    rect(64.0, 64.0, 60.0, 40.0);",
+            "}",
+            "",
+            "sketch!(fn draw);",
+        ]
+        .join("\n");
+        let diags = vec![
+            CompilerDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: Some("E0425".to_string()),
+                message: "cannot find function `rectMode` in this scope".to_string(),
+                label: None,
+                notes: Vec::new(),
+                line_start: 5,
+                line_end: 5,
+                column_start: 5,
+                column_end: 13,
+                rendered: String::new(),
+            },
+            CompilerDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: Some("E0425".to_string()),
+                message: "cannot find function `noFill` in this scope".to_string(),
+                label: None,
+                notes: Vec::new(),
+                line_start: 6,
+                line_end: 6,
+                column_start: 5,
+                column_end: 11,
+                rendered: String::new(),
+            },
+            CompilerDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: Some("E0425".to_string()),
+                message: "cannot find function `strokeWeight` in this scope".to_string(),
+                label: None,
+                notes: Vec::new(),
+                line_start: 8,
+                line_end: 8,
+                column_start: 5,
+                column_end: 17,
+                rendered: String::new(),
+            },
+        ];
+
+        // Force trimmed API card at 4K CODE budget.
+        let prompt = assemble_prompt_with_budget(
+            &CoachPromptContext {
+                mode: CoachMode::Code,
+                question: String::new(),
+                sketch_source: sketch,
+                diagnostics: diags.clone(),
+                focused_diagnostic: Some(diags[0].clone()),
+                history: Vec::new(),
+            },
+            4096,
+        );
+        assert!(prompt.api_card_trimmed, "expected trimmed API card at 4K CODE");
+        assert!(
+            prompt.system_prompt.contains("fn rect_mode(mode: RectMode)"),
+            "trimmed API card must keep rect_mode for rectMode"
+        );
+        assert!(
+            prompt.system_prompt.contains("fn no_fill()"),
+            "trimmed API card must keep no_fill for noFill"
+        );
+        assert!(
+            prompt.system_prompt.contains("fn stroke_weight(w: f32)"),
+            "trimmed API card must keep stroke_weight for strokeWeight"
+        );
+    }
+
+    #[test]
+    fn api_card_documents_highlight_and_fill_override_rule() {
+        let lower = COACH_API_CARD.to_ascii_lowercase();
+        assert!(
+            lower.contains("highlight")
+                && lower.contains("spot color")
+                && lower.contains("fill()")
+                && lower.contains("override"),
+            "COACH_API_CARD must clarify highlight() sets fill to spot color and fill() overrides it"
+        );
+    }
+
+    #[test]
+    fn bm25_retrieval_fixes_bakeoff_cases_and_reserves_doc_in_4k_code_mode() {
+        // Case 01: `circle(64, 64, 40);` with E0308 must rank `circle` #1 (not `ellipse_mode`).
+        let circle_sketch = "use hipparchia::prelude::*;\n\nfn draw() {\n    background(0);\n    fill(127);\n    circle(64, 64, 40);\n}\n\nsketch!(fn draw);\n";
+        let circle_diag = CompilerDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: Some("E0308".to_string()),
+            message: "arguments to this function are incorrect".to_string(),
+            label: None,
+            notes: vec!["help: use a float literal".to_string()],
+            line_start: 6,
+            line_end: 6,
+            column_start: 5,
+            column_end: 11,
+            rendered: String::new(),
+        };
+        let circle_prompt = assemble_prompt_with_budget(
+            &CoachPromptContext {
+                mode: CoachMode::Code,
+                question: String::new(),
+                sketch_source: circle_sketch.to_string(),
+                diagnostics: vec![circle_diag.clone()],
+                focused_diagnostic: Some(circle_diag),
+                history: Vec::new(),
+            },
+            4096,
+        );
+        assert!(
+            !circle_prompt.retrieved_docs.is_empty(),
+            "4K CODE mode must reserve room for at least one reference page"
+        );
+        assert_eq!(
+            circle_prompt.retrieved_docs[0].slug,
+            "circle",
+            "01_circle_int_literals must retrieve `circle` first, got: {:?}",
+            circle_prompt
+                .retrieved_docs
+                .iter()
+                .map(|d| d.slug)
+                .collect::<Vec<_>>()
+        );
+
+        // Case 24: "Why is my square rotating so slowly?" must rank `rotate` #1.
+        let rotate_sketch = "use hipparchia::prelude::*;\n\nfn draw() {\n    background(0);\n    rect_mode(RectMode::Center);\n    translate(64.0, 64.0);\n    let angle = frame_count() as f32 * 0.05;\n    rotate(angle);\n    fill(127);\n    square(0.0, 0.0, 48.0);\n}\n\nsketch!(fn draw);\n";
+        let rotate_prompt = assemble_prompt_with_budget(
+            &CoachPromptContext {
+                mode: CoachMode::Hint,
+                question: "Why is my square rotating so slowly?".to_string(),
+                sketch_source: rotate_sketch.to_string(),
+                diagnostics: Vec::new(),
+                focused_diagnostic: None,
+                history: Vec::new(),
+            },
+            4096,
+        );
+        assert_eq!(
+            rotate_prompt.retrieved_docs.first().map(|d| d.slug),
+            Some("rotate"),
+            "24_ask_degrees_vs_radians must retrieve `rotate` first, got: {:?}",
+            rotate_prompt
+                .retrieved_docs
+                .iter()
+                .map(|d| d.slug)
+                .collect::<Vec<_>>()
+        );
+
+        // Case 04: E0601 missing `main` in stateless sketch must rank `sketch` #1 (not `run`).
+        let stateless_sketch = "use hipparchia::prelude::*;\n\nfn draw() {\n    background(10);\n    fill(120);\n    circle(64.0, 64.0, 48.0);\n}\n";
+        let e0601 = CompilerDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: Some("E0601".to_string()),
+            message: "`main` function not found in crate `hipparchia_user_sketch`".to_string(),
+            label: Some("consider adding a `main` function to `src/main.rs`".to_string()),
+            notes: Vec::new(),
+            line_start: 7,
+            line_end: 7,
+            column_start: 2,
+            column_end: 2,
+            rendered: String::new(),
+        };
+        let e0601_prompt = assemble_prompt_with_budget(
+            &CoachPromptContext {
+                mode: CoachMode::Code,
+                question: String::new(),
+                sketch_source: stateless_sketch.to_string(),
+                diagnostics: vec![e0601.clone()],
+                focused_diagnostic: Some(e0601),
+                history: Vec::new(),
+            },
+            4096,
+        );
+        assert_eq!(
+            e0601_prompt.retrieved_docs.first().map(|d| d.slug),
+            Some("sketch"),
+            "04_missing_sketch_stateless must retrieve `sketch` first, got: {:?}",
+            e0601_prompt
+                .retrieved_docs
+                .iter()
+                .map(|d| d.slug)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn real_compiler_code_gate_rejects_broken_wgsl_and_accepts_valid_wgsl() {
+        use crate::toolchain::{ToolchainResolver, ToolchainStatus};
+
+        let toolchain = match ToolchainResolver::default().resolve() {
+            ToolchainStatus::Ready(tc) => tc,
+            other => panic!("expected wasm32-unknown-unknown toolchain, got: {other:?}"),
+        };
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = CompilerConfig {
+            cache_root: temp.path().join("cache"),
+            ..CompilerConfig::default()
+        };
+
+        let broken_wgsl_reply = concat!(
+            "Return a vec3f:\n```rust\n",
+            "use hipparchia::prelude::*;\n\n",
+            "#[derive(Default)]\nstruct S { shader: PixelShader }\n",
+            "impl Sketch for S {\n",
+            "    fn setup(&mut self) {\n",
+            "        self.shader = PixelShader::new(r#\"\n",
+            "            fn shade(uv: vec2f, color: vec4f) -> vec4f {\n",
+            "                return vec3f(uv.x, uv.y, 0.0);\n",
+            "            }\n",
+            "        \"#);\n",
+            "    }\n",
+            "    fn draw(&mut self) { draw_shader(&self.shader); }\n",
+            "}\n",
+            "sketch!(S);\n```\n",
+        );
+        let rejected = verify_code_fix_with(broken_wgsl_reply, |candidate| {
+            compile_candidate_sketch(&toolchain, &config, candidate)
+        });
+        match rejected {
+            CodeVerifyResult::NoBuildingFix { reason } => {
+                assert!(
+                    reason.contains("[WGSL]")
+                        && reason.to_ascii_lowercase().contains("does not match"),
+                    "expected WGSL naga root cause in rejection reason, got: {reason}"
+                );
+            }
+            other => panic!("expected broken WGSL to fail CODE gate, got: {other:?}"),
+        }
+
+        let valid_wgsl_reply = broken_wgsl_reply.replace(
+            "return vec3f(uv.x, uv.y, 0.0);",
+            "return vec4f(uv.x, uv.y, 0.0, 1.0);",
+        );
+        let accepted = verify_code_fix_with(&valid_wgsl_reply, |candidate| {
+            compile_candidate_sketch(&toolchain, &config, candidate)
+        });
+        assert!(
+            matches!(accepted, CodeVerifyResult::Verified { .. }),
+            "expected valid WGSL sketch to pass CODE gate, got: {accepted:?}"
+        );
+    }
+
+    #[test]
+    fn stream_local_chat_ignores_reasoning_content_and_errors_when_starved() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = thread::spawn(move || {
+            let mut captured = Vec::new();
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 16384];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                captured.push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let sse = if idx == 0 {
+                    // Mix of reasoning_content + visible content: reasoning must be ignored.
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"internal chain of thought\"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Use `64.0` instead of `64`.\"}}]}\n\n",
+                        "data: [DONE]\n\n"
+                    )
+                } else {
+                    // Only reasoning_content and no visible content: must return an actionable error.
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"ran out of budget thinking\"}}]}\n\n",
+                        "data: [DONE]\n\n"
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            captured
+        });
+
+        let prompt = assemble_prompt(&CoachPromptContext {
+            mode: CoachMode::Hint,
+            question: "Why does circle fail?".to_string(),
+            sketch_source: "fn draw() { circle(64, 64, 40); }".to_string(),
+            diagnostics: Vec::new(),
+            focused_diagnostic: None,
+            history: Vec::new(),
+        });
+        assert_eq!(prompt.context_window, 8192);
+        let cancel = AtomicBool::new(false);
+        let endpoint = format!("http://{addr}/v1");
+
+        let mut streamed = String::new();
+        let reply = stream_local_chat(&endpoint, "gemma4:e2b", &prompt, &cancel, |chunk| {
+            streamed.push_str(chunk);
+        })
+        .expect("stream with reasoning_content + content");
+        assert_eq!(reply, "Use `64.0` instead of `64`.");
+        assert_eq!(streamed, reply);
+        assert!(!reply.contains("internal chain of thought"));
+
+        let err = stream_local_chat(&endpoint, "gemma4:e2b", &prompt, &cancel, |_| {})
+            .expect_err("reasoning-only reply must error");
+        let mapped = format_coach_error(&err);
+        assert!(mapped.summary.to_ascii_lowercase().contains("reasoning"));
+
+        let reqs = server.join().expect("server thread");
+        assert!(reqs[0].contains("\"num_ctx\":8192"), "got: {}", reqs[0]);
+        assert!(reqs[0].contains("\"enable_thinking\":false"), "got: {}", reqs[0]);
+        assert!(reqs[0].contains("\"reasoning_effort\":\"none\""), "got: {}", reqs[0]);
+    }
+
+    #[test]
+    fn ask_mode_and_clean_build_status_handle_no_problem_bouncing_ball_case() {
+        let variables_sketch = include_str!("../../../examples/variables.rs");
+        let user_msg = "the canvas is white and the ball is bouncing correctly in black. that's the intended render, so there is no issues";
+
+        let prompt = assemble_prompt(&CoachPromptContext {
+            mode: CoachMode::Ask,
+            question: user_msg.to_string(),
+            sketch_source: variables_sketch.to_string(),
+            diagnostics: Vec::new(),
+            focused_diagnostic: None,
+            history: Vec::new(),
+        });
+
+        assert!(
+            prompt.system_prompt.contains("Mode: ASK"),
+            "ASK prompt must use Mode: ASK"
+        );
+        assert!(
+            prompt.system_prompt.contains("at face value")
+                && prompt.system_prompt.contains("nothing needs fixing"),
+            "system prompt must instruct taking user output description at face value and not inventing bugs"
+        );
+        assert!(
+            prompt
+                .user_prompt
+                .to_ascii_lowercase()
+                .contains("the sketch compiles and runs with no errors"),
+            "0-problem user prompt must explicitly state sketch compiles and runs with no errors, got: {}",
+            prompt.user_prompt
+        );
+        assert!(prompt.user_prompt.contains(user_msg));
+    }
+
+    #[test]
+    fn hint_mode_forbids_and_strips_full_code_blocks_keeping_at_most_one_liner() {
+        let instr = CoachMode::Hint.system_instruction();
+        assert!(instr.contains("Do NOT provide the full fixed sketch"));
+        assert!(instr.contains("multi-line code blocks"));
+
+        let full_dump = concat!(
+            "Everything looks fine, but try moving `circle()`. Here is the updated sketch:\n\n",
+            "```rust\n",
+            "use hipparchia::prelude::*;\n",
+            "fn draw() {\n",
+            "    background(120);\n",
+            "    circle(64.0, 64.0, 16.0);\n",
+            "}\n",
+            "sketch!(fn draw);\n",
+            "```\n\n",
+            "See https://timrodenbroeker.github.io/hipparchia/reference/circle/."
+        );
+        let stripped = format_hint_response(full_dump, true);
+        assert!(stripped.contains("try moving `circle()`."));
+        assert!(!stripped.contains("Here is the updated sketch:"));
+        assert!(!stripped.contains("use hipparchia::prelude::*;"));
+        assert!(!stripped.contains("sketch!(fn draw);"));
+        assert!(stripped.contains("reference/circle/"));
+
+        // A concise single-line snippet IS allowed (at most one).
+        let one_liner = "Pass `f32` values to `circle()`:\n```rust\ncircle(64.0, 64.0, 40.0);\n```\nSee https://timrodenbroeker.github.io/hipparchia/reference/circle/.";
+        let kept = format_hint_response(one_liner, true);
+        assert!(kept.contains("circle(64.0, 64.0, 40.0);"));
+
+        // Unclosed fence while streaming stays hidden so full dumps never flash on screen.
+        let streaming = "Check the types. Here is the fix:\n```rust\nuse hipparchia::prelude::*;";
+        assert_eq!(format_hint_response(streaming, false), "Check the types.");
+
+        // Code-only reply gets a clean fallback note once finished.
+        let code_only = "```rust\nfn draw() {\n    circle(64.0, 64.0, 40.0);\n}\n```";
+        assert!(format_hint_response(code_only, true)
+            .to_ascii_lowercase()
+            .contains("full code block instead of a short hint"));
     }
 }

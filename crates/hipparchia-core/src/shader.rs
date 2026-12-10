@@ -866,15 +866,19 @@ pub(crate) fn wrap_and_validate(
     );
     if let Err(err) = validator.validate(&module) {
         let mut best_pos: Option<usize> = None;
+        let mut best_user_len: Option<usize> = None;
         for (span, _) in err.spans() {
             if let Some(range) = span.to_range() {
                 let in_user = range.start >= wrapped.user_byte_start
                     && range.start <= wrapped.user_byte_end;
-                if best_pos.is_none() || in_user {
-                    best_pos = Some(range.start);
-                    if in_user {
-                        break;
+                if in_user {
+                    let span_len = range.end.saturating_sub(range.start);
+                    if best_user_len.is_none_or(|prev| span_len <= prev) {
+                        best_pos = Some(range.start);
+                        best_user_len = Some(span_len);
                     }
+                } else if best_pos.is_none() {
+                    best_pos = Some(range.start);
                 }
             }
         }
@@ -882,11 +886,25 @@ pub(crate) fn wrap_and_validate(
             user_source,
             &wrapped,
             best_pos,
-            err.as_inner().to_string(),
+            format_validation_error(err.as_inner()),
         ));
     }
 
     Ok(wrapped)
+}
+
+fn format_validation_error(err: &naga::valid::ValidationError) -> String {
+    use std::error::Error as _;
+    let mut parts = vec![err.to_string()];
+    let mut current: Option<&dyn std::error::Error> = err.source();
+    while let Some(cause) = current {
+        let msg = cause.to_string();
+        if !msg.is_empty() && parts.last().is_none_or(|prev| prev != &msg) {
+            parts.push(msg);
+        }
+        current = cause.source();
+    }
+    parts.join(": ")
 }
 
 impl Context {
@@ -1147,6 +1165,23 @@ fn shade(uv: vec2f, color: vec4f) -> vec4f {
         assert!(
             err3.message.contains("shade"),
             "missing shade error should mention 'shade', got: {err3}"
+        );
+    }
+
+    #[test]
+    fn validate_wgsl_preserves_naga_validation_root_cause() {
+        let src = "fn shade(uv: vec2f, color: vec4f) -> vec4f {\n    let g = uv.x;\n    return vec3f(g, g, g);\n}\n";
+        let err = validate_wgsl(src, &[]).expect_err("vec3f return in vec4f fn must fail");
+        let lower = err.message.to_ascii_lowercase();
+        assert!(
+            lower.contains("return") && lower.contains("does not match"),
+            "expected naga root cause in message, got: {}",
+            err.message
+        );
+        assert_eq!(
+            err.line,
+            Some(3),
+            "expected error line to point to return statement (line 3), got: {err}"
         );
     }
 

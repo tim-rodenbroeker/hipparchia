@@ -908,7 +908,7 @@ export function buildCatalogue() {
 export function buildCoachApiCard(cat) {
   const lines = [
     "Hipparchia API Card (Rust + WGSL, offline creative coding framework):",
-    "Rules: canvas max 128x128; gray 0..=127 (u8) + 1 HighlightColor; 128 KB GIF budget; `use hipparchia::prelude::*;`; stateful sketches use `#[derive(Default)] struct Name { ... } impl Sketch for Name { fn setup(&mut self) {} fn draw(&mut self) {} } sketch!(Name);` or stateless `fn draw() {} sketch!(fn draw);`; coordinates/sizes are `f32`; trig (`sin`/`cos`/`tan`/`rotate`) uses degrees; shaders use WGSL (not GLSL) with `fn shade(uv: vec2f, color: vec4f) -> vec4f`.",
+    "Rules: canvas max 128x128; gray 0..=127 (u8) + 1 HighlightColor (`highlight()` sets the fill to the spot color, and calling `fill()` afterward overrides it back to gray); 128 KB GIF budget; `use hipparchia::prelude::*;`; stateful sketches use `#[derive(Default)] struct Name { ... } impl Sketch for Name { fn setup(&mut self) {} fn draw(&mut self) {} } sketch!(Name);` or stateless `fn draw() {} sketch!(fn draw);`; coordinates/sizes are `f32`; trig (`sin`/`cos`/`tan`/`rotate`) uses degrees; shaders use WGSL (not GLSL) with `fn shade(uv: vec2f, color: vec4f) -> vec4f`.",
     "",
     "Rust prelude:",
   ];
@@ -921,7 +921,11 @@ export function buildCoachApiCard(cat) {
       item.kind !== "trait",
   );
   for (const item of preludeItems) {
-    lines.push(`- ${item.signature}`);
+    const entry =
+      item.label === "highlight"
+        ? `${item.signature} // sets fill to spot color; calling fill() afterward overrides it back to gray`
+        : item.signature;
+    lines.push(`- ${entry}`);
   }
 
   lines.push("", "Enums & constructors:");
