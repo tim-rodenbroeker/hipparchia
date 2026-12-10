@@ -1,3 +1,6 @@
+use crate::autocomplete::{
+    merge_diagnostics, AutocompletePlugin, AutocompleteState, LiveWgslChecker,
+};
 use crate::code_editor::show_code_editor;
 use crate::compiler::{BuildEvent, BuildWorker, CompilerConfig};
 use crate::diagnostics::{
@@ -204,9 +207,12 @@ pub struct EditorApp {
     user_sketches: Vec<PathBuf>,
     bundled_assets_dir: Option<PathBuf>,
 
-    // Code editor syntax & inline diagnostics
+    // Code editor syntax, autocomplete, live WGSL check & inline diagnostics
     syntax_enabled: bool,
     highlighter: RustSyntaxHighlighter,
+    autocomplete: AutocompleteState,
+    wgsl_checker: LiveWgslChecker,
+    compiler_diagnostics: Vec<CompilerDiagnostic>,
     diagnostics: Vec<CompilerDiagnostic>,
     pending_jump: Option<(usize, usize)>,
     highlighted_line: Option<usize>,
@@ -272,6 +278,7 @@ impl EditorApp {
 
         let mut plugins = PluginRegistry::default();
         plugins.register_plugin(&SyntaxPlugin);
+        plugins.register_plugin(&AutocompletePlugin);
         plugins.register_plugin(&ExplorerPlugin);
         plugins.register_plugin(&OutputPlugin);
         plugins.register_plugin(&GifExportPlugin);
@@ -318,6 +325,9 @@ impl EditorApp {
             bundled_assets_dir,
             syntax_enabled: true,
             highlighter: RustSyntaxHighlighter::default(),
+            autocomplete: AutocompleteState::default(),
+            wgsl_checker: LiveWgslChecker::default(),
+            compiler_diagnostics: Vec::new(),
             diagnostics: Vec::new(),
             pending_jump: None,
             highlighted_line: None,
@@ -417,6 +427,27 @@ impl EditorApp {
         }
     }
 
+    fn refresh_merged_diagnostics(&mut self) {
+        self.diagnostics = merge_diagnostics(
+            &self.compiler_diagnostics,
+            self.wgsl_checker.diagnostics(),
+        );
+    }
+
+    fn poll_wgsl_validation(&mut self, ctx: &egui::Context) {
+        let prev_len = self.wgsl_checker.diagnostics().len();
+        let prev_snapshot = self.wgsl_checker.diagnostics().to_vec();
+        if let Some(remaining) = self.wgsl_checker.poll(&self.code, Instant::now()) {
+            ctx.request_repaint_after(remaining.max(Duration::from_millis(16)));
+            return;
+        }
+        if prev_len != self.wgsl_checker.diagnostics().len()
+            || prev_snapshot != self.wgsl_checker.diagnostics()
+        {
+            self.refresh_merged_diagnostics();
+        }
+    }
+
     fn open_file(&mut self, path: PathBuf, ctx: &egui::Context) {
         match fs::read_to_string(&path) {
             Ok(raw_contents) => {
@@ -426,7 +457,12 @@ impl EditorApp {
                 self.last_disk_contents = contents;
                 self.dirty = false;
                 self.pending_external_contents = None;
-                self.diagnostics.clear();
+                self.autocomplete.close();
+                self.autocomplete.close_doc_popup();
+                self.compiler_diagnostics.clear();
+                self.wgsl_checker.clear();
+                self.wgsl_checker.check_now(&self.code);
+                self.refresh_merged_diagnostics();
                 self.pending_jump = None;
                 self.highlighted_line = None;
                 self.cursor_line_col = (1, 1);
@@ -448,7 +484,12 @@ impl EditorApp {
         self.dirty = false;
         self.pending_external_contents = None;
         self.watcher = None;
-        self.diagnostics.clear();
+        self.autocomplete.close();
+        self.autocomplete.close_doc_popup();
+        self.compiler_diagnostics.clear();
+        self.wgsl_checker.clear();
+        self.wgsl_checker.check_now(&self.code);
+        self.refresh_merged_diagnostics();
         self.pending_jump = None;
         self.highlighted_line = None;
         self.cursor_line_col = (1, 1);
@@ -807,6 +848,8 @@ impl EditorApp {
                 self.code = normalized.clone();
                 self.last_disk_contents = normalized;
                 self.pending_external_contents = None;
+                self.wgsl_checker.check_now(&self.code);
+                self.refresh_merged_diagnostics();
                 self.trigger_current_build();
             } else {
                 self.pending_external_contents = Some(normalized);
@@ -835,7 +878,8 @@ impl EditorApp {
                     }
                     self.latest_applied_build_id = request_id;
                     self.compiler_output = output;
-                    self.diagnostics = diagnostics;
+                    self.compiler_diagnostics = diagnostics;
+                    self.refresh_merged_diagnostics();
                     self.highlighted_line = None;
                     self.build_state = BuildUiState::Ready { duration };
 
@@ -887,7 +931,8 @@ impl EditorApp {
                         continue;
                     }
                     self.compiler_output = output;
-                    self.diagnostics = diagnostics;
+                    self.compiler_diagnostics = diagnostics;
+                    self.refresh_merged_diagnostics();
                     self.output_state.selected_idx = 0;
                     self.build_state = BuildUiState::Failed { summary, duration };
                     self.output_state.open = true;
@@ -1069,7 +1114,9 @@ impl EditorApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
-        if (self.help_open || self.gif_preview_open)
+        let popup_active = self.autocomplete.is_open() || self.autocomplete.doc_popup.is_some();
+        if !popup_active
+            && (self.help_open || self.gif_preview_open)
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
             if self.help_open {
@@ -1499,6 +1546,8 @@ impl EditorApp {
                                     self.last_disk_contents = external;
                                     self.dirty = false;
                                     self.pending_external_contents = None;
+                                    self.wgsl_checker.check_now(&self.code);
+                                    self.refresh_merged_diagnostics();
                                 }
                                 if ui.button("[KEEP]").clicked() {
                                     self.pending_external_contents = None;
@@ -1516,6 +1565,7 @@ impl EditorApp {
                     self.syntax_enabled,
                     &self.diagnostics,
                     &mut self.highlighter,
+                    &mut self.autocomplete,
                     p,
                     self.pending_jump,
                     self.highlighted_line,
@@ -1527,6 +1577,7 @@ impl EditorApp {
                 if editor_result.changed {
                     self.dirty = self.code != self.last_disk_contents;
                     self.highlighted_line = None;
+                    self.wgsl_checker.mark_dirty(Instant::now());
                 }
                 if editor_result.jump_applied {
                     self.pending_jump = None;
@@ -1739,6 +1790,7 @@ impl eframe::App for EditorApp {
         self.poll_watch_events();
         self.poll_build_events(&ctx);
         self.poll_gif_events();
+        self.poll_wgsl_validation(&ctx);
         self.tick_playback(&ctx, window_active);
 
         // Fixed terminal-grid layout: top bar, bottom status line, output pane,
@@ -1803,17 +1855,21 @@ mod tests {
     }
 
     #[test]
-    fn all_four_builtin_plugins_register_panes_commands_and_keybindings() {
+    fn all_five_builtin_plugins_register_panes_commands_and_keybindings() {
         let mut reg = PluginRegistry::default();
         reg.register_plugin(&SyntaxPlugin);
+        reg.register_plugin(&AutocompletePlugin);
         reg.register_plugin(&ExplorerPlugin);
         reg.register_plugin(&OutputPlugin);
         reg.register_plugin(&GifExportPlugin);
 
         let ids: Vec<&str> = reg.plugins().iter().map(|(id, _)| *id).collect();
-        assert_eq!(ids, vec!["syntax", "explorer", "output", "gif-export"]);
+        assert_eq!(
+            ids,
+            vec!["syntax", "autocomplete", "explorer", "output", "gif-export"]
+        );
         assert!(reg.panes().len() >= 3);
-        assert!(reg.commands().len() >= 6);
-        assert!(reg.keybindings().len() >= 8);
+        assert!(reg.commands().len() >= 8);
+        assert!(reg.keybindings().len() >= 10);
     }
 }

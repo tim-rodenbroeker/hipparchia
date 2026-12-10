@@ -1,9 +1,21 @@
 import {
+  initHipparchia,
   loadSketch,
+  validate_wgsl_shader,
   type PreloadedImage,
   type RenderedFrame,
   type WebSketchRunner,
 } from "../../pkg/dist/index.js";
+import {
+  applyCompletionInsert,
+  buildWgslDiagnostics,
+  extractWgslBlocks,
+  kindBadge,
+  lookupDocAtCursor,
+  mergeDiagnostics,
+  queryCompletions,
+  type CompletionItem,
+} from "./autocomplete.js";
 import {
   appendSketchMacro,
   detectMissingSketchMacro,
@@ -107,7 +119,11 @@ type WorkerMsg =
 
 const STORAGE_PREFIX = "hipparchia.web.editor.v1";
 const AUTO_COMPILE_DEBOUNCE_MS = 550;
+const WGSL_VALIDATE_DEBOUNCE_MS = 250;
+const HOVER_DOC_DELAY_MS = 350;
 const LINE_HEIGHT_PX = 17;
+const CODE_PAD_TOP_PX = 4;
+const CODE_PAD_LEFT_PX = 8;
 const MAX_SKETCH_LOGS = 200;
 const GIF_BUDGET_BYTES = 128 * 1024;
 const DEFAULT_EXPORT_FPS = 15;
@@ -209,6 +225,17 @@ const gifPreviewImg = document.getElementById("gif-preview-img") as HTMLImageEle
 const btnGifDownload = document.getElementById("btn-gif-download") as HTMLButtonElement;
 const gifFrameSummary = document.getElementById("gif-frame-summary") as HTMLElement;
 
+// Autocomplete & doc popups
+const completionPopupEl = document.getElementById("completion-popup") as HTMLElement;
+const completionListEl = document.getElementById("completion-list") as HTMLElement;
+const completionSigEl = document.getElementById("completion-sig") as HTMLElement;
+const completionDocEl = document.getElementById("completion-doc") as HTMLElement;
+
+const docPopupEl = document.getElementById("doc-popup") as HTMLElement;
+const docPopupCategoryEl = document.getElementById("doc-popup-category") as HTMLElement;
+const docPopupSigEl = document.getElementById("doc-popup-sig") as HTMLElement;
+const docPopupBodyEl = document.getElementById("doc-popup-body") as HTMLElement;
+
 // Editor state
 let worker: Worker | null = null;
 let toolchainReady = false;
@@ -248,8 +275,25 @@ let lastCompileOk: boolean | null = null;
 let lastCompileStatusText = "LOADING TOOLCHAIN...";
 let buildStatusDetail = "Initializing in-browser Rust compiler worker...";
 let lastRawCompilerOutput = "";
+let compilerDiagnostics: CompilerDiagnostic[] = [];
+let wgslDiagnostics: CompilerDiagnostic[] = [];
 let currentDiagnostics: CompilerDiagnostic[] = [];
 let jumpHighlightLine: number | null = null;
+
+// Autocomplete, doc lookup & live WGSL validation state
+let completionOpen = false;
+let completionItems: CompletionItem[] = [];
+let completionSelected = 0;
+let completionReplaceStart = 0;
+let completionReplaceEnd = 0;
+let docPopupOpen = false;
+let docPopupPinned = false;
+let hoverDocTimer: number | null = null;
+let wgslValidateTimer: number | null = null;
+let wgslWasmReady = false;
+let wgslCacheKey = "";
+let cachedCharWidth: number | null = null;
+let measureCanvasCtx: CanvasRenderingContext2D | null = null;
 let runtimeError: string | null = null;
 let gifExportError: string | null = null;
 let sketchLogs: string[] = [];
@@ -709,6 +753,336 @@ function syncCodeScroll(): void {
   codeGutter.scrollTop = codeEl.scrollTop;
   codeSyntax.scrollTop = codeEl.scrollTop;
   codeSyntax.scrollLeft = codeEl.scrollLeft;
+  if (completionOpen) {
+    positionCompletionPopup();
+  }
+  if (docPopupOpen && !docPopupPinned) {
+    closeDocPopup();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Autocomplete popup, doc lookup (F2 + hover) & live WGSL validation
+// ---------------------------------------------------------------------------
+
+function measureCodeCharWidth(): number {
+  if (cachedCharWidth !== null && cachedCharWidth > 0) {
+    return cachedCharWidth;
+  }
+  if (!measureCanvasCtx) {
+    measureCanvasCtx = document.createElement("canvas").getContext("2d");
+  }
+  if (measureCanvasCtx) {
+    const style = window.getComputedStyle(codeEl);
+    measureCanvasCtx.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+    const w = measureCanvasCtx.measureText("MMMMMMMMMM").width / 10;
+    if (Number.isFinite(w) && w > 2) {
+      cachedCharWidth = w;
+      return w;
+    }
+  }
+  return 7.8;
+}
+
+function visualColumnForOffset(text: string, offset: number): { line: number; visualCol: number } {
+  const clamped = Math.max(0, Math.min(offset, text.length));
+  let line = 1;
+  let lineStart = 0;
+  for (let i = 0; i < clamped; i++) {
+    if (text.charCodeAt(i) === 10) {
+      line += 1;
+      lineStart = i + 1;
+    }
+  }
+  let visualCol = 0;
+  for (let i = lineStart; i < clamped; i++) {
+    if (text.charCodeAt(i) === 9 /* '\t' */) {
+      visualCol += 4 - (visualCol % 4);
+    } else {
+      visualCol += 1;
+    }
+  }
+  return { line, visualCol };
+}
+
+function caretClientRect(offset: number): { left: number; top: number; bottom: number } {
+  const rect = codeEl.getBoundingClientRect();
+  const { line, visualCol } = visualColumnForOffset(codeEl.value, offset);
+  const charW = measureCodeCharWidth();
+  const left = rect.left + CODE_PAD_LEFT_PX + visualCol * charW - codeEl.scrollLeft;
+  const top = rect.top + CODE_PAD_TOP_PX + (line - 1) * LINE_HEIGHT_PX - codeEl.scrollTop;
+  return { left, top, bottom: top + LINE_HEIGHT_PX };
+}
+
+function positionFixedBox(
+  box: HTMLElement,
+  anchorLeft: number,
+  anchorTop: number,
+  anchorBottom: number,
+): void {
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const boxW = Math.min(460, Math.max(240, box.offsetWidth || 440));
+  const boxH = box.offsetHeight || 190;
+  const x = Math.max(8, Math.min(anchorLeft, vw - boxW - 8));
+  const rawY =
+    anchorBottom + boxH + 8 <= vh
+      ? anchorBottom + 2
+      : anchorTop - boxH - 2;
+  const y = Math.max(8, Math.min(rawY, vh - boxH - 8));
+  box.style.left = `${Math.round(x)}px`;
+  box.style.top = `${Math.round(y)}px`;
+}
+
+function positionCompletionPopup(): void {
+  if (!completionOpen) return;
+  const anchor = caretClientRect(codeEl.selectionStart ?? 0);
+  positionFixedBox(completionPopupEl, anchor.left, anchor.top, anchor.bottom);
+}
+
+function closeCompletionPopup(): void {
+  completionOpen = false;
+  completionItems = [];
+  completionSelected = 0;
+  completionPopupEl.hidden = true;
+}
+
+function closeDocPopup(): void {
+  if (hoverDocTimer !== null) {
+    window.clearTimeout(hoverDocTimer);
+    hoverDocTimer = null;
+  }
+  docPopupOpen = false;
+  docPopupPinned = false;
+  docPopupEl.hidden = true;
+}
+
+function renderCompletionPopup(): void {
+  if (!completionOpen || completionItems.length === 0) {
+    closeCompletionPopup();
+    return;
+  }
+  if (completionSelected >= completionItems.length) {
+    completionSelected = 0;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < completionItems.length; i++) {
+    const item = completionItems[i];
+    const row = document.createElement("div");
+    row.className = i === completionSelected ? "completion-row is-selected" : "completion-row";
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", i === completionSelected ? "true" : "false");
+
+    const left = document.createElement("span");
+    left.className = "completion-row-left";
+
+    const kind = document.createElement("span");
+    kind.className = "completion-kind";
+    kind.textContent = `[${kindBadge(item.kind).padEnd(4, " ")}]`;
+
+    const lbl = document.createElement("span");
+    lbl.className = "completion-label";
+    lbl.textContent = item.label;
+
+    left.append(kind, lbl);
+
+    const sig = document.createElement("span");
+    sig.className = "completion-row-sig";
+    sig.textContent = item.signature;
+
+    row.append(left, sig);
+    row.addEventListener("mousedown", (ev) => {
+      ev.preventDefault();
+      acceptCompletion(i);
+    });
+    frag.appendChild(row);
+  }
+  completionListEl.replaceChildren(frag);
+
+  const selected = completionItems[completionSelected];
+  completionSigEl.textContent = selected.signature;
+  completionDocEl.textContent = selected.doc;
+  completionDocEl.hidden = selected.doc.length === 0;
+
+  completionPopupEl.hidden = false;
+  positionCompletionPopup();
+
+  const selRow = completionListEl.children[completionSelected] as HTMLElement | undefined;
+  selRow?.scrollIntoView({ block: "nearest" });
+}
+
+function updateCompletions(manual: boolean): void {
+  closeDocPopup();
+  const selStart = codeEl.selectionStart ?? 0;
+  const selEnd = codeEl.selectionEnd ?? selStart;
+  if (!manual && selStart !== selEnd) {
+    closeCompletionPopup();
+    return;
+  }
+  const query = queryCompletions(codeEl.value, selStart, manual);
+  if (!query || query.items.length === 0) {
+    closeCompletionPopup();
+    return;
+  }
+  if (!manual && query.items.length === 1 && query.items[0].label === query.prefix && query.prefix.length > 0) {
+    closeCompletionPopup();
+    return;
+  }
+  completionOpen = true;
+  completionItems = query.items;
+  completionSelected = manual ? 0 : Math.min(completionSelected, query.items.length - 1);
+  completionReplaceStart = query.replaceStart;
+  completionReplaceEnd = query.replaceEnd;
+  renderCompletionPopup();
+}
+
+function acceptCompletion(indexOverride?: number): void {
+  if (!completionOpen || completionItems.length === 0) return;
+  const idx = Math.max(
+    0,
+    Math.min(indexOverride ?? completionSelected, completionItems.length - 1),
+  );
+  const item = completionItems[idx];
+  const { nextCode, nextCursor } = applyCompletionInsert(
+    codeEl.value,
+    completionReplaceStart,
+    completionReplaceEnd,
+    item.insert,
+  );
+  closeCompletionPopup();
+  codeEl.value = nextCode;
+  codeEl.focus();
+  codeEl.setSelectionRange(nextCursor, nextCursor);
+  persistCurrentCode();
+  jumpHighlightLine = null;
+  updateCodeView();
+  updateTopBarButtons();
+  updateStatusBar();
+  scheduleWgslValidation();
+  scheduleAutoCompile();
+}
+
+function showDocPopupForItem(
+  item: CompletionItem,
+  anchorLeft: number,
+  anchorTop: number,
+  anchorBottom: number,
+  pinned: boolean,
+): void {
+  docPopupCategoryEl.textContent = `[${item.category}]`;
+  docPopupSigEl.textContent = item.signature;
+  const body = item.details || item.doc;
+  docPopupBodyEl.textContent = body;
+  docPopupBodyEl.hidden = body.length === 0;
+  docPopupOpen = true;
+  docPopupPinned = pinned;
+  docPopupEl.hidden = false;
+  positionFixedBox(docPopupEl, anchorLeft, anchorTop, anchorBottom);
+}
+
+function toggleDocPopupAtCaret(): void {
+  closeCompletionPopup();
+  if (docPopupOpen && docPopupPinned) {
+    closeDocPopup();
+    return;
+  }
+  const pos = codeEl.selectionStart ?? 0;
+  const item = lookupDocAtCursor(codeEl.value, pos);
+  if (!item) {
+    closeDocPopup();
+    return;
+  }
+  const anchor = caretClientRect(pos);
+  showDocPopupForItem(item, anchor.left, anchor.top, anchor.bottom, true);
+}
+
+function offsetFromClientPoint(clientX: number, clientY: number): number | null {
+  const rect = codeEl.getBoundingClientRect();
+  const relX = clientX - rect.left + codeEl.scrollLeft - CODE_PAD_LEFT_PX;
+  const relY = clientY - rect.top + codeEl.scrollTop - CODE_PAD_TOP_PX;
+  if (relX < 0 || relY < 0) return null;
+  const lineIdx = Math.floor(relY / LINE_HEIGHT_PX);
+  const lines = codeEl.value.split("\n");
+  if (lineIdx < 0 || lineIdx >= lines.length) return null;
+  const targetVisualCol = Math.floor(relX / measureCodeCharWidth());
+  const lineText = lines[lineIdx];
+  let visual = 0;
+  let colIdx = 0;
+  while (colIdx < lineText.length && visual < targetVisualCol) {
+    if (lineText.charCodeAt(colIdx) === 9) {
+      visual += 4 - (visual % 4);
+    } else {
+      visual += 1;
+    }
+    colIdx += 1;
+  }
+  let offset = 0;
+  for (let i = 0; i < lineIdx; i++) {
+    offset += lines[i].length + 1;
+  }
+  return offset + colIdx;
+}
+
+function refreshMergedDiagnostics(): void {
+  currentDiagnostics = mergeDiagnostics(compilerDiagnostics, wgslDiagnostics);
+  updateCodeView();
+  renderOutputPane();
+}
+
+function runWgslValidationNow(): void {
+  if (!wgslWasmReady) return;
+  const source = codeEl.value;
+  const blocks = extractWgslBlocks(source);
+  const nextKey = blocks
+    .map(
+      (b) =>
+        `${b.startLine}:${b.startCol}:${b.wgslSource}\0${b.uniforms
+          .map((u) => `${u.name}:${u.wgslType}`)
+          .join(",")}`,
+    )
+    .join("\u0001");
+  if (nextKey === wgslCacheKey) {
+    return;
+  }
+  wgslCacheKey = nextKey;
+
+  const nextDiags = buildWgslDiagnostics(source, currentFilename(), (wgslSrc, uniformsSpec) => {
+    const err = validate_wgsl_shader(wgslSrc, uniformsSpec);
+    if (!err) return null;
+    try {
+      return {
+        message: err.message,
+        line: err.line,
+        column: err.column,
+      };
+    } finally {
+      err.free();
+    }
+  });
+
+  const changed =
+    nextDiags.length !== wgslDiagnostics.length ||
+    nextDiags.some(
+      (d, idx) =>
+        d.line !== wgslDiagnostics[idx]?.line ||
+        d.col !== wgslDiagnostics[idx]?.col ||
+        d.message !== wgslDiagnostics[idx]?.message,
+    );
+  wgslDiagnostics = nextDiags;
+  if (changed) {
+    refreshMergedDiagnostics();
+  }
+}
+
+function scheduleWgslValidation(): void {
+  if (wgslValidateTimer !== null) {
+    window.clearTimeout(wgslValidateTimer);
+  }
+  wgslValidateTimer = window.setTimeout(() => {
+    wgslValidateTimer = null;
+    runWgslValidationNow();
+  }, WGSL_VALIDATE_DEBOUNCE_MS);
 }
 
 function jumpToLineCol(line: number, col: number): void {
@@ -1163,7 +1537,8 @@ async function handleCompileResult(msg: WorkerResultMsg): Promise<void> {
 
   if (!isStale) {
     lastRawCompilerOutput = rawDiag;
-    currentDiagnostics = parseRustcDiagnostics(msg.stderr || "");
+    compilerDiagnostics = parseRustcDiagnostics(msg.stderr || "");
+    currentDiagnostics = mergeDiagnostics(compilerDiagnostics, wgslDiagnostics);
     selectedDiagIdx = 0;
     jumpHighlightLine = null;
 
@@ -1310,13 +1685,20 @@ function loadDocumentIntoEditor(
   codeEl.scrollLeft = 0;
   codeEl.setSelectionRange(0, 0);
   jumpHighlightLine = null;
+  closeCompletionPopup();
+  closeDocPopup();
+  compilerDiagnostics = [];
+  wgslDiagnostics = [];
+  wgslCacheKey = "";
   currentDiagnostics = [];
   selectedDiagIdx = 0;
   gifExportError = null;
   rebuildQuickSelect();
+  runWgslValidationNow();
   updateCodeView();
   updateTopBarButtons();
   updateStatusBar();
+  renderOutputPane();
   if (explorerOpen) {
     renderExplorerTree();
   }
@@ -1424,6 +1806,10 @@ function resetCurrentExample(): void {
   codeEl.scrollLeft = 0;
   codeEl.setSelectionRange(0, 0);
   jumpHighlightLine = null;
+  closeCompletionPopup();
+  closeDocPopup();
+  wgslCacheKey = "";
+  runWgslValidationNow();
   updateCodeView();
   updateTopBarButtons();
   updateStatusBar();
@@ -1793,6 +2179,8 @@ function renderHelpOverlayContent(): void {
   ];
 
   const moduleShortcuts: Array<[string, string]> = [
+    ["Ctrl+Space", "[Code] Trigger autocomplete (Up/Down, Tab/Enter, Esc)"],
+    ["F2", "[Code] Show documentation for symbol at cursor"],
     ["Ctrl/Cmd+Shift+H", "[Global] Toggle 9-color / greyscale syntax"],
     ["Ctrl/Cmd+B", "[Global] Toggle Explorer sidebar"],
     ["Alt+1", "[Global] Focus Explorer pane"],
@@ -1806,7 +2194,8 @@ function renderHelpOverlayContent(): void {
   ];
 
   const modules: Array<[string, string]> = [
-    ["syntax", "Rust Syntax Highlighting (9-color + greyscale)"],
+    ["syntax", "Rust & WGSL Syntax Highlighting (9-color + greyscale)"],
+    ["autocomplete", "Static API + WGSL Autocomplete, Docs & Live WGSL Check"],
     ["explorer", "File Explorer (My Sketches, Templates, Examples)"],
     ["output", "Output & Diagnostics (Problems / Raw + log)"],
     ["gif-export", "GIF Export & 128 KB Budget Preview"],
@@ -1981,15 +2370,122 @@ function bindEvents(): void {
     }
     updateTopBarButtons();
     updateStatusBar();
+    updateCompletions(false);
+    scheduleWgslValidation();
     scheduleAutoCompile();
   });
 
   codeEl.addEventListener("scroll", syncCodeScroll);
-  codeEl.addEventListener("keyup", updateStatusBar);
-  codeEl.addEventListener("click", updateStatusBar);
+  codeEl.addEventListener("blur", () => {
+    closeCompletionPopup();
+    closeDocPopup();
+  });
+  codeEl.addEventListener("keyup", (ev) => {
+    updateStatusBar();
+    if (
+      ev.key === "ArrowLeft" ||
+      ev.key === "ArrowRight" ||
+      ev.key === "Home" ||
+      ev.key === "End" ||
+      ev.key === "PageUp" ||
+      ev.key === "PageDown"
+    ) {
+      closeCompletionPopup();
+      if (docPopupPinned) closeDocPopup();
+    }
+  });
+  codeEl.addEventListener("click", () => {
+    updateStatusBar();
+    closeCompletionPopup();
+    closeDocPopup();
+  });
+
+  // Mouse hover doc lookup over code symbols
+  codeEl.addEventListener("mousemove", (ev) => {
+    if (completionOpen || docPopupPinned) return;
+    if (hoverDocTimer !== null) {
+      window.clearTimeout(hoverDocTimer);
+      hoverDocTimer = null;
+    }
+    const clientX = ev.clientX;
+    const clientY = ev.clientY;
+    hoverDocTimer = window.setTimeout(() => {
+      hoverDocTimer = null;
+      if (completionOpen || docPopupPinned) return;
+      const offset = offsetFromClientPoint(clientX, clientY);
+      if (offset === null) {
+        closeDocPopup();
+        return;
+      }
+      const item = lookupDocAtCursor(codeEl.value, offset);
+      if (!item) {
+        closeDocPopup();
+        return;
+      }
+      showDocPopupForItem(item, clientX, clientY - 4, clientY + 14, false);
+    }, HOVER_DOC_DELAY_MS);
+  });
+  codeEl.addEventListener("mouseleave", () => {
+    if (!docPopupPinned) closeDocPopup();
+  });
 
   codeEl.addEventListener("keydown", (ev) => {
-    if (ev.key === "Tab" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+    const noMods = !ev.ctrlKey && !ev.metaKey && !ev.altKey;
+
+    // Ctrl+Space triggers manual autocomplete (avoid Cmd+Space Spotlight on macOS)
+    if (ev.ctrlKey && !ev.metaKey && !ev.altKey && (ev.code === "Space" || ev.key === " ")) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      updateCompletions(true);
+      return;
+    }
+
+    // F2 toggles documentation lookup for symbol at cursor
+    if (noMods && ev.key === "F2") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      toggleDocPopupAtCaret();
+      return;
+    }
+
+    // Intercept navigation/accept/close ONLY while the completion popup is open
+    if (completionOpen) {
+      if (noMods && ev.key === "ArrowDown") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        completionSelected = (completionSelected + 1) % completionItems.length;
+        renderCompletionPopup();
+        return;
+      }
+      if (noMods && ev.key === "ArrowUp") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        completionSelected =
+          (completionSelected + completionItems.length - 1) % completionItems.length;
+        renderCompletionPopup();
+        return;
+      }
+      if (noMods && (ev.key === "Tab" || ev.key === "Enter")) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        acceptCompletion();
+        return;
+      }
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeCompletionPopup();
+        return;
+      }
+    } else if (docPopupOpen && ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeDocPopup();
+      return;
+    }
+
+    // Closed popup: never steal Enter; Tab retains normal 4-space indentation
+    if (ev.key === "Tab" && noMods) {
       ev.preventDefault();
       const start = codeEl.selectionStart;
       const end = codeEl.selectionEnd;
@@ -2533,6 +3029,10 @@ declare global {
         nonBlackPixels: number;
         notice: string | null;
         userSketchFilenames: string[];
+        autocompleteOpen: boolean;
+        autocompleteItems: string[];
+        docPopupOpen: boolean;
+        wgslWasmReady: boolean;
       };
       selectExample: (id: string) => void;
       setCode: (src: string) => void;
@@ -2582,6 +3082,10 @@ window.__hipparchiaEditor = {
       nonBlackPixels,
       notice: editorNoticeText,
       userSketchFilenames: userSketches.map((s) => s.filename),
+      autocompleteOpen: completionOpen,
+      autocompleteItems: completionItems.map((i) => i.label),
+      docPopupOpen,
+      wgslWasmReady,
     };
   },
   selectExample: (id: string) => selectExampleById(id, true),
@@ -2624,8 +3128,23 @@ async function boot(): Promise<void> {
   updateStatusBar();
   renderOutputPane();
 
+  if (document.fonts) {
+    void document.fonts.ready.then(() => {
+      cachedCharWidth = null;
+      if (completionOpen) positionCompletionPopup();
+    });
+  }
+
   await Promise.all([
     ensureServiceWorkerReady(),
+    initHipparchia()
+      .then(() => {
+        wgslWasmReady = true;
+        runWgslValidationNow();
+      })
+      .catch(() => {
+        // Live WGSL checking degrades cleanly if wasm init fails.
+      }),
     preloadDefaultImages(),
     loadExamples().catch((err) => {
       buildStatusDetail = "Failed to load examples.";
@@ -2633,6 +3152,7 @@ async function boot(): Promise<void> {
       renderOutputPane();
     }),
   ]);
+  runWgslValidationNow();
 
   worker = new Worker("./rustc/worker.js", { type: "module" });
   worker.onmessage = onWorkerMessage;

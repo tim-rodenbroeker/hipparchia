@@ -73,3 +73,26 @@ jobs:
 
       - name: Test workspace
         run: cargo test --workspace
+
+  web-and-catalogue:
+    name: Web editor & completion catalogue check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Verify generated templates and completion catalogues
+        run: |
+          node web/editor/sync-templates.mjs --check
+          node scripts/generate-completions.mjs --check
+
+      - name: Type-check and test web editor
+        run: |
+          npx --yes --package=typescript tsc -p web/tsconfig.json --noEmit
+          npx --yes --package=typescript tsc -p web/editor/tsconfig.json
+          node --test web/editor/test.mjs

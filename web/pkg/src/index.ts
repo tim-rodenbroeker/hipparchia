@@ -8,6 +8,7 @@ export {
   HipparchiaCore,
   RectMode,
   StrokeCap,
+  WgslValidationError,
   cos_deg,
   gray_levels,
   map_range,
@@ -15,6 +16,7 @@ export {
   next_random_seed,
   sin_deg,
   tan_deg,
+  validate_wgsl_shader,
   type InitInput,
   type InitOutput,
 } from "../wasm/hipparchia_wasm.js";

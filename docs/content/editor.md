@@ -89,6 +89,14 @@ Click `[EXPORT GIF]` or press `Ctrl/Cmd+E` to choose a `.gif` output path. Expor
 
 When export finishes, a preview overlay plays back the exported `.gif` and reports its file size against Hipparchia's 128 KB budget (green at or under 128 KB, red over). A `[GIF .../128KB]` button stays in the toolbar so you can reopen the preview.
 
+## Autocomplete, docs, and live shader checking
+
+Both the desktop and web editors include built-in Rust and WGSL autocomplete backed by Hipparchia's prelude API, reference docs, and `PixelShader` helper library (with zero external language servers):
+
+- **Autocomplete** opens automatically while typing an identifier (2+ characters), after `.`, `::`, and `u.` inside `PixelShader::new(r#"..."#)` strings, or on demand with `Ctrl+Space`. Use `Up`/`Down` to choose, `Tab` or `Enter` to insert, and `Esc` to close. Inside a sketch, `self.` suggests your struct's fields, `List`/`PixelShader` values suggest their methods, and `u.` lists built-in uniforms plus any custom `.uniform("...", ...)` names declared on that shader.
+- **Quick docs** appear when hovering over a Hipparchia symbol or by pressing `F2` at the cursor, showing the signature, description, and arguments.
+- **Live WGSL shader checking** validates `PixelShader::new(r#"..."#)` strings as you type using `naga` (matching runtime validation). Shader errors map directly to the offending line in your Rust file and appear in the `[PROBLEMS]` tab and line-number gutter alongside compiler diagnostics without blocking compilation.
+
 ## Themes and syntax colors
 
 The editor uses a monochrome terminal interface with Dark and Light themes (inverted black, white, and grays) that initially follows your system preference. Click `[THEME:DARK]` / `[THEME:LIGHT]` or press `Ctrl/Cmd+I` to switch; the choice is saved in `settings.txt`.
@@ -118,6 +126,8 @@ Press `F1` or `Ctrl/Cmd+/` at any time to open the built-in Help overlay.
 | `Ctrl/Cmd+E` | Global | Export GIF (save dialog + preview) |
 | `Ctrl/Cmd+I` | Global | Invert theme (Dark / Light) |
 | `Ctrl/Cmd+Shift+H` | Global | Toggle syntax colors |
+| `Ctrl+Space` | Code | Trigger autocomplete popup (`Up`/`Down`, `Tab`/`Enter`, `Esc`) |
+| `F2` | Code | Show documentation for symbol at cursor |
 | `F8` / `Shift+F8` | Global | Jump to next / previous error or warning |
 | `F1` or `Ctrl/Cmd+/` | Global | Toggle Help overlay |
 | `Esc` | Global | Close active overlay |

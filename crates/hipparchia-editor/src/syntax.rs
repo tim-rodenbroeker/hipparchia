@@ -135,7 +135,7 @@ pub fn build_rust_layout_job(
     };
     let font_id = FontId::monospace(font_size);
 
-    let mut block_comment_depth: usize = 0;
+    let mut lex_state = LineLexState::default();
     let mut offset = 0usize;
     let mut line_no = 1usize;
 
@@ -151,7 +151,7 @@ pub fn build_rust_layout_job(
         let line_bg = line_background_color(line_no, diagnostics, highlighted_line, palette);
         let underlines = collect_line_underlines(line_no, diagnostics);
 
-        let tokens = tokenize_rust_line(line, &mut block_comment_depth);
+        let tokens = tokenize_rust_line(line, &mut lex_state);
         let mut col = 1usize;
         for (kind, slice) in tokens {
             let (fg, italics) = if syntax_enabled {
@@ -228,17 +228,86 @@ fn mono_style_for_token(kind: TokenKind, p: MonoPalette) -> (Color32, bool) {
     }
 }
 
-fn tokenize_rust_line<'a>(
-    line: &'a str,
-    block_comment_depth: &mut usize,
-) -> Vec<(TokenKind, &'a str)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ShaderCallState {
+    #[default]
+    None,
+    SawPixelShader,
+    SawFirstColon,
+    SawColonColon,
+    SawNew,
+    InNewArgs,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct LineLexState {
+    block_comment_depth: usize,
+    raw_string_hashes: Option<usize>,
+    in_wgsl_raw_string: bool,
+    wgsl_block_comment_depth: usize,
+    shader_call_state: ShaderCallState,
+}
+
+/// Checks whether `line[pos..]` starts a Rust raw string (`r"..."`, `r#"..."#`,
+/// `br#"..."#`, `cr#"..."#`). Returns `Some((open_end, hashes, is_plain_raw))`.
+fn match_raw_string_open(line: &str, pos: usize) -> Option<(usize, usize, bool)> {
     let bytes = line.as_bytes();
     let len = bytes.len();
+    let (r_idx, is_plain_raw) = if pos < len && bytes[pos] == b'r' {
+        (pos, true)
+    } else if pos + 1 < len && (bytes[pos] == b'b' || bytes[pos] == b'c') && bytes[pos + 1] == b'r'
+    {
+        (pos + 1, false)
+    } else {
+        return None;
+    };
+
+    let mut j = r_idx + 1;
+    let mut hashes = 0usize;
+    while j < len && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if j < len && bytes[j] == b'"' {
+        Some((j + 1, hashes, is_plain_raw))
+    } else {
+        None
+    }
+}
+
+/// Finds the first closing raw-string delimiter (`"` followed by `hashes` `#`)
+/// in `line[from..]`. Returns `Some((quote_idx, close_end))`.
+fn find_raw_string_close(line: &str, from: usize, hashes: usize) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = from;
+    while i < len {
+        if bytes[i] == b'"' {
+            let mut k = i + 1;
+            let mut matched = 0usize;
+            while matched < hashes && k < len && bytes[k] == b'#' {
+                matched += 1;
+                k += 1;
+            }
+            if matched == hashes {
+                return Some((i, k));
+            }
+        }
+        i += char_len_at(line, i);
+    }
+    None
+}
+
+fn tokenize_wgsl_segment<'a>(
+    seg: &'a str,
+    block_comment_depth: &mut usize,
+    out: &mut Vec<(TokenKind, &'a str)>,
+) {
+    let bytes = seg.as_bytes();
+    let len = bytes.len();
     let mut i = 0usize;
-    let mut out = Vec::new();
 
     while i < len {
-        // Inside multi-line /* ... */ comment
         if *block_comment_depth > 0 {
             let start = i;
             while i < len {
@@ -249,6 +318,215 @@ fn tokenize_rust_line<'a>(
                     *block_comment_depth -= 1;
                     i += 2;
                     if *block_comment_depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += char_len_at(seg, i);
+                }
+            }
+            out.push((TokenKind::Comment, &seg[start..i]));
+            continue;
+        }
+
+        if bytes[i].is_ascii_whitespace() {
+            let start = i;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            out.push((TokenKind::Plain, &seg[start..i]));
+            continue;
+        }
+
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            out.push((TokenKind::Comment, &seg[i..]));
+            break;
+        }
+
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let start = i;
+            *block_comment_depth = 1;
+            i += 2;
+            while i < len && *block_comment_depth > 0 {
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    *block_comment_depth += 1;
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    *block_comment_depth -= 1;
+                    i += 2;
+                } else {
+                    i += char_len_at(seg, i);
+                }
+            }
+            out.push((TokenKind::Comment, &seg[start..i]));
+            continue;
+        }
+
+        // WGSL attributes like @builtin, @location, @fragment
+        if bytes[i] == b'@' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.push((TokenKind::MacroOrAttr, &seg[start..i]));
+            continue;
+        }
+
+        // Numbers
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric()
+                    || bytes[i] == b'_'
+                    || (bytes[i] == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit()))
+            {
+                i += 1;
+            }
+            out.push((TokenKind::Number, &seg[start..i]));
+            continue;
+        }
+
+        // Identifiers, WGSL keywords, WGSL types
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &seg[start..i];
+            if is_wgsl_keyword(ident) {
+                out.push((TokenKind::Keyword, ident));
+            } else if is_wgsl_type(ident) {
+                out.push((TokenKind::Type, ident));
+            } else {
+                out.push((TokenKind::Plain, ident));
+            }
+            continue;
+        }
+
+        let start = i;
+        i += char_len_at(seg, i);
+        out.push((TokenKind::Punct, &seg[start..i]));
+    }
+}
+
+fn is_wgsl_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "alias"
+            | "break"
+            | "case"
+            | "const"
+            | "continue"
+            | "default"
+            | "discard"
+            | "else"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "let"
+            | "loop"
+            | "override"
+            | "return"
+            | "struct"
+            | "switch"
+            | "true"
+            | "var"
+            | "while"
+    )
+}
+
+fn is_wgsl_type(ident: &str) -> bool {
+    matches!(
+        ident,
+        "bool"
+            | "f16"
+            | "f32"
+            | "i32"
+            | "u32"
+            | "vec2"
+            | "vec3"
+            | "vec4"
+            | "vec2f"
+            | "vec3f"
+            | "vec4f"
+            | "vec2i"
+            | "vec3i"
+            | "vec4i"
+            | "vec2u"
+            | "vec3u"
+            | "vec4u"
+            | "vec2h"
+            | "vec3h"
+            | "vec4h"
+            | "mat2x2"
+            | "mat3x3"
+            | "mat4x4"
+            | "mat2x2f"
+            | "mat3x3f"
+            | "mat4x4f"
+            | "array"
+            | "sampler"
+            | "texture_2d"
+    )
+}
+
+fn tokenize_rust_line<'a>(line: &'a str, state: &mut LineLexState) -> Vec<(TokenKind, &'a str)> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+
+    while i < len {
+        // Inside multi-line raw string r#"..."#
+        if let Some(hashes) = state.raw_string_hashes {
+            match find_raw_string_close(line, i, hashes) {
+                Some((quote_idx, close_end)) => {
+                    if state.in_wgsl_raw_string {
+                        if quote_idx > i {
+                            tokenize_wgsl_segment(
+                                &line[i..quote_idx],
+                                &mut state.wgsl_block_comment_depth,
+                                &mut out,
+                            );
+                        }
+                        out.push((TokenKind::StringLit, &line[quote_idx..close_end]));
+                    } else {
+                        out.push((TokenKind::StringLit, &line[i..close_end]));
+                    }
+                    state.raw_string_hashes = None;
+                    state.in_wgsl_raw_string = false;
+                    state.wgsl_block_comment_depth = 0;
+                    state.shader_call_state = ShaderCallState::None;
+                    i = close_end;
+                }
+                None => {
+                    if state.in_wgsl_raw_string {
+                        tokenize_wgsl_segment(
+                            &line[i..],
+                            &mut state.wgsl_block_comment_depth,
+                            &mut out,
+                        );
+                    } else {
+                        out.push((TokenKind::StringLit, &line[i..]));
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // Inside multi-line /* ... */ comment
+        if state.block_comment_depth > 0 {
+            let start = i;
+            while i < len {
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    state.block_comment_depth += 1;
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    state.block_comment_depth -= 1;
+                    i += 2;
+                    if state.block_comment_depth == 0 {
                         break;
                     }
                 } else {
@@ -278,14 +556,14 @@ fn tokenize_rust_line<'a>(
         // Block comment /*
         if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
             let start = i;
-            *block_comment_depth = 1;
+            state.block_comment_depth = 1;
             i += 2;
-            while i < len && *block_comment_depth > 0 {
+            while i < len && state.block_comment_depth > 0 {
                 if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    *block_comment_depth += 1;
+                    state.block_comment_depth += 1;
                     i += 2;
                 } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    *block_comment_depth -= 1;
+                    state.block_comment_depth -= 1;
                     i += 2;
                 } else {
                     i += char_len_at(line, i);
@@ -316,7 +594,30 @@ fn tokenize_rust_line<'a>(
                 }
                 i += char_len_at(line, i);
             }
+            state.shader_call_state = ShaderCallState::None;
             out.push((TokenKind::MacroOrAttr, &line[start..i]));
+            continue;
+        }
+
+        // Raw string literal r"...", r#"..."#, br#"..."#, cr#"..."#
+        if let Some((open_end, hashes, is_plain_raw)) = match_raw_string_open(line, i) {
+            let is_wgsl = is_plain_raw && state.shader_call_state == ShaderCallState::InNewArgs;
+            state.shader_call_state = ShaderCallState::None;
+            if is_wgsl {
+                out.push((TokenKind::StringLit, &line[i..open_end]));
+                state.raw_string_hashes = Some(hashes);
+                state.in_wgsl_raw_string = true;
+                state.wgsl_block_comment_depth = 0;
+                i = open_end;
+            } else if let Some((_, close_end)) = find_raw_string_close(line, open_end, hashes) {
+                out.push((TokenKind::StringLit, &line[i..close_end]));
+                i = close_end;
+            } else {
+                out.push((TokenKind::StringLit, &line[i..]));
+                state.raw_string_hashes = Some(hashes);
+                state.in_wgsl_raw_string = false;
+                break;
+            }
             continue;
         }
 
@@ -335,6 +636,7 @@ fn tokenize_rust_line<'a>(
                     i += char_len_at(line, i);
                 }
             }
+            state.shader_call_state = ShaderCallState::None;
             out.push((TokenKind::StringLit, &line[start..i]));
             continue;
         }
@@ -342,6 +644,7 @@ fn tokenize_rust_line<'a>(
         // Char literal 'a' / '\n' vs lifetime 'a
         if bytes[i] == b'\'' {
             let start = i;
+            state.shader_call_state = ShaderCallState::None;
             if let Some(end) = match_char_literal(line, i) {
                 i = end;
                 out.push((TokenKind::StringLit, &line[start..i]));
@@ -367,6 +670,7 @@ fn tokenize_rust_line<'a>(
             {
                 i += 1;
             }
+            state.shader_call_state = ShaderCallState::None;
             out.push((TokenKind::Number, &line[start..i]));
             continue;
         }
@@ -380,19 +684,34 @@ fn tokenize_rust_line<'a>(
             let ident = &line[start..i];
             if i < len && bytes[i] == b'!' {
                 i += 1;
+                state.shader_call_state = ShaderCallState::None;
                 out.push((TokenKind::MacroOrAttr, &line[start..i]));
-            } else if is_rust_keyword(ident) {
-                out.push((TokenKind::Keyword, ident));
-            } else if is_rust_type(ident) {
-                out.push((TokenKind::Type, ident));
             } else {
-                out.push((TokenKind::Plain, ident));
+                state.shader_call_state = match (state.shader_call_state, ident) {
+                    (_, "PixelShader") => ShaderCallState::SawPixelShader,
+                    (ShaderCallState::SawColonColon, "new") => ShaderCallState::SawNew,
+                    _ => ShaderCallState::None,
+                };
+                if is_rust_keyword(ident) {
+                    out.push((TokenKind::Keyword, ident));
+                } else if is_rust_type(ident) {
+                    out.push((TokenKind::Type, ident));
+                } else {
+                    out.push((TokenKind::Plain, ident));
+                }
             }
             continue;
         }
 
         // Punctuation / operators
         let start = i;
+        let b = bytes[i];
+        state.shader_call_state = match (state.shader_call_state, b) {
+            (ShaderCallState::SawPixelShader, b':') => ShaderCallState::SawFirstColon,
+            (ShaderCallState::SawFirstColon, b':') => ShaderCallState::SawColonColon,
+            (ShaderCallState::SawNew, b'(') => ShaderCallState::InNewArgs,
+            _ => ShaderCallState::None,
+        };
         i += char_len_at(line, i);
         out.push((TokenKind::Punct, &line[start..i]));
     }
@@ -894,5 +1213,71 @@ mod tests {
         assert_eq!(char_index_to_line_col(code, 0), (1, 1));
         assert_eq!(char_index_to_line_col(code, 6), (2, 1));
         assert_eq!(char_index_to_line_col(code, 9), (2, 4));
+    }
+
+    #[test]
+    fn multiline_raw_string_stays_string_and_resumes_rust_after_close() {
+        let code = "let s = r#\"\nfn not_keyword \"quoted\"\n\"#;\nlet x: u32 = 42;\n";
+        let palette = MonoPalette::for_mode(true);
+        let s = SyntaxPalette::for_mode(true);
+        let job = build_rust_layout_job(code, &[], palette, true, None, 13.0);
+        assert_eq!(job.text, code);
+
+        let color_of = |needle: &str| {
+            let pos = job.text.find(needle).unwrap();
+            let end = pos + needle.len();
+            job.sections
+                .iter()
+                .find(|sec| {
+                    usize::from(sec.byte_range.start) <= pos
+                        && end <= usize::from(sec.byte_range.end)
+                })
+                .unwrap()
+                .format
+                .color
+        };
+
+        assert_eq!(color_of("fn not_keyword"), s.string);
+        assert_eq!(color_of("u32"), s.ty);
+        assert_eq!(color_of("42"), s.number);
+    }
+
+    #[test]
+    fn pixel_shader_raw_string_highlights_wgsl_tokens() {
+        let code = concat!(
+            "let sh = PixelShader::new(\n",
+            "    r#\"\n",
+            "    // wgsl comment\n",
+            "    fn shade(uv: vec2f, color: vec4f) -> vec4f {\n",
+            "        return vec4f(uv, 0.5, 1.0);\n",
+            "    }\n",
+            "    \"#,\n",
+            ");\n",
+        );
+        let palette = MonoPalette::for_mode(true);
+        let s = SyntaxPalette::for_mode(true);
+        let job = build_rust_layout_job(code, &[], palette, true, None, 13.0);
+        assert_eq!(job.text, code);
+
+        let color_of = |needle: &str| {
+            let pos = job.text.find(needle).unwrap();
+            let end = pos + needle.len();
+            job.sections
+                .iter()
+                .find(|sec| {
+                    usize::from(sec.byte_range.start) <= pos
+                        && end <= usize::from(sec.byte_range.end)
+                })
+                .unwrap()
+                .format
+                .color
+        };
+
+        assert_eq!(color_of("r#\""), s.string);
+        assert_eq!(color_of("// wgsl comment"), s.comment);
+        assert_eq!(color_of("return"), s.keyword);
+        assert_eq!(color_of("vec2f"), s.ty);
+        assert_eq!(color_of("0.5"), s.number);
+        assert_eq!(color_of("\"#"), s.string);
     }
 }

@@ -4,13 +4,18 @@
 //! Uses ordinary editing (standard cursor, selection, copy/paste, Cmd/Ctrl
 //! shortcuts) with zero desktop-only APIs so it builds cleanly for web.
 
+use crate::autocomplete::{
+    lookup_doc_at_cursor, point_anchor_rect, show_completion_popup, show_doc_popup,
+    AutocompleteState,
+};
 use crate::diagnostics::{CompilerDiagnostic, DiagnosticSeverity};
 use crate::syntax::{char_index_to_line_col, line_col_to_char_index, RustSyntaxHighlighter};
 use crate::theme::{MonoPalette, FONT_SIZE};
 use eframe::egui::{
     self,
     text::{CCursor, CCursorRange},
-    Align, Align2, FontId, Margin, Pos2, Rect, RichText, ScrollArea, Sense, TextEdit, Vec2,
+    Align, Align2, FontId, Key, Margin, Modifiers, Pos2, Rect, RichText, ScrollArea, Sense,
+    TextEdit, Vec2,
 };
 
 const EDITOR_ID_SALT: &str = "hipparchia_code_text_edit";
@@ -42,6 +47,7 @@ pub fn show_code_editor(
     syntax_enabled: bool,
     diagnostics: &[CompilerDiagnostic],
     highlighter: &mut RustSyntaxHighlighter,
+    autocomplete: &mut AutocompleteState,
     palette: MonoPalette,
     pending_jump: Option<(usize, usize)>,
     highlighted_line: Option<usize>,
@@ -86,6 +92,94 @@ pub fn show_code_editor(
                     ui.ctx().memory_mut(|m| m.request_focus(editor_id));
                 }
 
+                // Intercept completion / doc-lookup keys BEFORE TextEdit consumes them.
+                // Never intercept Tab/Enter when the completion popup is closed.
+                let mut accepted_this_frame = false;
+                let editor_currently_focused = ui.ctx().memory(|m| m.has_focus(editor_id));
+                let saved_cursor_char: Option<usize> = TextEdit::load_state(ui.ctx(), editor_id)
+                    .and_then(|s| s.cursor.char_range())
+                    .map(|r| r.primary.index.into());
+
+                if editor_currently_focused {
+                    // F2: toggle doc lookup at cursor (works even in read-only examples)
+                    if ui
+                        .ctx()
+                        .input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2))
+                    {
+                        if let Some(cur) = saved_cursor_char {
+                            autocomplete.toggle_doc_popup(code, cur);
+                        }
+                    }
+
+                    if !read_only {
+                        // Ctrl+Space: manual trigger (avoid Cmd+Space Spotlight on macOS)
+                        let ctrl_space = ui.ctx().input_mut(|i| {
+                            if i.modifiers.ctrl && !i.modifiers.mac_cmd && !i.modifiers.alt {
+                                i.consume_key(Modifiers::CTRL, Key::Space)
+                            } else {
+                                false
+                            }
+                        });
+                        if ctrl_space {
+                            if let Some(cur) = saved_cursor_char {
+                                autocomplete.trigger_manual(code, cur);
+                            }
+                        }
+
+                        if autocomplete.is_open() {
+                            if ui
+                                .ctx()
+                                .input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown))
+                            {
+                                autocomplete.select_next();
+                            }
+                            if ui
+                                .ctx()
+                                .input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp))
+                            {
+                                autocomplete.select_prev();
+                            }
+                            let accept_key = ui.ctx().input_mut(|i| {
+                                let no_mods =
+                                    !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt;
+                                no_mods
+                                    && (i.consume_key(Modifiers::NONE, Key::Tab)
+                                        || i.consume_key(Modifiers::NONE, Key::Enter))
+                            });
+                            if accept_key {
+                                if let Some(new_cursor) = autocomplete.accept(code, None) {
+                                    accepted_this_frame = true;
+                                    result.changed = true;
+                                    if let Some(mut st) = TextEdit::load_state(ui.ctx(), editor_id)
+                                    {
+                                        st.cursor.set_char_range(Some(CCursorRange::one(
+                                            CCursor::new(new_cursor),
+                                        )));
+                                        st.store(ui.ctx(), editor_id);
+                                    }
+                                }
+                            } else if ui
+                                .ctx()
+                                .input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+                            {
+                                autocomplete.close();
+                            }
+                        } else if autocomplete.doc_popup.is_some()
+                            && ui
+                                .ctx()
+                                .input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+                        {
+                            autocomplete.close_doc_popup();
+                        }
+                    } else if autocomplete.doc_popup.is_some()
+                        && ui
+                            .ctx()
+                            .input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+                    {
+                        autocomplete.close_doc_popup();
+                    }
+                }
+
                 let text_output = ScrollArea::horizontal()
                     .id_salt("hipparchia_code_scroll_h")
                     .auto_shrink([false, false])
@@ -120,8 +214,82 @@ pub fn show_code_editor(
                     result.changed = true;
                 }
                 if let Some(range) = text_output.cursor_range {
-                    result.cursor_line_col =
-                        Some(char_index_to_line_col(code, range.primary.index.into()));
+                    let cur_char: usize = range.primary.index.into();
+                    result.cursor_line_col = Some(char_index_to_line_col(code, cur_char));
+                    if !read_only && !accepted_this_frame {
+                        if text_output.response.changed() {
+                            autocomplete.update_on_edit(code, cur_char);
+                        } else {
+                            autocomplete.sync_cursor_moved(cur_char);
+                        }
+                    } else if read_only {
+                        autocomplete.close();
+                        autocomplete.sync_cursor_moved(cur_char);
+                    }
+                }
+
+                // Render monochrome completion popup anchored to the caret
+                if autocomplete.is_open() {
+                    let anchor = text_output
+                        .cursor_range
+                        .map(|r| {
+                            text_output
+                                .galley
+                                .pos_from_cursor(r.primary)
+                                .translate(text_output.galley_pos.to_vec2())
+                        })
+                        .unwrap_or_else(|| {
+                            Rect::from_min_size(text_output.galley_pos, Vec2::new(1.0, 16.0))
+                        });
+                    let popup_id = ui.make_persistent_id("hipparchia_completion_popup");
+                    if let Some(clicked) =
+                        show_completion_popup(ui.ctx(), popup_id, autocomplete, anchor, palette)
+                    {
+                        if let Some(new_cursor) = autocomplete.accept(code, Some(clicked)) {
+                            result.changed = true;
+                            let mut st = text_output.state.clone();
+                            st.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(
+                                new_cursor,
+                            ))));
+                            st.store(ui.ctx(), editor_id);
+                            ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                            result.cursor_line_col =
+                                Some(char_index_to_line_col(code, new_cursor));
+                        }
+                    } else if !text_output.response.has_focus() && !editor_currently_focused {
+                        autocomplete.close();
+                    }
+                } else if let Some((doc_item, _)) = autocomplete.doc_popup.clone() {
+                    let anchor = text_output
+                        .cursor_range
+                        .map(|r| {
+                            text_output
+                                .galley
+                                .pos_from_cursor(r.primary)
+                                .translate(text_output.galley_pos.to_vec2())
+                        })
+                        .unwrap_or_else(|| {
+                            Rect::from_min_size(text_output.galley_pos, Vec2::new(1.0, 16.0))
+                        });
+                    let doc_id = ui.make_persistent_id("hipparchia_f2_doc_popup");
+                    show_doc_popup(ui.ctx(), doc_id, &doc_item, anchor, palette);
+                } else if text_output.response.hovered() {
+                    // Hover doc lookup from the Phase 1 catalogue
+                    if let Some(hover_pos) = ui.ctx().input(|i| i.pointer.hover_pos()) {
+                        let rel = hover_pos - text_output.galley_pos;
+                        let hover_cursor = text_output.galley.cursor_from_pos(rel);
+                        let hover_idx: usize = hover_cursor.index.into();
+                        if let Some(item) = lookup_doc_at_cursor(code, hover_idx) {
+                            let hover_id = ui.make_persistent_id("hipparchia_hover_doc_popup");
+                            show_doc_popup(
+                                ui.ctx(),
+                                hover_id,
+                                &item,
+                                point_anchor_rect(hover_pos),
+                                palette,
+                            );
+                        }
+                    }
                 }
 
                 let gutter_bottom = text_output

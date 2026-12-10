@@ -14,7 +14,9 @@
 use hipparchia_core::renderer::{
     create_device_async, render_frame_to_rgba_cpu, Offscreen, Renderer,
 };
-use hipparchia_core::{Context, MemoryGifEncoder, UniformValue, GRAY_LEVELS, MAX_SIZE};
+use hipparchia_core::{
+    validate_wgsl, Context, MemoryGifEncoder, UniformValue, GRAY_LEVELS, MAX_SIZE,
+};
 use wasm_bindgen::prelude::*;
 
 /// Maximum canvas width and height in pixels (`128`).
@@ -732,6 +734,77 @@ impl GifRecorder {
     }
 }
 
+/// Structured WGSL validation error returned by [`validate_wgsl_shader`], with
+/// 1-based line and column numbers relative to the user's shader snippet.
+#[wasm_bindgen]
+pub struct WgslValidationError {
+    message: String,
+    line: Option<u32>,
+    column: Option<u32>,
+}
+
+#[wasm_bindgen]
+impl WgslValidationError {
+    #[wasm_bindgen(getter)]
+    pub fn message(&self) -> String {
+        self.message.clone()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn line(&self) -> Option<u32> {
+        self.line
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn column(&self) -> Option<u32> {
+        self.column
+    }
+}
+
+/// Parse a newline-delimited uniform specification (`"name:f32\npos:vec2f"`)
+/// into `UniformValue` placeholders for [`validate_wgsl`].
+fn parse_uniforms_spec(spec: &str) -> Vec<(String, UniformValue)> {
+    let mut out = Vec::new();
+    for raw_line in spec.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (name, ty) = match line.split_once(':') {
+            Some((n, t)) => (n.trim(), t.trim()),
+            None => (line, "f32"),
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let val = match ty {
+            "vec2f" => UniformValue::Vec2([0.0, 0.0]),
+            "vec4f" => UniformValue::Vec4([0.0, 0.0, 0.0, 0.0]),
+            _ => UniformValue::Float(0.0),
+        };
+        out.push((name.to_string(), val));
+    }
+    out
+}
+
+/// Validate a user WGSL `PixelShader` snippet with `naga` using the exact same
+/// wrapping and built-in helper library as `PixelShader::new`.
+///
+/// `uniforms_spec` lists declared custom uniforms one per line as `name:f32`,
+/// `name:vec2f`, or `name:vec4f`. Returns `undefined` when valid.
+#[wasm_bindgen]
+pub fn validate_wgsl_shader(source: &str, uniforms_spec: &str) -> Option<WgslValidationError> {
+    let uniforms = parse_uniforms_spec(uniforms_spec);
+    match validate_wgsl(source, &uniforms) {
+        Ok(()) => None,
+        Err(err) => Some(WgslValidationError {
+            message: err.message,
+            line: err.line.map(|n| n as u32),
+            column: err.column.map(|n| n as u32),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -817,5 +890,23 @@ mod tests {
             assert_eq!(rgba[1], rgba[2]);
             assert!(rgba[0] == 0 || rgba[0] == 255);
         }
+    }
+
+    #[test]
+    fn validate_wgsl_shader_accepts_custom_uniforms_and_reports_user_lines() {
+        let ok = validate_wgsl_shader(
+            "fn shade(uv: vec2f, color: vec4f) -> vec4f {\n    return vec4f(color.rgb * u.gain, 1.0) + vec4f(u.offset, 0.0, 0.0);\n}\n",
+            "gain:f32\noffset:vec2f",
+        );
+        assert!(ok.is_none(), "expected valid shader with custom uniforms");
+
+        let err = validate_wgsl_shader(
+            "fn shade(uv: vec2f, color: vec4f) -> vec4f {\n    return missing_var;\n}\n",
+            "",
+        )
+        .expect("expected WGSL error");
+        assert_eq!(err.line(), Some(2));
+        assert!(err.column().is_some());
+        assert!(!err.message().is_empty());
     }
 }
