@@ -20,11 +20,13 @@ Unused developer components (`rustdoc`, debuggers, host sanitizer runtimes, Wind
   - `Hipparchia Editor.app/Contents/Resources/toolchain/`
   - `Hipparchia Editor.app/Contents/Resources/crates/hipparchia-sketch/`
   - `Hipparchia Editor.app/Contents/Resources/llama/` (`llama-server`, runtime `.dylib`s, and `LICENSE`)
-- **Windows (`.zip`)**:
-  - `hipparchia-editor.exe`
-  - `toolchain/`
-  - `crates/hipparchia-sketch/`
-  - `llama/` (`llama-server.exe`, runtime `.dll`s, `LICENSE`, and `LICENSE-LLVM-OpenMP`)
+- **Windows (per-user installer `-setup.exe` + portable `-portable.zip`)**:
+  - Per-user Inno Setup installer (`Hipparchia-Editor-<version>-windows-x86_64-setup.exe`, default asset): installs to `%LOCALAPPDATA%\Programs\Hipparchia Editor` with no UAC/admin prompt, registers an HKCU uninstaller in Apps & Features, adds a Start Menu shortcut and an optional Desktop shortcut, and preserves user data (`%APPDATA%\hipparchia-editor` and `%LOCALAPPDATA%\hipparchia-editor`) on uninstall unless opted in.
+  - Portable ZIP (`Hipparchia-Editor-<version>-windows-x86_64-portable.zip`) and installed directory layout:
+    - `hipparchia-editor.exe`
+    - `toolchain/`
+    - `crates/hipparchia-sketch/`
+    - `llama/` (`llama-server.exe`, runtime `.dll`s, `LICENSE`, and `LICENSE-LLVM-OpenMP`)
 - **Linux (`.tar.xz`)**:
   - `hipparchia-editor`
   - `toolchain/`
@@ -77,3 +79,20 @@ In `.github/workflows/release.yml`, macOS signing and notarization activate auto
 | `APPLE_TEAM_ID` | Notarization (Apple ID alt.) | 10-character Apple Developer Team ID |
 
 When signing secrets are absent, the workflow produces ad-hoc/unsigned `.dmg` builds cleanly and notes this in the GitHub Actions job summary.
+
+## Windows Authenticode Code Signing (Optional)
+
+By default, `package_windows.ps1` builds an unsigned Inno Setup installer (`Hipparchia-Editor-<version>-windows-x86_64-setup.exe`), so Windows SmartScreen will show an "Unknown publisher" warning until a Windows code-signing certificate (e.g. Authenticode `.pfx` or Azure Trusted Signing) is configured.
+
+To enable installer signing in `package_windows.ps1` and `.github/workflows/release.yml`, set `WINDOWS_SIGNTOOL_CMD` in the Windows packaging job (for example, `signtool.exe sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f cert.pfx /p <password> $f`); `package_windows.ps1` automatically forwards it to Inno Setup's `SignTool` (`SignedUninstaller=yes`) via `hipparchia-editor.iss`.
+
+## Auto-Update Manifest & Minisign Secrets
+
+In `.github/workflows/release.yml`, `draft-release` runs `generate_update_manifest.py` to generate a signed `latest.json` (`latest.json.minisig`) and per-asset `.minisig` signatures when the following repository secrets are configured:
+
+| Secret | Required for | Description |
+| --- | --- | --- |
+| `HIPPARCHIA_UPDATE_SIGNING_KEY` | Update signing | Raw or base64-encoded minisign secret key file (`minisign.key`) |
+| `HIPPARCHIA_UPDATE_SIGNING_PASSWORD` | Update signing (optional) | Passphrase protecting `HIPPARCHIA_UPDATE_SIGNING_KEY` (omit if unencrypted) |
+
+The matching public key is embedded as `UPDATE_PUBLIC_KEY` in `crates/hipparchia-editor/src/updater.rs`. When `HIPPARCHIA_UPDATE_SIGNING_KEY` is not set, all platform installers still build and upload, signing is skipped with a warning, and those releases are not installable by the in-app updater. See [`UPDATE_SIGNING.md`](UPDATE_SIGNING.md) for key generation, `gh secret set` commands, and key rotation.

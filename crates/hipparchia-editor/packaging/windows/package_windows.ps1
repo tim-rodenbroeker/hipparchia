@@ -1,15 +1,18 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Package Hipparchia Editor for Windows x86_64 as a self-contained portable .zip
-    bundling the pinned minimal Rust wasm32 toolchain and crates/hipparchia-sketch.
+    Package Hipparchia Editor for Windows x86_64 as:
+      1. A per-user Inno Setup installer (Hipparchia-Editor-<version>-windows-x86_64-setup.exe)
+      2. A self-contained portable .zip (Hipparchia-Editor-<version>-windows-x86_64-portable.zip)
+    Both bundle the pinned minimal Rust wasm32 toolchain, crates/hipparchia-sketch, and llama-server.
 #>
 param(
     [string]$Version = "",
     [string]$BinPath = "",
     [string]$OutDir = "",
     [string]$CacheDir = "",
-    [switch]$SkipVerify
+    [switch]$SkipVerify,
+    [switch]$SkipInstaller
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,8 +47,11 @@ if (-not (Test-Path $BinPath)) {
 
 $FolderName = "Hipparchia-Editor-$Version-windows-x86_64"
 $StageDir = Join-Path $OutDir $FolderName
-$ZipName = "$FolderName.zip"
+$ZipName = "$FolderName-portable.zip"
 $ZipPath = Join-Path $OutDir $ZipName
+$SetupName = "$FolderName-setup.exe"
+$SetupPath = Join-Path $OutDir $SetupName
+$IconPath = Join-Path $OutDir "hipparchia-editor.ico"
 
 if (Test-Path $StageDir) {
     Remove-Item -Recurse -Force $StageDir
@@ -141,12 +147,63 @@ if ($LASTEXITCODE -ne 0) { throw "Zip creation failed" }
 $ZipSizeMiB = [math]::Round((Get-Item $ZipPath).Length / 1MB, 2)
 $LlamaRawBytes = (Get-Content (Join-Path $StageDir "llama\llama-info.txt") | Where-Object { $_ -like "raw_bytes=*" } | Select-Object -First 1) -replace "^raw_bytes=", ""
 $LlamaRawMiB = [math]::Round(([double]$LlamaRawBytes) / 1MB, 2)
-Write-Host "[done] $ZipPath ($ZipSizeMiB MiB, bundled llama-server $LlamaRawMiB MiB raw)"
+
+# Generate multi-resolution Windows .ico for the installer and Start Menu / Desktop shortcuts
+python (Join-Path $PackagingDir "make_icon.py") --ico $IconPath
+if ($LASTEXITCODE -ne 0) { throw "make_icon.py --ico failed" }
+
+$SetupSizeMiB = $null
+if (-not $SkipInstaller) {
+    $IsccCmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+    $IsccPath = if ($IsccCmd) { $IsccCmd.Source } else { $null }
+    if (-not $IsccPath) {
+        foreach ($candidate in @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+            "${env:LOCALAPPDATA}\Programs\Inno Setup 6\ISCC.exe"
+        )) {
+            if ($candidate -and (Test-Path $candidate)) {
+                $IsccPath = $candidate
+                break
+            }
+        }
+    }
+    if (-not $IsccPath) {
+        throw "Inno Setup 6 (ISCC.exe) not found. Install Inno Setup 6 or pass -SkipInstaller to build only the portable zip."
+    }
+
+    $IssFile = Join-Path $ScriptDir "hipparchia-editor.iss"
+    Write-Host "[inno] building per-user installer $SetupPath..."
+    $IsccArgs = @(
+        "/Q",
+        "/DAppVersion=$Version",
+        "/DStageDir=$StageDir",
+        "/DOutDir=$OutDir",
+        "/DIconFile=$IconPath"
+    )
+    # Optional Authenticode signing hook (see packaging/README.md):
+    # If WINDOWS_SIGNTOOL_CMD is set (e.g. from CI secrets), enable Inno Setup SignTool.
+    if ($env:WINDOWS_SIGNTOOL_CMD) {
+        $IsccArgs += "/Ssigntool=$($env:WINDOWS_SIGNTOOL_CMD)"
+        $IsccArgs += "/DEnableSignTool=1"
+    }
+    $IsccArgs += $IssFile
+
+    & $IsccPath @IsccArgs
+    if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed" }
+    if (-not (Test-Path $SetupPath)) { throw "Expected installer not found at $SetupPath" }
+    $SetupSizeMiB = [math]::Round((Get-Item $SetupPath).Length / 1MB, 2)
+    Write-Host "[done] $SetupPath ($SetupSizeMiB MiB, per-user Inno Setup installer)"
+}
+
+Write-Host "[done] $ZipPath ($ZipSizeMiB MiB, portable zip, bundled llama-server $LlamaRawMiB MiB raw)"
 
 if ($env:GITHUB_STEP_SUMMARY) {
+    $SignNote = if ($env:WINDOWS_SIGNTOOL_CMD) { "Authenticode signed" } else { "unsigned (SmartScreen will warn until a code-signing certificate is configured)" }
     @"
 ### Windows (x86_64) Package Summary
-- Artifact: ``$ZipName`` ($ZipSizeMiB MiB)
+- Installer: ``$SetupName`` ($SetupSizeMiB MiB) — $SignNote
+- Portable ZIP: ``$ZipName`` ($ZipSizeMiB MiB)
 - Bundled ``llama-server.exe``: $LlamaRawMiB MiB uncompressed
 "@ | Add-Content -Encoding UTF8 $env:GITHUB_STEP_SUMMARY
 }

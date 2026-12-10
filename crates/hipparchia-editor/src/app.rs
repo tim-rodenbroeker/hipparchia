@@ -43,6 +43,11 @@ use crate::theme::{
     apply_theme, install_embedded_font, thin_hrule, MonoPalette,
 };
 use crate::toolchain::{ToolchainResolver, ToolchainStatus};
+use crate::updater::{
+    open_url_in_browser, spawn_cleanup_stale_backup_on_launch, spawn_install_update,
+    spawn_launch_update_check, UpdateConfig, UpdateEvent,
+};
+use crate::updater_ui::{show_update_dialog, UpdateAction, UpdateUiState};
 use crate::watcher::{SketchWatcher, WatchEvent};
 use eframe::egui::{
     self, ColorImage, DragValue, Key, KeyboardShortcut, Margin, Modifiers, RichText, Stroke,
@@ -88,10 +93,12 @@ pub struct LaunchOptions {
     pub auto_export_gif: Option<PathBuf>,
     /// Teacher/instructor switch (`--no-ai`): hides the local AI Coach while keeping autocomplete.
     pub no_ai: bool,
+    /// Off switch (`--no-update-check`): skips automatic GitHub release checks on launch.
+    pub no_update_check: bool,
 }
 
 impl LaunchOptions {
-    /// Parses CLI arguments: `[<sketch.rs>] [--export-gif <out.gif>] [--no-ai]`.
+    /// Parses CLI arguments: `[<sketch.rs>] [--export-gif <out.gif>] [--no-ai] [--no-update-check]`.
     pub fn from_args<I, S>(args: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -107,6 +114,8 @@ impl LaunchOptions {
                 }
             } else if os == "--no-ai" {
                 opts.no_ai = true;
+            } else if os == "--no-update-check" {
+                opts.no_update_check = true;
             } else if opts.initial_path.is_none() {
                 opts.initial_path = Some(PathBuf::from(os));
             }
@@ -117,6 +126,11 @@ impl LaunchOptions {
     /// Returns `false` when either `--no-ai` or `ai=off` in `settings.txt` disables the Coach.
     pub fn coach_allowed(&self, settings: &EditorSettings) -> bool {
         !self.no_ai && !settings.ai_disabled
+    }
+
+    /// Returns `false` when either `--no-update-check` or `update_check=off` disables update checks.
+    pub fn update_check_allowed(&self, settings: &EditorSettings) -> bool {
+        !self.no_update_check && !settings.update_check_disabled
     }
 }
 
@@ -287,6 +301,12 @@ pub struct EditorApp {
     coach_sidecar: Option<LlamaSidecar>,
     coach_tx: Sender<CoachEvent>,
     coach_rx: Receiver<CoachEvent>,
+
+    // Desktop auto-updater (signed GitHub Releases)
+    update_config: UpdateConfig,
+    update_ui: UpdateUiState,
+    update_tx: Sender<UpdateEvent>,
+    update_rx: Receiver<UpdateEvent>,
 }
 
 impl EditorApp {
@@ -297,6 +317,7 @@ impl EditorApp {
                 initial_path,
                 auto_export_gif: None,
                 no_ai: false,
+                no_update_check: false,
             },
         )
     }
@@ -353,6 +374,22 @@ impl EditorApp {
         let (watch_tx, watch_rx) = mpsc::channel();
         let (gif_tx, gif_rx) = mpsc::channel();
         let (coach_tx, coach_rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
+
+        let update_config = UpdateConfig::runtime();
+        spawn_cleanup_stale_backup_on_launch();
+        if options.update_check_allowed(&settings) {
+            let ctx_clone = cc.egui_ctx.clone();
+            spawn_launch_update_check(
+                update_config.clone(),
+                settings.clone(),
+                options.no_update_check,
+                update_tx.clone(),
+                move || {
+                    ctx_clone.request_repaint();
+                },
+            );
+        }
 
         let toolchain_status = ToolchainResolver::discover().resolve();
         let compiler_config = CompilerConfig::default();
@@ -433,6 +470,10 @@ impl EditorApp {
             coach_sidecar: None,
             coach_tx,
             coach_rx,
+            update_config,
+            update_ui: UpdateUiState::default(),
+            update_tx,
+            update_rx,
         };
 
         let target_path = options
@@ -1538,6 +1579,107 @@ impl EditorApp {
         }
     }
 
+    fn poll_update_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.update_rx.try_recv() {
+            match ev {
+                UpdateEvent::CheckFinished { update, checked_at } => {
+                    if let Some(ts) = checked_at {
+                        self.settings.update_last_check = Some(ts);
+                        let _ = self.settings.save();
+                    }
+                    if let Some(avail) = update {
+                        self.update_ui.available = Some(*avail);
+                    }
+                }
+                UpdateEvent::StageChanged(stage) => {
+                    self.update_ui.install_stage = Some(stage);
+                    self.update_ui.error = None;
+                }
+                UpdateEvent::DownloadProgress {
+                    downloaded_bytes,
+                    total_bytes,
+                } => {
+                    self.update_ui.downloaded_bytes = downloaded_bytes;
+                    self.update_ui.total_bytes = total_bytes;
+                }
+                UpdateEvent::InstallCancelled => {
+                    self.update_ui.install_stage = None;
+                    self.update_ui.cancel_flag = None;
+                    self.update_ui.downloaded_bytes = 0;
+                    self.update_ui.total_bytes = 0;
+                    self.update_ui.error = None;
+                }
+                UpdateEvent::InstallReadyToExit { message } => {
+                    eprintln!("hipparchia-editor updater: {message}; exiting for restart");
+                    self.close_coach();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                UpdateEvent::InstallFailed(err) => {
+                    self.update_ui.install_stage = None;
+                    self.update_ui.cancel_flag = None;
+                    self.update_ui.error = Some(err);
+                    self.update_ui.show_error_details = false;
+                }
+            }
+        }
+    }
+
+    fn handle_update_action(&mut self, action: UpdateAction, ctx: &egui::Context) {
+        match action {
+            UpdateAction::InstallAndRestart => {
+                if self.update_ui.is_installing() {
+                    return;
+                }
+                let Some(update) = self.update_ui.available.clone() else {
+                    return;
+                };
+                // Stop bundled llama-server so files in llama/ are not locked during install.
+                self.close_coach();
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.update_ui.cancel_flag = Some(Arc::clone(&cancel));
+                self.update_ui.install_stage =
+                    Some(crate::updater::InstallStage::Downloading);
+                self.update_ui.downloaded_bytes = 0;
+                self.update_ui.total_bytes = update.asset.size;
+                self.update_ui.error = None;
+                self.update_ui.show_error_details = false;
+
+                let ctx_clone = ctx.clone();
+                spawn_install_update(
+                    self.update_config.clone(),
+                    update,
+                    cancel,
+                    self.update_tx.clone(),
+                    move || {
+                        ctx_clone.request_repaint();
+                    },
+                );
+            }
+            UpdateAction::CancelInstall => {
+                self.cancel_active_update_download();
+            }
+            UpdateAction::Later => {
+                self.update_ui.mark_later();
+            }
+            UpdateAction::SkipVersion(version) => {
+                self.settings.update_skipped_version = Some(version);
+                let _ = self.settings.save();
+                self.update_ui.mark_skipped();
+            }
+            UpdateAction::OpenReleasePage(url) => {
+                if let Err(err) = open_url_in_browser(&url) {
+                    self.update_ui.error = Some(err);
+                }
+            }
+        }
+    }
+
+    fn cancel_active_update_download(&mut self) {
+        if let Some(flag) = self.update_ui.cancel_flag.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn poll_watch_events(&mut self) {
         while let Ok(ev) = self.watch_rx.try_recv() {
             if self.active_user_path() != Some(ev.path.as_path()) {
@@ -1820,10 +1962,17 @@ impl EditorApp {
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
         let popup_active = self.autocomplete.is_open() || self.autocomplete.doc_popup.is_some();
         if !popup_active
-            && (self.help_open || self.gif_preview_open || self.coach.opt_in_dialog_open)
+            && (self.help_open
+                || self.gif_preview_open
+                || self.coach.opt_in_dialog_open
+                || self.update_ui.dialog_open)
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
-            if self.coach.opt_in_dialog_open {
+            if self.update_ui.dialog_open {
+                if self.update_ui.can_close_dialog() {
+                    self.update_ui.dialog_open = false;
+                }
+            } else if self.coach.opt_in_dialog_open {
                 self.coach.opt_in_dialog_open = false;
             } else if self.help_open {
                 self.help_open = false;
@@ -1973,6 +2122,18 @@ impl EditorApp {
                                 .clicked()
                             {
                                 self.toggle_coach(&ctx);
+                            }
+                        }
+                        if let Some(chip_lbl) = self.update_ui.top_bar_chip_label() {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new(chip_lbl).color(p.fg))
+                                        .frame(false),
+                                )
+                                .on_hover_text("Review and install Hipparchia Editor update")
+                                .clicked()
+                            {
+                                self.update_ui.dialog_open = true;
                             }
                         }
                     });
@@ -2529,6 +2690,7 @@ impl eframe::App for EditorApp {
         self.poll_build_events(&ctx);
         self.poll_gif_events();
         self.poll_coach_events(&ctx);
+        self.poll_update_events(&ctx);
         self.poll_wgsl_validation(&ctx);
         self.tick_playback(&ctx, window_active);
 
@@ -2563,16 +2725,29 @@ impl eframe::App for EditorApp {
             );
         }
 
+        if let Some(action) = show_update_dialog(
+            &ctx,
+            &mut self.update_ui,
+            &self.update_config.current_version,
+            &self.update_config.install_target,
+            self.dirty,
+            self.palette,
+        ) {
+            self.handle_update_action(action, &ctx);
+        }
+
         show_help_overlay(&ctx, &mut self.help_open, &self.plugins, self.palette);
     }
 
     fn on_exit(&mut self) {
+        self.cancel_active_update_download();
         self.close_coach();
     }
 }
 
 impl Drop for EditorApp {
     fn drop(&mut self) {
+        self.cancel_active_update_download();
         self.close_coach();
     }
 }
@@ -2604,29 +2779,35 @@ mod tests {
     }
 
     #[test]
-    fn launch_options_parses_path_export_gif_and_no_ai_flags() {
+    fn launch_options_parses_path_export_gif_no_ai_and_no_update_check_flags() {
         let opts = LaunchOptions::from_args([
             "hipparchia-editor",
             "examples/dither.rs",
             "--export-gif",
             "/tmp/out.gif",
             "--no-ai",
+            "--no-update-check",
         ]);
         assert_eq!(opts.initial_path, Some(PathBuf::from("examples/dither.rs")));
         assert_eq!(opts.auto_export_gif, Some(PathBuf::from("/tmp/out.gif")));
         assert!(opts.no_ai);
+        assert!(opts.no_update_check);
 
         let default_settings = EditorSettings::default();
         assert!(!opts.coach_allowed(&default_settings));
+        assert!(!opts.update_check_allowed(&default_settings));
 
         let normal_opts = LaunchOptions::from_args(["hipparchia-editor"]);
         assert!(normal_opts.coach_allowed(&default_settings));
+        assert!(normal_opts.update_check_allowed(&default_settings));
 
         let locked_settings = EditorSettings {
             ai_disabled: true,
+            update_check_disabled: true,
             ..EditorSettings::default()
         };
         assert!(!normal_opts.coach_allowed(&locked_settings));
+        assert!(!normal_opts.update_check_allowed(&locked_settings));
     }
 
     #[test]

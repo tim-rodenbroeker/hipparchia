@@ -22,4 +22,6 @@ pub mod starter;
 pub mod syntax;
 pub mod theme;
 pub mod toolchain;
+pub mod updater;
+pub mod updater_ui;
 pub mod watcher;
