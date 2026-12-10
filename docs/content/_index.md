@@ -13,4 +13,4 @@ A sketch implements `setup()` and `draw()`, and starts with `sketch!(Name);`. It
 
 
 
-You can write and preview sketches in the hosted [Web Editor](web-editor/) (installable as an app, works offline after first load), the standalone [Hipparchia Editor](/editor/) (compile-on-save to WebAssembly, with a bundled Rust toolchain), or run them with `cargo` — see [Getting Started](/getting-started/). The concrete limits — canvas size, color, output — are listed under [Getting Started → Limits](/getting-started/#limits).
+You can write and preview sketches in the hosted [Web Editor](https://timrodenbroeker.github.io/hipparchia/web-editor/) (installable as an app, works offline after first load), the standalone [Hipparchia Editor](https://timrodenbroeker.github.io/hipparchia/editor/) (compile-on-save to WebAssembly, with a bundled Rust toolchain), or run them with `cargo` — see [Getting Started](https://timrodenbroeker.github.io/hipparchia/getting-started/). The concrete limits — canvas size, color, output — are listed under [Getting Started → Limits](https://timrodenbroeker.github.io/hipparchia/getting-started/#limits).
