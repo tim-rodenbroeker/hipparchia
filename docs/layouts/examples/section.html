@@ -3,10 +3,18 @@
 {{ .Content }}
 <div class="example-grid">
   {{- range .Pages }}
-  <a class="example-card" href="{{ .RelPermalink }}">
-    <img src="{{ (urls.Parse $.Site.BaseURL).Path }}{{ strings.TrimPrefix "/" .Params.gif }}" alt="{{ .Title }}" width="128" height="128" loading="lazy">
-    <span>{{ .Title }}</span>
-  </a>
+  {{- $name := .Params.name | default .File.ContentBaseName }}
+  {{- $res := resources.Get (printf "sketches/%s.rs" $name) }}
+  {{- $inWebEditor := and $res (not (strings.Contains $res.Content "::image::")) }}
+  <div class="example-card">
+    <a class="example-card-link" href="{{ .RelPermalink }}">
+      <img src="{{ (urls.Parse $.Site.BaseURL).Path }}{{ strings.TrimPrefix "/" .Params.gif }}" alt="{{ .Title }}" width="128" height="128" loading="lazy">
+      <span>{{ .Title }}</span>
+    </a>
+    {{- if $inWebEditor }}
+    <a class="example-card-editor" href="{{ printf "web-editor/?example=%s" ($name | urlquery) | relURL }}">Open in Web Editor</a>
+    {{- end }}
+  </div>
   {{- end }}
 </div>
 {{ end }}

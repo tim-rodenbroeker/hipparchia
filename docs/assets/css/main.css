@@ -313,27 +313,63 @@ div.example-grid {
   padding: 0 15px;
 }
 
-a.example-card {
+.example-card {
   display: flex;
   flex-direction: column;
   align-items: center;
+  justify-content: space-between;
   gap: 0.4rem;
-  text-decoration: none;
   color: var(--fg);
   background: var(--code-bg); /* #f1f1f1 */
   padding: 0.75rem;
 }
 
-a.example-card:hover { color: var(--accent); }
+a.example-card-link {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.4rem;
+  width: 100%;
+  text-decoration: none;
+  color: var(--fg);
+}
 
-a.example-card img {
+a.example-card-link:hover { color: var(--accent); }
+
+.example-card img {
   width: 100%;
   height: auto;
   image-rendering: pixelated;
   background: #000;
 }
 
-a.example-card span { font-size: var(--fs-sm); }
+.example-card span { font-size: var(--fs-sm); }
+
+a.example-card-editor {
+  font-size: var(--fs-sm);
+  color: var(--link);
+  text-decoration: none;
+}
+
+a.example-card-editor:hover { color: var(--link-hover); }
+
+p.example-actions {
+  text-align: center;
+}
+
+a.example-editor-link {
+  display: inline-block;
+  padding: 0.2rem 0.65rem;
+  background: #00ffff;
+  color: #000000;
+  font-size: var(--fs-sm);
+  text-decoration: none;
+}
+
+a.example-editor-link:hover {
+  background: #000000;
+  color: #ffffff;
+}
 
 img.example-gif {
   display: block;

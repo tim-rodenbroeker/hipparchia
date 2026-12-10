@@ -128,10 +128,12 @@ function getCompressed(filePath, mtimeMs, enc) {
 
 const server = http.createServer((req, res) => {
   const rawUrl = req.url || "/";
-  const cleanPath = rawUrl.split("?")[0];
+  const queryIdx = rawUrl.indexOf("?");
+  const cleanPath = queryIdx === -1 ? rawUrl : rawUrl.slice(0, queryIdx);
+  const querySuffix = queryIdx === -1 ? "" : rawUrl.slice(queryIdx);
 
   if (cleanPath === "/" || cleanPath === "/editor") {
-    res.writeHead(302, { Location: "/editor/" });
+    res.writeHead(302, { Location: `/editor/${querySuffix}` });
     res.end();
     return;
   }

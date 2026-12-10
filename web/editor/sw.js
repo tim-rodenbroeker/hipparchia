@@ -19,6 +19,7 @@ const SHELL_ASSETS = [
   "./icons/icon-512.png",
   "./icons/icon-maskable-512.png",
   "./dist/editor.js",
+  "./dist/deeplink.js",
   "./dist/diagnostics.js",
   "./dist/syntax.js",
   "./dist/templates.js",

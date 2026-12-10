@@ -286,6 +286,38 @@ body {
   display: none;
 }
 
+/* Editor top notice bar (deep-link fallback & preserved sketch recovery) */
+.editor-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 8px;
+  background: var(--surface);
+  color: var(--fg);
+  border-bottom: 1px solid var(--muted);
+  font-size: var(--small-font-size);
+  flex-shrink: 0;
+}
+
+.editor-notice[hidden] {
+  display: none;
+}
+
+.editor-notice-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.editor-notice-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 /* Main workspace split */
 .main-split {
   display: flex;

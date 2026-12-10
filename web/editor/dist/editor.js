@@ -1,6 +1,7 @@
 import { loadSketch, } from "../../pkg/dist/index.js";
 import { appendSketchMacro, detectMissingSketchMacro, hasMissingMainError, lineColToOffset, offsetToLineCol, parseRustcDiagnostics, } from "./diagnostics.js";
 import { renderHighlightedCodeHtml } from "./syntax.js";
+import { buildExampleUrl, resolveInitialDocument } from "./deeplink.js";
 import { BUNDLED_TEMPLATES, DEFAULT_SKETCH_SOURCE, } from "./templates.js";
 import { ensureServiceWorkerReady } from "./pwa.js";
 const STORAGE_PREFIX = "hipparchia.web.editor.v1";
@@ -22,6 +23,11 @@ const btnOutput = document.getElementById("btn-output");
 const btnTheme = document.getElementById("btn-theme");
 const btnHelp = document.getElementById("btn-help");
 const fileOpenInput = document.getElementById("file-open-input");
+// Editor notice banner
+const editorNoticeEl = document.getElementById("editor-notice");
+const editorNoticeTextEl = document.getElementById("editor-notice-text");
+const btnNoticeOpen = document.getElementById("btn-notice-open");
+const btnNoticeDismiss = document.getElementById("btn-notice-dismiss");
 // Panes & splitters
 const mainSplit = document.getElementById("main-split");
 const paneExplorer = document.getElementById("pane-explorer");
@@ -112,6 +118,8 @@ let syntaxMode = "color";
 let examples = [];
 let userSketches = [];
 let activeDoc = null;
+let editorNoticeText = null;
+let editorNoticeSketchId = null;
 // Explorer tree state
 let explorerMyOpen = true;
 let explorerTemplatesOpen = true;
@@ -224,17 +232,68 @@ function sanitizeStem(raw) {
     }
     return out || "sketch";
 }
-function nextAvailableFilename(baseStem) {
+function nextAvailableFilenameFromSet(baseStem, existingLower) {
     const stem = sanitizeStem(baseStem);
-    const existing = new Set(userSketches.map((s) => s.filename.toLowerCase()));
     const first = `${stem}.rs`;
-    if (!existing.has(first.toLowerCase()))
+    if (!existingLower.has(first.toLowerCase()))
         return first;
     let idx = 2;
-    while (existing.has(`${stem}_${idx}.rs`.toLowerCase())) {
+    while (existingLower.has(`${stem}_${idx}.rs`.toLowerCase())) {
         idx += 1;
     }
     return `${stem}_${idx}.rs`;
+}
+function nextAvailableFilename(baseStem) {
+    const existing = new Set(userSketches.map((s) => s.filename.toLowerCase()));
+    return nextAvailableFilenameFromSet(baseStem, existing);
+}
+function hideEditorNotice() {
+    editorNoticeText = null;
+    editorNoticeSketchId = null;
+    editorNoticeEl.hidden = true;
+    editorNoticeTextEl.textContent = "";
+    btnNoticeOpen.hidden = true;
+    btnNoticeOpen.textContent = "";
+    applyCanvasSize();
+}
+function showEditorNotice(message, openSketch) {
+    editorNoticeText = message;
+    editorNoticeTextEl.textContent = message;
+    editorNoticeTextEl.title = message;
+    if (openSketch) {
+        editorNoticeSketchId = openSketch.id;
+        btnNoticeOpen.textContent = `[OPEN ${openSketch.filename}]`;
+        btnNoticeOpen.title = `Switch to ${openSketch.filename} in MY SKETCHES`;
+        btnNoticeOpen.hidden = false;
+    }
+    else {
+        editorNoticeSketchId = null;
+        btnNoticeOpen.hidden = true;
+        btnNoticeOpen.textContent = "";
+    }
+    editorNoticeEl.hidden = false;
+    applyCanvasSize();
+}
+function syncBrowserUrl(exampleId) {
+    try {
+        const nextHref = buildExampleUrl(window.location.href, exampleId);
+        if (nextHref !== window.location.href) {
+            window.history.replaceState(null, "", nextHref);
+        }
+    }
+    catch {
+        // Ignore restricted history environments.
+    }
+}
+function isPageReload() {
+    try {
+        const entries = performance.getEntriesByType("navigation");
+        const first = entries[0];
+        return first?.type === "reload";
+    }
+    catch {
+        return false;
+    }
 }
 function currentFilename() {
     if (!activeDoc)
@@ -1007,9 +1066,13 @@ function persistActiveDocPointer() {
         storageSet("activeDoc", `user:${activeDoc.sketch.id}`);
     }
 }
-function loadDocumentIntoEditor(doc, source, shouldCompile) {
+function loadDocumentIntoEditor(doc, source, shouldCompile, syncUrl = true) {
     activeDoc = doc;
     persistActiveDocPointer();
+    if (syncUrl) {
+        hideEditorNotice();
+        syncBrowserUrl(doc.kind === "example" ? doc.example.id : null);
+    }
     codeEl.value = source;
     codeEl.scrollTop = 0;
     codeEl.scrollLeft = 0;
@@ -1029,18 +1092,28 @@ function loadDocumentIntoEditor(doc, source, shouldCompile) {
         requestCompile();
     }
 }
-function selectExampleById(id, shouldCompile = true) {
+function selectExampleById(id, shouldCompile = true, syncUrl = true) {
     const ex = examples.find((e) => e.id === id) ?? examples[0];
     if (!ex)
         return;
     const saved = storageGet(`code.${ex.id}`);
-    loadDocumentIntoEditor({ kind: "example", example: ex }, saved ?? ex.source, shouldCompile);
+    loadDocumentIntoEditor({ kind: "example", example: ex }, saved ?? ex.source, shouldCompile, syncUrl);
 }
-function selectUserSketchById(id, shouldCompile = true) {
+function selectUserSketchById(id, shouldCompile = true, syncUrl = true) {
     const sk = userSketches.find((s) => s.id === id);
     if (!sk)
         return;
-    loadDocumentIntoEditor({ kind: "user", sketch: sk }, sk.source, shouldCompile);
+    loadDocumentIntoEditor({ kind: "user", sketch: sk }, sk.source, shouldCompile, syncUrl);
+}
+function insertPreservedUserSketch(filename, source) {
+    const entry = {
+        id: `sk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        filename,
+        source,
+    };
+    userSketches.push(entry);
+    userSketches.sort((a, b) => a.filename.toLowerCase().localeCompare(b.filename.toLowerCase()));
+    return entry;
 }
 function createUserSketch(baseStem, source, exactFilename) {
     const filename = exactFilename
@@ -1883,6 +1956,14 @@ function bindEvents() {
     btnTheme.addEventListener("click", toggleTheme);
     btnHelp.addEventListener("click", () => setHelpOpen(!helpOpen));
     btnStatusHelp.addEventListener("click", () => setHelpOpen(!helpOpen));
+    btnNoticeDismiss.addEventListener("click", hideEditorNotice);
+    btnNoticeOpen.addEventListener("click", () => {
+        const id = editorNoticeSketchId;
+        hideEditorNotice();
+        if (id) {
+            selectUserSketchById(id, true, true);
+        }
+    });
     fileOpenInput.addEventListener("change", async () => {
         const file = fileOpenInput.files?.[0];
         if (!file)
@@ -2031,31 +2112,58 @@ async function loadExamples() {
         throw new Error(`HTTP ${resp.status} loading examples.json`);
     }
     examples = (await resp.json());
+    const resolution = resolveInitialDocument({
+        search: window.location.search,
+        isReload: isPageReload(),
+        examples,
+        userSketches,
+        savedActiveDoc: storageGet("activeDoc"),
+        savedActiveExample: storageGet("activeExample"),
+        getSavedExampleCode: (id) => storageGet(`code.${id}`),
+        allocateFilename: nextAvailableFilenameFromSet,
+    });
+    // Save preserved edits into MY SKETCHES before clearing any example overrides.
+    const newlySavedByFilename = new Map();
+    if (resolution.sketchesToSave.length > 0) {
+        for (const item of resolution.sketchesToSave) {
+            const entry = insertPreservedUserSketch(item.filename, item.source);
+            newlySavedByFilename.set(entry.filename, entry);
+        }
+        saveUserSketches();
+    }
+    for (const id of resolution.clearExampleCodeIds) {
+        storageRemove(`code.${id}`);
+    }
     rebuildQuickSelect();
-    const savedDoc = storageGet("activeDoc");
-    if (savedDoc?.startsWith("user:")) {
-        const id = savedDoc.slice(5);
-        if (userSketches.some((s) => s.id === id)) {
-            selectUserSketchById(id, false);
-            return;
+    if (resolution.target) {
+        const target = resolution.target;
+        if (target.kind === "user") {
+            const sk = userSketches.find((s) => s.id === target.sketchId);
+            if (sk) {
+                loadDocumentIntoEditor({ kind: "user", sketch: sk }, target.source, false, false);
+            }
+        }
+        else {
+            const ex = examples.find((e) => e.id === target.exampleId);
+            if (ex) {
+                loadDocumentIntoEditor({ kind: "example", example: ex }, target.source, false, false);
+            }
         }
     }
-    else if (savedDoc?.startsWith("example:")) {
-        const id = savedDoc.slice(8);
-        if (examples.some((e) => e.id === id)) {
-            selectExampleById(id, false);
-            return;
-        }
+    if (resolution.urlExampleId !== undefined) {
+        syncBrowserUrl(resolution.urlExampleId);
     }
-    const savedExample = storageGet("activeExample");
-    const defaultExampleId = examples.some((e) => e.id === "rectangle")
-        ? "rectangle"
-        : examples[0]?.id;
-    const initialId = savedExample && examples.some((e) => e.id === savedExample)
-        ? savedExample
-        : defaultExampleId;
-    if (initialId) {
-        selectExampleById(initialId, false);
+    if (resolution.notice) {
+        let openSketch = null;
+        if (resolution.recoverableSketch) {
+            const sketchId = resolution.recoverableSketch.existingUserSketchId ??
+                newlySavedByFilename.get(resolution.recoverableSketch.filename)?.id ??
+                null;
+            if (sketchId) {
+                openSketch = { id: sketchId, filename: resolution.recoverableSketch.filename };
+            }
+        }
+        showEditorNotice(resolution.notice, openSketch);
     }
 }
 function waitForIdleCompile() {
@@ -2111,6 +2219,8 @@ window.__hipparchiaEditor = {
             sketchLogs: [...sketchLogs],
             frameHash: lastFrame ? hashRgba(lastFrame.rgba) : null,
             nonBlackPixels,
+            notice: editorNoticeText,
+            userSketchFilenames: userSketches.map((s) => s.filename),
         };
     },
     selectExample: (id) => selectExampleById(id, true),

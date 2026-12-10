@@ -16,6 +16,12 @@ import {
   parseRustcDiagnostics,
 } from "./dist/diagnostics.js";
 import {
+  buildExampleUrl,
+  findExampleByQuery,
+  parseExampleParam,
+  resolveInitialDocument,
+} from "./dist/deeplink.js";
+import {
   BUNDLED_TEMPLATES,
   DEFAULT_SKETCH_SOURCE,
 } from "./dist/templates.js";
@@ -157,4 +163,228 @@ test("appendSketchMacro formats trailing newlines cleanly", () => {
     "impl Sketch for A {}\n\nsketch!(A);\n",
   );
   assert.equal(appendSketchMacro("   \n", "sketch!(fn draw);"), "sketch!(fn draw);\n");
+});
+
+const SAMPLE_EXAMPLES = [
+  { id: "dither", filename: "dither.rs", source: "// dither original" },
+  { id: "gradient", filename: "gradient.rs", source: "// gradient original" },
+  { id: "rectangle", filename: "rectangle.rs", source: "// rectangle original" },
+];
+
+function testAllocateFilename(baseStem, takenLower) {
+  const first = `${baseStem}.rs`;
+  if (!takenLower.has(first.toLowerCase())) return first;
+  let idx = 2;
+  while (takenLower.has(`${baseStem}_${idx}.rs`.toLowerCase())) {
+    idx += 1;
+  }
+  return `${baseStem}_${idx}.rs`;
+}
+
+test("parseExampleParam and findExampleByQuery handle exact, .rs, case, and empty queries", () => {
+  assert.equal(parseExampleParam(""), null);
+  assert.equal(parseExampleParam("?other=1"), null);
+  assert.equal(parseExampleParam("?example="), null);
+  assert.equal(parseExampleParam("?example=%20%20"), null);
+  assert.equal(parseExampleParam("?example=dither"), "dither");
+  assert.equal(parseExampleParam("?foo=1&example=dither.rs"), "dither.rs");
+
+  assert.equal(findExampleByQuery(SAMPLE_EXAMPLES, "dither")?.id, "dither");
+  assert.equal(findExampleByQuery(SAMPLE_EXAMPLES, "dither.rs")?.id, "dither");
+  assert.equal(findExampleByQuery(SAMPLE_EXAMPLES, "DITHER")?.id, "dither");
+  assert.equal(findExampleByQuery(SAMPLE_EXAMPLES, "image_wave"), null);
+  assert.equal(findExampleByQuery(SAMPLE_EXAMPLES, "unknown"), null);
+});
+
+test("buildExampleUrl sets, updates, and removes example param while keeping other params and hash", () => {
+  assert.equal(
+    buildExampleUrl("https://timrodenbroeker.github.io/hipparchia/web-editor/", "dither"),
+    "https://timrodenbroeker.github.io/hipparchia/web-editor/?example=dither",
+  );
+  assert.equal(
+    buildExampleUrl("https://example.com/web-editor/?example=dither&foo=bar#top", "gradient"),
+    "https://example.com/web-editor/?example=gradient&foo=bar#top",
+  );
+  assert.equal(
+    buildExampleUrl("https://example.com/web-editor/?example=dither&foo=bar#top", null),
+    "https://example.com/web-editor/?foo=bar#top",
+  );
+  assert.equal(
+    buildExampleUrl("https://example.com/web-editor/?example=dither", null),
+    "https://example.com/web-editor/",
+  );
+});
+
+test("resolveInitialDocument opens valid deep link cleanly when no unsaved work exists", () => {
+  const res = resolveInitialDocument({
+    search: "?example=dither",
+    isReload: false,
+    examples: SAMPLE_EXAMPLES,
+    userSketches: [],
+    savedActiveDoc: "example:rectangle",
+    savedActiveExample: "rectangle",
+    getSavedExampleCode: () => null,
+    allocateFilename: testAllocateFilename,
+  });
+
+  assert.deepEqual(res.target, {
+    kind: "example",
+    exampleId: "dither",
+    source: "// dither original",
+  });
+  assert.deepEqual(res.sketchesToSave, []);
+  assert.deepEqual(res.clearExampleCodeIds, []);
+  assert.equal(res.recoverableSketch, null);
+  assert.equal(res.notice, null);
+  assert.equal(res.urlExampleId, "dither");
+});
+
+test("resolveInitialDocument falls back to default example with notice for unknown names", () => {
+  const res = resolveInitialDocument({
+    search: "?example=image_wave",
+    isReload: false,
+    examples: SAMPLE_EXAMPLES,
+    userSketches: [],
+    savedActiveDoc: null,
+    savedActiveExample: null,
+    getSavedExampleCode: () => null,
+    allocateFilename: testAllocateFilename,
+  });
+
+  assert.deepEqual(res.target, {
+    kind: "example",
+    exampleId: "rectangle",
+    source: "// rectangle original",
+  });
+  assert.equal(res.urlExampleId, "rectangle");
+  assert.match(res.notice ?? "", /UNKNOWN EXAMPLE "image_wave"/);
+  assert.match(res.notice ?? "", /rectangle\.rs/);
+});
+
+test("resolveInitialDocument preserves unsaved edits to previous example in MY SKETCHES", () => {
+  const savedCodes = { rectangle: "// my unsaved rectangle edits" };
+  const res = resolveInitialDocument({
+    search: "?example=dither",
+    isReload: false,
+    examples: SAMPLE_EXAMPLES,
+    userSketches: [],
+    savedActiveDoc: "example:rectangle",
+    savedActiveExample: "rectangle",
+    getSavedExampleCode: (id) => savedCodes[id] ?? null,
+    allocateFilename: testAllocateFilename,
+  });
+
+  assert.deepEqual(res.target, {
+    kind: "example",
+    exampleId: "dither",
+    source: "// dither original",
+  });
+  assert.deepEqual(res.sketchesToSave, [
+    { filename: "rectangle.rs", source: "// my unsaved rectangle edits" },
+  ]);
+  assert.deepEqual(res.clearExampleCodeIds, ["rectangle"]);
+  assert.deepEqual(res.recoverableSketch, {
+    existingUserSketchId: null,
+    filename: "rectangle.rs",
+  });
+  assert.match(res.notice ?? "", /rectangle\.rs/);
+  assert.match(res.notice ?? "", /MY SKETCHES/);
+});
+
+test("resolveInitialDocument preserves unsaved edits to the same example on fresh deep-link navigation", () => {
+  const savedCodes = { dither: "// my custom dither draft" };
+  const res = resolveInitialDocument({
+    search: "?example=dither",
+    isReload: false,
+    examples: SAMPLE_EXAMPLES,
+    userSketches: [{ id: "sk_1", filename: "dither.rs", source: "// older copy" }],
+    savedActiveDoc: "example:dither",
+    savedActiveExample: "dither",
+    getSavedExampleCode: (id) => savedCodes[id] ?? null,
+    allocateFilename: testAllocateFilename,
+  });
+
+  assert.deepEqual(res.target, {
+    kind: "example",
+    exampleId: "dither",
+    source: "// dither original",
+  });
+  assert.deepEqual(res.sketchesToSave, [
+    { filename: "dither_2.rs", source: "// my custom dither draft" },
+  ]);
+  assert.deepEqual(res.clearExampleCodeIds, ["dither"]);
+  assert.deepEqual(res.recoverableSketch, {
+    existingUserSketchId: null,
+    filename: "dither_2.rs",
+  });
+});
+
+test("resolveInitialDocument keeps in-progress edits on page reload of same deep-linked example", () => {
+  const savedCodes = { dither: "// live draft on reload" };
+  const res = resolveInitialDocument({
+    search: "?example=dither",
+    isReload: true,
+    examples: SAMPLE_EXAMPLES,
+    userSketches: [],
+    savedActiveDoc: "example:dither",
+    savedActiveExample: "dither",
+    getSavedExampleCode: (id) => savedCodes[id] ?? null,
+    allocateFilename: testAllocateFilename,
+  });
+
+  assert.deepEqual(res.target, {
+    kind: "example",
+    exampleId: "dither",
+    source: "// live draft on reload",
+  });
+  assert.deepEqual(res.sketchesToSave, []);
+  assert.deepEqual(res.clearExampleCodeIds, []);
+  assert.equal(res.notice, null);
+});
+
+test("resolveInitialDocument keeps active user sketch in MY SKETCHES without duplicating it", () => {
+  const res = resolveInitialDocument({
+    search: "?example=dither",
+    isReload: false,
+    examples: SAMPLE_EXAMPLES,
+    userSketches: [{ id: "sk_mine", filename: "my_art.rs", source: "// custom art" }],
+    savedActiveDoc: "user:sk_mine",
+    savedActiveExample: "rectangle",
+    getSavedExampleCode: () => null,
+    allocateFilename: testAllocateFilename,
+  });
+
+  assert.deepEqual(res.target, {
+    kind: "example",
+    exampleId: "dither",
+    source: "// dither original",
+  });
+  assert.deepEqual(res.sketchesToSave, []);
+  assert.deepEqual(res.recoverableSketch, {
+    existingUserSketchId: "sk_mine",
+    filename: "my_art.rs",
+  });
+  assert.match(res.notice ?? "", /my_art\.rs/);
+  assert.match(res.notice ?? "", /MY SKETCHES/);
+});
+
+test("resolveInitialDocument without ?example restores saved active doc and leaves URL unchanged", () => {
+  const res = resolveInitialDocument({
+    search: "",
+    isReload: false,
+    examples: SAMPLE_EXAMPLES,
+    userSketches: [{ id: "sk_mine", filename: "my_art.rs", source: "// custom art" }],
+    savedActiveDoc: "user:sk_mine",
+    savedActiveExample: "rectangle",
+    getSavedExampleCode: () => null,
+    allocateFilename: testAllocateFilename,
+  });
+
+  assert.deepEqual(res.target, {
+    kind: "user",
+    sketchId: "sk_mine",
+    source: "// custom art",
+  });
+  assert.equal(res.urlExampleId, undefined);
+  assert.equal(res.notice, null);
 });
