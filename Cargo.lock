@@ -1894,6 +1894,7 @@ dependencies = [
  "gif",
  "image",
  "js-sys",
+ "naga 25.0.1",
  "pollster",
  "wgpu 25.0.2",
 ]

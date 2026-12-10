@@ -599,3 +599,134 @@ sketch!(LoopTest);
     assert_eq!(frames.len(), 3, "GIF export must record exactly 3 frames");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn wasm_pixel_shader_example_and_mid_frame_uniforms_work() {
+    let root = repo_root();
+    let wasm = compile_wasm_sketch(
+        &root.join("examples/pixel_shader.rs"),
+        "hipparchia",
+        "pixel_shader",
+    );
+    let _gpu = gpu_test_lock();
+    let mut runner = SketchRunner::new(&wasm, &root).expect("load pixel_shader wasm");
+    runner.setup().expect("setup ok");
+    assert_eq!(runner.duration(), Some(60));
+    assert_eq!(runner.target_fps(), 20);
+    assert!(
+        runner.take_logs().is_empty(),
+        "valid pixel_shader example must not log shader errors"
+    );
+
+    runner.step().expect("frame 1");
+    let frame1 = runner.frame().rgba.to_vec();
+    assert_eq!(frame1.len(), 128 * 128 * 4);
+    // Advance 10 frames and verify animation changes pixels
+    for _ in 0..10 {
+        runner.step().expect("step");
+    }
+    let frame11 = runner.frame().rgba.to_vec();
+    assert_ne!(frame1, frame11, "pixel_shader example must animate across frames");
+    // Top-left border drawn after draw_shader (stroke(127) at (3,3)) must remain crisp white
+    let border_px = (3 * 128 + 3) * 4;
+    assert_eq!(&frame11[border_px..border_px + 4], &[255, 255, 255, 255]);
+}
+
+#[test]
+fn wasm_pixel_shader_uniforms_and_broken_shader_error_reporting() {
+    let valid_code = r##"
+use hipparchia::prelude::*;
+
+#[derive(Default)]
+struct ShaderUniformTest {
+    shader: PixelShader,
+}
+
+impl Sketch for ShaderUniformTest {
+    fn setup(&mut self) {
+        size(32, 32);
+        dur(4);
+        self.shader = PixelShader::new(r#"
+            fn shade(uv: vec2f, color: vec4f) -> vec4f {
+                let v = clamp(color.r * u.gain + u.bias.x, 0.0, 1.0);
+                return vec4f(v, v, v, 1.0);
+            }
+        "#)
+        .uniform("gain", 0.5)
+        .uniform("bias", [0.0, 0.0]);
+    }
+
+    fn draw(&mut self) {
+        background(0);
+        no_stroke();
+        fill(127);
+        rect(0.0, 0.0, 16.0, 32.0);
+        self.shader.set("bias", [0.25, 0.0]);
+        draw_shader(&self.shader);
+        // White square on top after draw_shader
+        fill(127);
+        rect(20.0, 4.0, 8.0, 8.0);
+    }
+}
+
+sketch!(ShaderUniformTest);
+"##;
+    let wasm = compile_inline_wasm(valid_code, "hipparchia", "shader-uniforms");
+    let _gpu = gpu_test_lock();
+    let mut runner = SketchRunner::new(&wasm, repo_root()).expect("load ok");
+    runner.setup().expect("setup ok");
+    assert!(runner.take_logs().is_empty());
+    runner.step().expect("step ok");
+    let frame = runner.frame();
+    // Left half: 1.0 * 0.5 + 0.25 = 0.75 (~191 gray)
+    let left = (16 * 32 + 4) * 4;
+    assert!((frame.rgba[left] as i32 - 191).abs() <= 2);
+    // Right half (outside overlay): 0.0 * 0.5 + 0.25 = 0.25 (~64 gray)
+    let right = (24 * 32 + 24) * 4;
+    assert!((frame.rgba[right] as i32 - 64).abs() <= 2);
+    // Overlay drawn after shader: crisp white 255
+    let overlay = (8 * 32 + 24) * 4;
+    assert_eq!(&frame.rgba[overlay..overlay + 4], &[255, 255, 255, 255]);
+
+    // Broken WGSL shader: must not trap, must log error ONCE with user-relative line number
+    let broken_code = r#"
+use hipparchia::prelude::*;
+
+#[derive(Default)]
+struct BrokenShader {
+    shader: PixelShader,
+}
+
+impl Sketch for BrokenShader {
+    fn setup(&mut self) {
+        size(16, 16);
+        self.shader = PixelShader::new("fn shade(uv: vec2f, color: vec4f) -> vec4f {\n    return unknown_ident;\n}\n");
+    }
+
+    fn draw(&mut self) {
+        background(100);
+        draw_shader(&self.shader);
+    }
+}
+
+sketch!(BrokenShader);
+"#;
+    let broken_wasm = compile_inline_wasm(broken_code, "hipparchia", "broken-shader");
+    let mut runner = SketchRunner::new(&broken_wasm, repo_root()).expect("load broken ok");
+    runner.setup().expect("setup must not crash on invalid WGSL");
+    let setup_logs = runner.take_logs();
+    assert_eq!(setup_logs.len(), 1, "expected 1 shader error log: {setup_logs:?}");
+    assert!(
+        setup_logs[0].contains("line 2"),
+        "expected user-relative line 2 in error: {}",
+        setup_logs[0]
+    );
+    runner.step().expect("step 1 must not crash");
+    runner.step().expect("step 2 must not crash");
+    assert!(
+        runner.take_logs().is_empty(),
+        "broken shader error must not repeat on subsequent frames"
+    );
+    // Canvas preserved at background(100) (~201)
+    assert!((runner.frame().rgba[0] as i32 - 201).abs() <= 1);
+}

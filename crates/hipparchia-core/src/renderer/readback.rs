@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 
-use super::pipeline::{Renderer, Vertex};
+use super::pipeline::{FrameCommands, Renderer, Vertex};
 
 struct MapState {
     result: Option<Result<(), wgpu::BufferAsyncError>>,
@@ -167,6 +167,64 @@ impl Offscreen {
         self.buffer.unmap();
         pixels
     }
+}
+
+/// Render a complete ordered [`FrameCommands`] (geometry + mid-frame pixel
+/// shaders) into a fresh offscreen target and read the pixels back.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn render_frame_to_rgba(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut Renderer,
+    size: (u32, u32),
+    frame: &FrameCommands,
+    image_assets: &[crate::image::Image],
+) -> Result<Vec<u8>, String> {
+    let offscreen = Offscreen::new(device, size);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("hipparchia-offscreen-encoder"),
+    });
+    renderer.render_frame(
+        device,
+        queue,
+        &mut encoder,
+        &offscreen.texture,
+        &offscreen.view,
+        size,
+        frame,
+        image_assets,
+    );
+    offscreen.encode_copy(&mut encoder);
+    queue.submit([encoder.finish()]);
+    offscreen.map_readback(device)
+}
+
+/// Async version of [`render_frame_to_rgba`] for WebGPU in the browser and async hosts.
+pub async fn render_frame_to_rgba_async(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut Renderer,
+    size: (u32, u32),
+    frame: &FrameCommands,
+    image_assets: &[crate::image::Image],
+) -> Result<Vec<u8>, String> {
+    let offscreen = Offscreen::new(device, size);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("hipparchia-offscreen-encoder"),
+    });
+    renderer.render_frame(
+        device,
+        queue,
+        &mut encoder,
+        &offscreen.texture,
+        &offscreen.view,
+        size,
+        frame,
+        image_assets,
+    );
+    offscreen.encode_copy(&mut encoder);
+    queue.submit([encoder.finish()]);
+    offscreen.map_readback_async(device).await
 }
 
 /// Render one frame into a fresh offscreen target and read the pixels back.

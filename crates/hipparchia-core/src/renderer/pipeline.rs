@@ -1,7 +1,38 @@
 //! Render pipeline: vertex format, WGSL shader and the [`Renderer`] holding
 //! the pipeline plus the resolution uniform.
 
+use std::collections::HashMap;
+
 use wgpu::util::DeviceExt;
+
+use crate::shader::{ShaderCacheKey, ShaderDraw};
+
+/// One ordered rendering step inside a frame.
+pub enum RenderStep {
+    /// Clear the canvas mid-frame (e.g. `background()` called after `draw_shader()`).
+    Clear(wgpu::Color),
+    /// Draw a batch of fills, textured images, and strokes onto the canvas.
+    Geometry {
+        fills: Vec<Vertex>,
+        strokes: Vec<Vertex>,
+        images: Vec<crate::image::ResolvedImageDraw>,
+    },
+    /// Run a fullscreen [`PixelShader`](crate::PixelShader) over the current
+    /// canvas framebuffer.
+    Shader(ShaderDraw),
+}
+
+/// Complete ordered commands for one rendered frame.
+pub struct FrameCommands {
+    pub clear: wgpu::Color,
+    pub steps: Vec<RenderStep>,
+}
+
+struct ScratchTarget {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    size: (u32, u32),
+}
 
 /// One vertex: pixel-space position + linear RGBA color.
 #[repr(C)]
@@ -116,12 +147,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 /// strokes are both triangle lists (strokes are emitted as quads, see the
 /// `shapes` module).
 pub struct Renderer {
+    target_format: wgpu::TextureFormat,
     pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
     res_buffer: wgpu::Buffer,
     /// pipeline + bind group layout for textured image quads
     image_pipeline: wgpu::RenderPipeline,
     image_bind_group_layout: wgpu::BindGroupLayout,
+    /// shared sampler + bind group layout + compiled pipeline cache for PixelShader passes
+    shader_sampler: wgpu::Sampler,
+    shader_bind_group_layout: wgpu::BindGroupLayout,
+    shader_pipeline_layout: wgpu::PipelineLayout,
+    shader_pipelines: HashMap<ShaderCacheKey, wgpu::RenderPipeline>,
+    /// lazily created canvas copy read by PixelShader passes
+    scratch: Option<ScratchTarget>,
 }
 
 impl Renderer {
@@ -294,42 +333,83 @@ impl Renderer {
             cache: None,
         });
 
+        // --- pixel shader shared layout & linear clamp sampler ---
+        let shader_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("hipparchia-pixel-shader-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let shader_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("hipparchia-pixel-shader-layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let shader_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("hipparchia-pixel-shader-pipeline-layout"),
+                bind_group_layouts: &[&shader_bind_group_layout],
+                push_constant_ranges: &[],
+            });
+
         Renderer {
+            target_format: format,
             pipeline,
             bind_group,
             res_buffer,
             image_pipeline,
             image_bind_group_layout,
+            shader_sampler,
+            shader_bind_group_layout,
+            shader_pipeline_layout,
+            shader_pipelines: HashMap::new(),
+            scratch: None,
         }
     }
 
-    /// Record one frame into `encoder`: clear `view` with `clear`, then draw
-    /// `fills` and `strokes` (both triangle lists) with the shared pipeline.
-    /// `size` is the canvas size in pixels, uploaded as the resolution uniform.
     #[allow(clippy::too_many_arguments)]
-    pub fn render(
+    fn render_geometry_pass(
         &self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         view: &wgpu::TextureView,
-        size: (u32, u32),
-        clear: wgpu::Color,
+        load: wgpu::LoadOp<wgpu::Color>,
         fills: &[Vertex],
         strokes: &[Vertex],
         images: &[crate::image::ResolvedImageDraw],
         image_assets: &[crate::image::Image],
     ) {
-        // upload the canvas size for the vertex shader
-        queue.write_buffer(
-            &self.res_buffer,
-            0,
-            bytemuck::bytes_of(&ResUniform {
-                size: [size.0 as f32, size.1 as f32, 0.0, 0.0],
-            }),
-        );
-
-        // one fresh vertex buffer per frame and command list (MVP: no pooling)
+        // one fresh vertex buffer per batch (MVP: no pooling)
         let fill_buffer = (!fills.is_empty()).then(|| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("hipparchia-fill-verts"),
@@ -351,7 +431,7 @@ impl Renderer {
                 view,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(clear),
+                    load,
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -417,5 +497,273 @@ impl Renderer {
             pass.set_vertex_buffer(0, buf.slice(..));
             pass.draw(0..strokes.len() as u32, 0..1);
         }
+    }
+
+    fn ensure_scratch(&mut self, device: &wgpu::Device, size: (u32, u32)) {
+        let needs_new = self
+            .scratch
+            .as_ref()
+            .map(|s| s.size != size)
+            .unwrap_or(true);
+        if needs_new {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("hipparchia-shader-scratch"),
+                size: wgpu::Extent3d {
+                    width: size.0.max(1),
+                    height: size.1.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.target_format,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.scratch = Some(ScratchTarget {
+                texture,
+                view,
+                size,
+            });
+        }
+    }
+
+    fn ensure_shader_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        key: ShaderCacheKey,
+        wgsl: &str,
+    ) {
+        if self.shader_pipelines.contains_key(&key) {
+            return;
+        }
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("hipparchia-pixel-shader"),
+            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("hipparchia-pixel-shader-pipeline"),
+            layout: Some(&self.shader_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("_hp_vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("_hp_fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: self.target_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        self.shader_pipelines.insert(key, pipeline);
+    }
+
+    /// Record a complete ordered frame (geometry batches and mid-frame
+    /// [`PixelShader`](crate::PixelShader) passes) into `encoder`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_texture: &wgpu::Texture,
+        target_view: &wgpu::TextureView,
+        size: (u32, u32),
+        frame: &FrameCommands,
+        image_assets: &[crate::image::Image],
+    ) {
+        queue.write_buffer(
+            &self.res_buffer,
+            0,
+            bytemuck::bytes_of(&ResUniform {
+                size: [size.0 as f32, size.1 as f32, 0.0, 0.0],
+            }),
+        );
+
+        let mut cleared = false;
+        for step in &frame.steps {
+            match step {
+                RenderStep::Clear(color) => {
+                    self.render_geometry_pass(
+                        device,
+                        encoder,
+                        target_view,
+                        wgpu::LoadOp::Clear(*color),
+                        &[],
+                        &[],
+                        &[],
+                        image_assets,
+                    );
+                    cleared = true;
+                }
+                RenderStep::Geometry {
+                    fills,
+                    strokes,
+                    images,
+                } => {
+                    let load = if !cleared {
+                        cleared = true;
+                        wgpu::LoadOp::Clear(frame.clear)
+                    } else {
+                        wgpu::LoadOp::Load
+                    };
+                    self.render_geometry_pass(
+                        device,
+                        encoder,
+                        target_view,
+                        load,
+                        fills,
+                        strokes,
+                        images,
+                        image_assets,
+                    );
+                }
+                RenderStep::Shader(draw) => {
+                    if !cleared {
+                        self.render_geometry_pass(
+                            device,
+                            encoder,
+                            target_view,
+                            wgpu::LoadOp::Clear(frame.clear),
+                            &[],
+                            &[],
+                            &[],
+                            image_assets,
+                        );
+                        cleared = true;
+                    }
+                    if size.0 == 0 || size.1 == 0 {
+                        continue;
+                    }
+                    self.ensure_scratch(device, size);
+                    self.ensure_shader_pipeline(device, draw.key, &draw.wgsl);
+
+                    let scratch = self.scratch.as_ref().unwrap();
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: target_texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &scratch.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: size.0,
+                            height: size.1,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+
+                    let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("hipparchia-pixel-shader-uniforms"),
+                        contents: &draw.uniform_bytes,
+                        usage: wgpu::BufferUsages::UNIFORM,
+                    });
+                    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("hipparchia-pixel-shader-bind-group"),
+                        layout: &self.shader_bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&scratch.view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::Sampler(&self.shader_sampler),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: uniform_buf.as_entire_binding(),
+                            },
+                        ],
+                    });
+                    let pipeline = &self.shader_pipelines[&draw.key];
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("hipparchia-pixel-shader-pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: target_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        occlusion_query_set: None,
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &bind_group, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+            }
+        }
+
+        if !cleared {
+            self.render_geometry_pass(
+                device,
+                encoder,
+                target_view,
+                wgpu::LoadOp::Clear(frame.clear),
+                &[],
+                &[],
+                &[],
+                image_assets,
+            );
+        }
+    }
+
+    /// Record one frame into `encoder`: clear `view` with `clear`, then draw
+    /// `fills` and `strokes` (both triangle lists) with the shared pipeline.
+    /// `size` is the canvas size in pixels, uploaded as the resolution uniform.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        size: (u32, u32),
+        clear: wgpu::Color,
+        fills: &[Vertex],
+        strokes: &[Vertex],
+        images: &[crate::image::ResolvedImageDraw],
+        image_assets: &[crate::image::Image],
+    ) {
+        // upload the canvas size for the vertex shader
+        queue.write_buffer(
+            &self.res_buffer,
+            0,
+            bytemuck::bytes_of(&ResUniform {
+                size: [size.0 as f32, size.1 as f32, 0.0, 0.0],
+            }),
+        );
+        self.render_geometry_pass(
+            device,
+            encoder,
+            view,
+            wgpu::LoadOp::Clear(clear),
+            fills,
+            strokes,
+            images,
+            image_assets,
+        );
     }
 }

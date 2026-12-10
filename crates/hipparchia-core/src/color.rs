@@ -81,7 +81,14 @@ impl Context {
     /// Set the background/clear gray level (0 = black, 127 = white).
     pub fn background(&mut self, gray: u8) {
         let v = gray_f64(gray);
-        self.clear = wgpu::Color { r: v, g: v, b: v, a: 1.0 };
+        let color = wgpu::Color { r: v, g: v, b: v, a: 1.0 };
+        if self.render_steps.is_empty() {
+            self.clear = color;
+        } else {
+            self.flush_geometry_step();
+            self.render_steps
+                .push(crate::context::PendingRenderStep::Clear(color));
+        }
     }
 
     /// Set the fill gray level (0 = black, 127 = white).

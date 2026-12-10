@@ -109,6 +109,22 @@ export function createHipparchiaImports(core, options) {
             const path = readGuestString(state, pathPtr, pathLen, MAX_GUEST_PATH_LEN);
             core.image_size(path, x, y, w, h);
         },
+        // Time, progress & pixel shaders
+        hp_time: () => core.time(),
+        hp_progress: () => core.progress(),
+        hp_shader_new: (srcPtr, srcLen) => {
+            const src = readGuestString(state, srcPtr, srcLen, MAX_GUEST_STR_LEN);
+            return core.shader_new(src);
+        },
+        hp_shader_uniform: (id, namePtr, nameLen, kind, x, y, z, w) => {
+            const name = readGuestString(state, namePtr, nameLen, MAX_GUEST_PATH_LEN);
+            core.shader_uniform_raw(id >>> 0, name, kind >>> 0, x, y, z, w);
+        },
+        hp_shader_set: (id, namePtr, nameLen, kind, x, y, z, w) => {
+            const name = readGuestString(state, namePtr, nameLen, MAX_GUEST_PATH_LEN);
+            core.shader_set_raw(id >>> 0, name, kind >>> 0, x, y, z, w);
+        },
+        hp_draw_shader: (id) => core.draw_shader_id(id >>> 0),
         // Random seed, sketch name & panic reporting
         hp_random_seed: () => {
             if (fixedSeed !== undefined) {
@@ -316,6 +332,7 @@ export class WebSketchRunner {
             throw new SketchRuntimeError(panicMsg ?? `sketch hp_setup trapped: ${String(err)}`);
         }
         this.core.apply_pending_size();
+        this.core.report_pending_shader_errors();
         this.syncMetadata();
     }
     /** Active rasterization backend: `"webgpu"` or `"cpu"`. */
@@ -447,6 +464,7 @@ export class WebSketchRunner {
                 throw new SketchRuntimeError(panicMsg ?? `export hp_setup trapped: ${String(err)}`);
             }
             exportCore.apply_pending_size();
+            exportCore.report_pending_shader_errors();
             const fps = Math.max(1, Math.round(options.fps ?? exportCore.requested_gif_fps() ?? DEFAULT_GIF_FPS));
             const reqFrames = exportCore.requested_gif_frames();
             const durFrames = exportCore.duration();

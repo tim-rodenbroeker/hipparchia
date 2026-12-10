@@ -6,6 +6,7 @@ description = "Window-free core for Hipparchia: Context API, WebGPU offscreen ra
 
 [dependencies]
 wgpu = "=25.0.2"
+naga = { version = "=25.0.1", default-features = false, features = ["wgsl-in"] }
 bytemuck = { version = "1", features = ["derive"] }
 gif = "0.14.2"
 

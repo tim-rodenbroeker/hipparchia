@@ -166,6 +166,31 @@ mod host {
             h: f32,
         );
 
+        pub(crate) fn hp_time() -> f32;
+        pub(crate) fn hp_progress() -> f32;
+        pub(crate) fn hp_shader_new(src_ptr: *const u8, src_len: u32) -> u32;
+        pub(crate) fn hp_shader_uniform(
+            id: u32,
+            name_ptr: *const u8,
+            name_len: u32,
+            kind: u32,
+            x: f32,
+            y: f32,
+            z: f32,
+            w: f32,
+        );
+        pub(crate) fn hp_shader_set(
+            id: u32,
+            name_ptr: *const u8,
+            name_len: u32,
+            kind: u32,
+            x: f32,
+            y: f32,
+            z: f32,
+            w: f32,
+        );
+        pub(crate) fn hp_draw_shader(id: u32);
+
         pub(crate) fn hp_random_seed() -> u64;
         pub(crate) fn hp_set_sketch_name(ptr: *const u8, len: u32);
         pub(crate) fn hp_panic(ptr: *const u8, len: u32);
@@ -237,6 +262,35 @@ mod host {
         w: f32,
         h: f32,
     ) { unimplemented!("{MSG}") }
+
+    pub(crate) unsafe fn hp_time() -> f32 { unimplemented!("{MSG}") }
+    pub(crate) unsafe fn hp_progress() -> f32 { unimplemented!("{MSG}") }
+    pub(crate) unsafe fn hp_shader_new(src_ptr: *const u8, src_len: u32) -> u32 {
+        unimplemented!("{MSG}")
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn hp_shader_uniform(
+        id: u32,
+        name_ptr: *const u8,
+        name_len: u32,
+        kind: u32,
+        x: f32,
+        y: f32,
+        z: f32,
+        w: f32,
+    ) { unimplemented!("{MSG}") }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn hp_shader_set(
+        id: u32,
+        name_ptr: *const u8,
+        name_len: u32,
+        kind: u32,
+        x: f32,
+        y: f32,
+        z: f32,
+        w: f32,
+    ) { unimplemented!("{MSG}") }
+    pub(crate) unsafe fn hp_draw_shader(id: u32) { unimplemented!("{MSG}") }
 
     pub(crate) unsafe fn hp_random_seed() -> u64 {
         #[cfg(test)]
@@ -312,6 +366,84 @@ pub trait ListExt<T> {
 
     /// Borrow a uniformly chosen random item from the list, or `None` if empty.
     fn random_item(&self) -> Option<&T>;
+}
+
+/// Value of a custom [`PixelShader`] uniform (`f32`, `[f32; 2]`, or `[f32; 4]`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UniformValue {
+    Float(f32),
+    Vec2([f32; 2]),
+    Vec4([f32; 4]),
+}
+
+impl UniformValue {
+    fn to_raw(self) -> (u32, f32, f32, f32, f32) {
+        match self {
+            UniformValue::Float(x) => (0, x, 0.0, 0.0, 0.0),
+            UniformValue::Vec2([x, y]) => (1, x, y, 0.0, 0.0),
+            UniformValue::Vec4([x, y, z, w]) => (2, x, y, z, w),
+        }
+    }
+}
+
+impl From<f32> for UniformValue {
+    fn from(v: f32) -> Self {
+        UniformValue::Float(v)
+    }
+}
+
+impl From<[f32; 2]> for UniformValue {
+    fn from(v: [f32; 2]) -> Self {
+        UniformValue::Vec2(v)
+    }
+}
+
+impl From<[f32; 4]> for UniformValue {
+    fn from(v: [f32; 4]) -> Self {
+        UniformValue::Vec4(v)
+    }
+}
+
+/// Custom WGSL fragment shader that processes the current canvas framebuffer.
+///
+/// Mirrors `hipparchia::PixelShader`; shader validation, compilation, and
+/// uniform storage are handled by the host runtime.
+#[derive(Clone, Debug, Default)]
+pub struct PixelShader {
+    id: u32,
+}
+
+impl PixelShader {
+    /// Compile a new [`PixelShader`] from WGSL source defining
+    /// `fn shade(uv: vec2f, color: vec4f) -> vec4f`.
+    pub fn new(source: impl Into<String>) -> Self {
+        let s = source.into();
+        let id = unsafe { hp_shader_new(s.as_ptr(), s.len() as u32) };
+        Self { id }
+    }
+
+    /// Declare a custom uniform with its initial value (`f32`, `[f32; 2]`, or
+    /// `[f32; 4]`) and return `self` for builder chaining.
+    pub fn uniform(self, name: impl Into<String>, value: impl Into<UniformValue>) -> Self {
+        if self.id != 0 {
+            let n = name.into();
+            let (kind, x, y, z, w) = value.into().to_raw();
+            unsafe {
+                hp_shader_uniform(self.id, n.as_ptr(), n.len() as u32, kind, x, y, z, w);
+            }
+        }
+        self
+    }
+
+    /// Update the value of a previously declared custom uniform.
+    pub fn set(&mut self, name: &str, value: impl Into<UniformValue>) {
+        if self.id != 0 {
+            let (kind, x, y, z, w) = value.into().to_raw();
+            unsafe {
+                hp_shader_set(self.id, name.as_ptr(), name.len() as u32, kind, x, y, z, w);
+            }
+        }
+    }
 }
 
 impl<T> ListExt<T> for Vec<T> {
@@ -580,6 +712,24 @@ pub fn save_gif_to(path: &str, fps: u16, frames: u64, mode: GifMode) -> std::io:
     }
 }
 
+/// Elapsed sketch time in seconds (same value passed to pixel shaders as `u.time`).
+pub fn time() -> f32 {
+    unsafe { hp_time() }
+}
+
+/// Normalized loop progress in `[0.0, 1.0)` over the frames set with [`dur`],
+/// or `0.0` when no duration is set (same value passed to pixel shaders as `u.progress`).
+pub fn progress() -> f32 {
+    unsafe { hp_progress() }
+}
+
+/// Apply `shader` to everything drawn so far in the current frame.
+pub fn draw_shader(shader: &PixelShader) {
+    if shader.id != 0 {
+        unsafe { hp_draw_shader(shader.id) };
+    }
+}
+
 /// Whether a GIF recording is currently active.
 pub fn is_recording_gif() -> bool {
     unsafe { hp_is_recording_gif() != 0 }
@@ -628,14 +778,14 @@ macro_rules! sketch {
 /// Convenience import for sketches: `use hipparchia::prelude::*;`
 pub mod prelude {
     pub use crate::{
-        background, circle, cos, dither, dur, ellipse, ellipse_mode, exit, fill, frame_count,
-        height, highlight, image, image_size, is_recording_gif, line, list, log, map,
-        mouse_pressed, mouse_x, mouse_y, no_fill, no_stroke, pop, push, random, random_max,
-        random_range, random_unit, rect, rect_mode, rotate, save_gif, save_gif_to, scale,
-        scale_uniform, sin, size, sketch, square, stroke, stroke_cap, stroke_weight, tan,
-        translate, update_and_draw, width, zoom, DitherAlgorithm, EllipseMode, GifMode,
-        HighlightColor, List, ListExt, RectMode, Sketch, StrokeCap, Thing, ThingListExt,
-        GRAY_LEVELS, MAX_SIZE,
+        background, circle, cos, dither, draw_shader, dur, ellipse, ellipse_mode, exit, fill,
+        frame_count, height, highlight, image, image_size, is_recording_gif, line, list, log, map,
+        mouse_pressed, mouse_x, mouse_y, no_fill, no_stroke, pop, progress, push, random,
+        random_max, random_range, random_unit, rect, rect_mode, rotate, save_gif, save_gif_to,
+        scale, scale_uniform, sin, size, sketch, square, stroke, stroke_cap, stroke_weight, tan,
+        time, translate, update_and_draw, width, zoom, DitherAlgorithm, EllipseMode, GifMode,
+        HighlightColor, List, ListExt, PixelShader, RectMode, Sketch, StrokeCap, Thing,
+        ThingListExt, UniformValue, GRAY_LEVELS, MAX_SIZE,
     };
 }
 

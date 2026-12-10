@@ -4,6 +4,7 @@
 //! at the unscaled canvas size.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use hipparchia_core::renderer::{install_error_handler, Offscreen, Renderer};
 use hipparchia_core::{dither, sketch_name, with_context, Context, GifMode, Sketch, MAX_SIZE};
@@ -41,6 +42,7 @@ pub fn run_window<S: Sketch + 'static>(mut sketch: S) {
         scene: None,
         blit: None,
         offscreen: None,
+        start_time: Instant::now(),
     };
     event_loop.run_app(&mut app).expect("event loop error");
 }
@@ -58,6 +60,7 @@ struct App<S: Sketch> {
     /// blit pipeline, scaling the offscreen target onto the window surface
     blit: Option<Blit>,
     offscreen: Option<Offscreen>,
+    start_time: Instant,
 }
 
 impl<S: Sketch> App<S> {
@@ -137,7 +140,7 @@ impl<S: Sketch> App<S> {
             &self.device,
             &self.queue,
             &self.config,
-            &self.scene,
+            self.scene.as_mut(),
             &self.blit,
             &self.offscreen,
         ) else {
@@ -147,10 +150,13 @@ impl<S: Sketch> App<S> {
         // one frame: count up, stop if dur() length is reached, let the sketch
         // record geometry
         self.h.frame_count += 1;
+        if !self.h.is_recording_gif() {
+            self.h.set_time(self.start_time.elapsed().as_secs_f32());
+        }
         self.h.check_duration();
         let sketch = &mut self.sketch;
         with_context(&mut self.h, || sketch.draw());
-        let (clear, fills, strokes, image_draws) = self.h.take_commands();
+        let frame_cmds = self.h.take_frame_commands();
         let (cw, ch) = self.h.canvas();
         // record this frame if a recording is active and its mode allows it:
         // EveryFrame records always, OnKey only after an "s" key press
@@ -179,16 +185,14 @@ impl<S: Sketch> App<S> {
         });
         // 1) scene at canvas size into the offscreen target (this is what the
         //    GIF records — unaffected by zoom)
-        scene.render(
+        scene.render_frame(
             device,
             queue,
             &mut encoder,
+            &offscreen.texture,
             &offscreen.view,
             (cw, ch),
-            clear,
-            &fills,
-            &strokes,
-            &image_draws,
+            &frame_cmds,
             self.h.images(),
         );
 

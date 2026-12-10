@@ -84,6 +84,7 @@ export class HipparchiaCore {
     static create(width: number, height: number, prefer_webgpu: boolean): Promise<HipparchiaCore>;
     dither(algorithm: DitherAlgorithm, colors: number): void;
     dither_raw(algorithm: number, colors: number): void;
+    draw_shader_id(id: number): void;
     dur(frames: bigint): void;
     duration(): bigint | undefined;
     ellipse(x: number, y: number, w: number, h: number): void;
@@ -118,6 +119,7 @@ export class HipparchiaCore {
     no_stroke(): void;
     pop(): void;
     println(msg: string): void;
+    progress(): number;
     push(): void;
     rect(x: number, y: number, w: number, h: number): void;
     rect_mode(mode: RectMode): void;
@@ -139,6 +141,7 @@ export class HipparchiaCore {
      * whether WebGPU was initialized).
      */
     render_frame_cpu(): Uint8Array;
+    report_pending_shader_errors(): void;
     requested_gif_fps(): number | undefined;
     requested_gif_frames(): bigint | undefined;
     requested_gif_mode(): GifMode | undefined;
@@ -154,6 +157,9 @@ export class HipparchiaCore {
     scale_uniform(s: number): void;
     set_mouse(x: number, y: number, pressed: boolean): void;
     set_sketch_name(name: string): void;
+    shader_new(source: string): number;
+    shader_set_raw(id: number, name: string, kind: number, x: number, y: number, z: number, w: number): void;
+    shader_uniform_raw(id: number, name: string, kind: number, x: number, y: number, z: number, w: number): void;
     should_exit(): boolean;
     size(w: number, h: number): void;
     square(x: number, y: number, extent: number): void;
@@ -162,6 +168,7 @@ export class HipparchiaCore {
     stroke_cap_raw(cap: number): void;
     stroke_weight(w: number): void;
     take_logs(): string[];
+    time(): number;
     translate(x: number, y: number): void;
     width(): number;
     zoom(factor: number): void;
@@ -228,20 +235,21 @@ export interface InitOutput {
     readonly __wbg_gifrecorder_free: (a: number, b: number) => void;
     readonly __wbg_hipparchiacore_free: (a: number, b: number) => void;
     readonly cos_deg: (a: number) => number;
-    readonly gifrecorder_add_frame: (a: number, b: number, c: number) => [number, number];
-    readonly gifrecorder_finish: (a: number) => [number, number, number, number];
-    readonly gifrecorder_new: (a: number, b: number, c: number) => [number, number, number];
+    readonly gifrecorder_add_frame: (a: number, b: number, c: number, d: number) => void;
+    readonly gifrecorder_finish: (a: number, b: number) => void;
+    readonly gifrecorder_new: (a: number, b: number, c: number, d: number) => void;
     readonly gray_levels: () => number;
     readonly hipparchiacore_apply_pending_size: (a: number) => void;
-    readonly hipparchiacore_backend_name: (a: number) => [number, number];
+    readonly hipparchiacore_backend_name: (a: number, b: number) => void;
     readonly hipparchiacore_background: (a: number, b: number) => void;
     readonly hipparchiacore_begin_frame: (a: number) => void;
     readonly hipparchiacore_circle: (a: number, b: number, c: number, d: number) => void;
     readonly hipparchiacore_create: (a: number, b: number, c: number) => any;
     readonly hipparchiacore_dither: (a: number, b: number, c: number) => void;
     readonly hipparchiacore_dither_raw: (a: number, b: number, c: number) => void;
+    readonly hipparchiacore_draw_shader_id: (a: number, b: number) => void;
     readonly hipparchiacore_dur: (a: number, b: bigint) => void;
-    readonly hipparchiacore_duration: (a: number) => [number, bigint];
+    readonly hipparchiacore_duration: (a: number, b: number) => void;
     readonly hipparchiacore_ellipse: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly hipparchiacore_ellipse_mode: (a: number, b: number) => void;
     readonly hipparchiacore_ellipse_mode_raw: (a: number, b: number) => void;
@@ -255,7 +263,7 @@ export interface InitOutput {
     readonly hipparchiacore_image_size: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
     readonly hipparchiacore_is_recording_gif: (a: number) => number;
     readonly hipparchiacore_is_webgpu: (a: number) => number;
-    readonly hipparchiacore_last_frame_rgba: (a: number) => [number, number];
+    readonly hipparchiacore_last_frame_rgba: (a: number, b: number) => void;
     readonly hipparchiacore_line: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly hipparchiacore_mouse_pressed: (a: number) => number;
     readonly hipparchiacore_mouse_x: (a: number) => number;
@@ -265,15 +273,17 @@ export interface InitOutput {
     readonly hipparchiacore_no_stroke: (a: number) => void;
     readonly hipparchiacore_pop: (a: number) => void;
     readonly hipparchiacore_println: (a: number, b: number, c: number) => void;
+    readonly hipparchiacore_progress: (a: number) => number;
     readonly hipparchiacore_push: (a: number) => void;
     readonly hipparchiacore_rect: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly hipparchiacore_rect_mode: (a: number, b: number) => void;
     readonly hipparchiacore_rect_mode_raw: (a: number, b: number) => void;
-    readonly hipparchiacore_register_image: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly hipparchiacore_register_image: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
     readonly hipparchiacore_render_frame: (a: number) => any;
-    readonly hipparchiacore_render_frame_cpu: (a: number) => [number, number];
+    readonly hipparchiacore_render_frame_cpu: (a: number, b: number) => void;
+    readonly hipparchiacore_report_pending_shader_errors: (a: number) => void;
     readonly hipparchiacore_requested_gif_fps: (a: number) => number;
-    readonly hipparchiacore_requested_gif_frames: (a: number) => [number, bigint];
+    readonly hipparchiacore_requested_gif_frames: (a: number, b: number) => void;
     readonly hipparchiacore_requested_gif_mode: (a: number) => number;
     readonly hipparchiacore_reset: (a: number, b: number, c: number) => void;
     readonly hipparchiacore_rotate: (a: number, b: number) => void;
@@ -284,6 +294,9 @@ export interface InitOutput {
     readonly hipparchiacore_scale_uniform: (a: number, b: number) => void;
     readonly hipparchiacore_set_mouse: (a: number, b: number, c: number, d: number) => void;
     readonly hipparchiacore_set_sketch_name: (a: number, b: number, c: number) => void;
+    readonly hipparchiacore_shader_new: (a: number, b: number, c: number) => number;
+    readonly hipparchiacore_shader_set_raw: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => void;
+    readonly hipparchiacore_shader_uniform_raw: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => void;
     readonly hipparchiacore_should_exit: (a: number) => number;
     readonly hipparchiacore_size: (a: number, b: number, c: number) => void;
     readonly hipparchiacore_square: (a: number, b: number, c: number, d: number) => void;
@@ -291,7 +304,8 @@ export interface InitOutput {
     readonly hipparchiacore_stroke_cap: (a: number, b: number) => void;
     readonly hipparchiacore_stroke_cap_raw: (a: number, b: number) => void;
     readonly hipparchiacore_stroke_weight: (a: number, b: number) => void;
-    readonly hipparchiacore_take_logs: (a: number) => [number, number];
+    readonly hipparchiacore_take_logs: (a: number, b: number) => void;
+    readonly hipparchiacore_time: (a: number) => number;
     readonly hipparchiacore_translate: (a: number, b: number, c: number) => void;
     readonly hipparchiacore_width: (a: number) => number;
     readonly hipparchiacore_zoom: (a: number, b: number) => void;
@@ -301,19 +315,20 @@ export interface InitOutput {
     readonly next_random_seed: () => bigint;
     readonly sin_deg: (a: number) => number;
     readonly tan_deg: (a: number) => number;
-    readonly wasm_bindgen__convert__closures_____invoke__h0686e7ec85ff1c3c: (a: number, b: number, c: any, d: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__h8e13918b2326bf59: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen__convert__closures_____invoke__hb2b971908ab647c9: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__hb2b971908ab647c9_77: (a: number, b: number, c: any) => void;
-    readonly __wbindgen_malloc: (a: number, b: number) => number;
-    readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
-    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
-    readonly __wbindgen_exn_store: (a: number) => void;
-    readonly __externref_table_alloc: () => number;
+    readonly __wasm_bindgen_func_elem_4376: (a: number, b: number, c: any, d: any) => void;
+    readonly __wasm_bindgen_func_elem_4398: (a: number, b: number, c: number, d: any) => void;
+    readonly __wasm_bindgen_func_elem_3086: (a: number, b: number, c: any) => void;
+    readonly __wasm_bindgen_func_elem_3086_84: (a: number, b: number, c: any) => void;
+    readonly __wbindgen_export: (a: number, b: number) => number;
+    readonly __wbindgen_export2: (a: number, b: number, c: number, d: number) => number;
+    readonly __wbindgen_export3: (a: number, b: number, c: number) => void;
+    readonly __wbindgen_export4: (a: number) => void;
+    readonly __wbindgen_export5: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
-    readonly __wbindgen_destroy_closure: (a: number, b: number) => void;
-    readonly __externref_table_dealloc: (a: number) => void;
-    readonly __externref_drop_slice: (a: number, b: number) => void;
+    readonly __wbindgen_export6: (a: number, b: number) => void;
+    readonly __wbindgen_add_to_stack_pointer: (a: number) => number;
+    readonly __wbindgen_export7: (a: number) => void;
+    readonly __wbindgen_export8: (a: number, b: number) => void;
     readonly __wbindgen_start: () => void;
 }
 

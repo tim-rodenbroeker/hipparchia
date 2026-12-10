@@ -223,6 +223,41 @@ export function createHipparchiaImports(
       core.image_size(path, x, y, w, h);
     },
 
+    // Time, progress & pixel shaders
+    hp_time: (): number => core.time(),
+    hp_progress: (): number => core.progress(),
+    hp_shader_new: (srcPtr: number, srcLen: number): number => {
+      const src = readGuestString(state, srcPtr, srcLen, MAX_GUEST_STR_LEN);
+      return core.shader_new(src);
+    },
+    hp_shader_uniform: (
+      id: number,
+      namePtr: number,
+      nameLen: number,
+      kind: number,
+      x: number,
+      y: number,
+      z: number,
+      w: number,
+    ): void => {
+      const name = readGuestString(state, namePtr, nameLen, MAX_GUEST_PATH_LEN);
+      core.shader_uniform_raw(id >>> 0, name, kind >>> 0, x, y, z, w);
+    },
+    hp_shader_set: (
+      id: number,
+      namePtr: number,
+      nameLen: number,
+      kind: number,
+      x: number,
+      y: number,
+      z: number,
+      w: number,
+    ): void => {
+      const name = readGuestString(state, namePtr, nameLen, MAX_GUEST_PATH_LEN);
+      core.shader_set_raw(id >>> 0, name, kind >>> 0, x, y, z, w);
+    },
+    hp_draw_shader: (id: number): void => core.draw_shader_id(id >>> 0),
+
     // Random seed, sketch name & panic reporting
     hp_random_seed: (): bigint => {
       if (fixedSeed !== undefined) {
@@ -485,6 +520,7 @@ export class WebSketchRunner {
       );
     }
     this.core.apply_pending_size();
+    this.core.report_pending_shader_errors();
     this.syncMetadata();
   }
 
@@ -650,6 +686,7 @@ export class WebSketchRunner {
         );
       }
       exportCore.apply_pending_size();
+      exportCore.report_pending_shader_errors();
 
       const fps = Math.max(
         1,

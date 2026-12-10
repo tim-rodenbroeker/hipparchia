@@ -15,15 +15,16 @@ mod math;
 mod modes;
 mod random;
 pub mod renderer;
+pub mod shader;
 mod shapes;
 mod transform;
 
 pub use api::{
-    background, circle, dither, dur, ellipse, ellipse_mode, exit, fill, frame_count, height,
-    highlight, image, image_size, is_recording_gif, line, log, mouse_pressed, mouse_x, mouse_y,
-    no_fill, no_stroke, pop, push, rect, rect_mode, rotate, save_gif, save_gif_to, scale,
-    scale_uniform, size, square, stroke, stroke_cap, stroke_weight, translate, width, with_context,
-    zoom,
+    background, circle, dither, draw_shader, dur, ellipse, ellipse_mode, exit, fill, frame_count,
+    height, highlight, image, image_size, is_recording_gif, line, log, mouse_pressed, mouse_x,
+    mouse_y, no_fill, no_stroke, pop, progress, push, rect, rect_mode, rotate, save_gif,
+    save_gif_to, scale, scale_uniform, size, square, stroke, stroke_cap, stroke_weight, time,
+    translate, width, with_context, zoom,
 };
 pub use color::{HighlightColor, StrokeCap};
 pub use context::Context;
@@ -33,14 +34,16 @@ pub use list::{update_and_draw, List, ListExt, Thing, ThingListExt};
 pub use math::{cos, map, sin, tan};
 pub use modes::{EllipseMode, RectMode};
 pub use random::{next_seed, random, random_max, random_range, random_unit, seed_random};
+pub use shader::{PixelShader, ShaderError, UniformValue};
 
 /// Convenience import for sketches: `use hipparchia_core::prelude::*;`
 pub mod prelude {
     pub use crate::api::{
-        background, circle, dither, dur, ellipse, ellipse_mode, exit, fill, frame_count, height,
-        highlight, image, image_size, is_recording_gif, line, log, mouse_pressed, mouse_x, mouse_y,
-        no_fill, no_stroke, pop, push, rect, rect_mode, rotate, save_gif, save_gif_to, scale,
-        scale_uniform, size, square, stroke, stroke_cap, stroke_weight, translate, width, zoom,
+        background, circle, dither, draw_shader, dur, ellipse, ellipse_mode, exit, fill,
+        frame_count, height, highlight, image, image_size, is_recording_gif, line, log,
+        mouse_pressed, mouse_x, mouse_y, no_fill, no_stroke, pop, progress, push, rect, rect_mode,
+        rotate, save_gif, save_gif_to, scale, scale_uniform, size, square, stroke, stroke_cap,
+        stroke_weight, time, translate, width, zoom,
     };
     pub use crate::color::{HighlightColor, StrokeCap};
     pub use crate::dither::DitherAlgorithm;
@@ -50,6 +53,7 @@ pub mod prelude {
     pub use crate::math::{cos, map, sin, tan};
     pub use crate::modes::{EllipseMode, RectMode};
     pub use crate::random::{random, random_max, random_range, random_unit};
+    pub use crate::shader::{PixelShader, UniformValue};
     pub use crate::{Sketch, GRAY_LEVELS, MAX_SIZE};
 }
 
@@ -109,7 +113,7 @@ pub fn run_headless<S: Sketch + 'static>(
     // rendering/export always happens at the canvas size (max MAX_SIZE),
     // never at the zoomed view size
     let (cw, ch) = h.canvas();
-    let renderer = renderer::Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    let mut renderer = renderer::Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
     loop {
         // one frame: count up, stop if dur() length is reached, let the sketch
         // record geometry, render offscreen, encode into the GIF; stop when
@@ -117,16 +121,13 @@ pub fn run_headless<S: Sketch + 'static>(
         h.frame_count += 1;
         h.check_duration();
         with_context(&mut h, || sketch.draw());
-        let (clear, fills, strokes, image_draws) = h.take_commands();
-        let mut rgba = renderer::render_to_rgba(
+        let frame = h.take_frame_commands();
+        let mut rgba = renderer::render_frame_to_rgba(
             &device,
             &queue,
-            &renderer,
+            &mut renderer,
             (cw, ch),
-            clear,
-            &fills,
-            &strokes,
-            &image_draws,
+            &frame,
             h.images(),
         )?;
         // post-process dithering (if enabled) before the frame is recorded

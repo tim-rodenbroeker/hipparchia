@@ -43,13 +43,14 @@ mod app;
 mod blit;
 
 pub use hipparchia_core::{
-    background, circle, cos, dither, dur, ellipse, ellipse_mode, exit, fill, frame_count, height,
-    highlight, image, image_size, is_recording_gif, line, list, log, map, mouse_pressed, mouse_x,
-    mouse_y, no_fill, no_stroke, pop, push, random, random_max, random_range, random_unit, rect,
-    rect_mode, rotate, run_headless, save_gif, save_gif_to, scale, scale_uniform, sin, size,
-    square, stroke, stroke_cap, stroke_weight, tan, translate, update_and_draw, width, zoom,
-    DitherAlgorithm, EllipseMode, GifMode, HighlightColor, List, ListExt, RectMode, Sketch,
-    StrokeCap, Thing, ThingListExt, GRAY_LEVELS, MAX_SIZE,
+    background, circle, cos, dither, draw_shader, dur, ellipse, ellipse_mode, exit, fill,
+    frame_count, height, highlight, image, image_size, is_recording_gif, line, list, log, map,
+    mouse_pressed, mouse_x, mouse_y, no_fill, no_stroke, pop, progress, push, random, random_max,
+    random_range, random_unit, rect, rect_mode, rotate, run_headless, save_gif, save_gif_to, scale,
+    scale_uniform, sin, size, square, stroke, stroke_cap, stroke_weight, tan, time, translate,
+    update_and_draw, width, zoom, DitherAlgorithm, EllipseMode, GifMode, HighlightColor, List,
+    ListExt, PixelShader, RectMode, ShaderError, Sketch, StrokeCap, Thing, ThingListExt,
+    UniformValue, GRAY_LEVELS, MAX_SIZE,
 };
 
 /// Generate `fn main()` for a Hipparchia sketch.
