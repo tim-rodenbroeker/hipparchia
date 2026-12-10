@@ -6,23 +6,24 @@
 //! Run: cargo run --example scenes -> scenes-1.gif (128x128, 360 frames @ 15 fps)
 use hipparchia::prelude::*;
 
+#[derive(Default)]
 struct Scenes {
     scene: u8,
     diameter: f32,
 }
 
 impl Sketch for Scenes {
-    fn setup(&mut self, h: &mut Context) {
-        h.size(128, 128); // was size(900, 900)
-        h.rect_mode(RectMode::Center); // rectMode(CENTER)
-        h.dur(360); // 4 scenes x 90 frames
-        h.save_gif(15, 360, GifMode::EveryFrame);
+    fn setup(&mut self) {
+        size(128, 128); // was size(900, 900)
+        rect_mode(RectMode::Center); // rectMode(CENTER)
+        dur(360); // 4 scenes x 90 frames
+        save_gif(15, 360, GifMode::EveryFrame);
         self.scene = 1;
         self.diameter = 0.0;
     }
-    fn draw(&mut self, h: &mut Context) {
-        h.no_stroke();
-        if h.frame_count % 90 == 0 {
+    fn draw(&mut self) {
+        no_stroke();
+        if frame_count().is_multiple_of(90) {
             self.scene = if self.scene < 4 { self.scene + 1 } else { 1 };
         }
         let bar_w = 100.0 * 128.0 / 900.0; // 14.2
@@ -30,48 +31,48 @@ impl Sketch for Scenes {
         match self.scene {
             1 => {
                 self.diameter += 8.0 * 128.0 / 900.0; // 1.1
-                h.background(0);
-                h.fill(120);
-                h.circle(h.width as f32 / 2.0, h.height as f32 / 2.0, self.diameter);
+                background(0);
+                fill(120);
+                circle(width() as f32 / 2.0, height() as f32 / 2.0, self.diameter);
             }
             2 => {
-                h.background(120);
-                h.fill(0);
-                h.push();
-                h.translate(h.width as f32 / 2.0, h.height as f32 / 2.0);
-                h.rotate((h.frame_count as f32).to_radians()); // rotate(radians(frameCount))
-                h.rect(0.0, 0.0, bar_w, bar_h);
-                h.pop();
+                background(120);
+                fill(0);
+                push();
+                translate(width() as f32 / 2.0, height() as f32 / 2.0);
+                rotate((frame_count() as f32).to_radians()); // rotate(radians(frameCount))
+                rect(0.0, 0.0, bar_w, bar_h);
+                pop();
             }
             3 => {
-                h.background(0);
-                h.no_fill();
-                h.stroke(120);
-                h.stroke_weight(15.0 * 128.0 / 900.0); // 2.1
-                h.push();
-                h.translate(h.width as f32 / 2.0, h.height as f32 / 2.0);
+                background(0);
+                no_fill();
+                stroke(120);
+                stroke_weight(15.0 * 128.0 / 900.0); // 2.1
+                push();
+                translate(width() as f32 / 2.0, height() as f32 / 2.0);
                 for i in 0..3 {
-                    h.rotate((h.frame_count as f32 + (i * i) as f32).to_radians());
-                    h.rect(0.0, 0.0, bar_w, bar_h);
+                    rotate((frame_count() as f32 + (i * i) as f32).to_radians());
+                    rect(0.0, 0.0, bar_w, bar_h);
                 }
-                h.pop();
+                pop();
             }
             _ => {
                 self.diameter -= 8.0 * 128.0 / 900.0;
-                h.background(120);
-                h.fill(0);
-                h.push();
-                h.translate(h.width as f32 / 2.0, h.height as f32 / 2.0);
-                h.rotate((h.frame_count as f32).to_radians());
-                h.rect(0.0, 0.0, self.diameter, self.diameter);
-                h.pop();
+                background(120);
+                fill(0);
+                push();
+                translate(width() as f32 / 2.0, height() as f32 / 2.0);
+                rotate((frame_count() as f32).to_radians());
+                rect(0.0, 0.0, self.diameter, self.diameter);
+                pop();
             }
         }
         // rec(30, 360) was undefined in the original — marker rect, scaled
-        h.no_stroke();
-        h.fill(0);
-        h.rect(30.0 * 128.0 / 900.0, 360.0 * 128.0 / 900.0, 6.0, 6.0);
+        no_stroke();
+        fill(0);
+        rect(30.0 * 128.0 / 900.0, 360.0 * 128.0 / 900.0, 6.0, 6.0);
     }
 }
 
-fn main() { hipparchia::run(Scenes { scene: 1, diameter: 0.0 }); }
+sketch!(Scenes);

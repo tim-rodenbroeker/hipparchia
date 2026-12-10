@@ -15,40 +15,39 @@
 
 use hipparchia::prelude::*;
 
+#[derive(Default)]
 struct CircularDistribution;
 
 impl Sketch for CircularDistribution {
-    fn setup(&mut self, h: &mut Context) {
-        h.size(900, 900); // canvas/GIF clamped to 128x128
-        h.zoom(900.0 / MAX_SIZE as f32); // window: 900x900 preview
-        h.dur(60); // stop after 60 frames
-        h.save_gif(15, 60, GifMode::EveryFrame); // -> circular_distribution-1.gif
+    fn setup(&mut self) {
+        size(900, 900); // canvas/GIF clamped to 128x128
+        zoom(900.0 / MAX_SIZE as f32); // window: 900x900 preview
+        dur(60); // stop after 60 frames
+        save_gif(15, 60, GifMode::EveryFrame); // -> circular_distribution-1.gif
     }
 
-    fn draw(&mut self, h: &mut Context) {
+    fn draw(&mut self) {
         let s = MAX_SIZE as f32 / 900.0; // 900px original -> 128px canvas
 
-        h.background(0); // black
+        background(0); // black
 
         let amount = 24.0;
         let step = 360.0 / amount;
 
-        h.push();
-        h.translate(h.width as f32 / 2.0, h.height as f32 / 2.0);
-        h.no_stroke();
+        push();
+        translate(width() as f32 / 2.0, height() as f32 / 2.0);
+        no_stroke();
 
         for i in 0..24 {
-            h.fill(120); // #f1f1f1 as gray level
-            h.push();
+            fill(120); // #f1f1f1 as gray level
+            push();
             // radians(i * step), plus frame_count for the animation
-            h.rotate((i as f32 * step + h.frame_count as f32).to_radians());
-            h.ellipse(0.0, 300.0 * s, 70.0 * s, 70.0 * s);
-            h.pop();
+            rotate((i as f32 * step + frame_count() as f32).to_radians());
+            ellipse(0.0, 300.0 * s, 70.0 * s, 70.0 * s);
+            pop();
         }
-        h.pop();
+        pop();
     }
 }
 
-fn main() {
-    hipparchia::run(CircularDistribution);
-}
+sketch!(CircularDistribution);

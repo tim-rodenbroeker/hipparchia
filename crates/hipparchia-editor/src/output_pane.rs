@@ -79,6 +79,7 @@ pub enum OutputTab {
 pub enum OutputAction {
     FocusOutput,
     JumpTo(usize, usize),
+    AppendSketchMacro(String),
 }
 
 /// State owned by the Output pane.
@@ -105,6 +106,7 @@ pub fn show_output_pane(
     ui: &mut egui::Ui,
     state: &mut OutputPaneState,
     diagnostics: &[CompilerDiagnostic],
+    missing_main_fix: Option<&str>,
     compiler_output: &str,
     runtime_error: Option<&str>,
     gif_export_error: Option<&str>,
@@ -261,21 +263,51 @@ pub fn show_output_pane(
                                         .inner_margin(Margin::symmetric(4, 1))
                                         .show(ui, |ui| {
                                             ui.set_min_width(ui.available_width());
-                                            let resp = ui
-                                                .add(
-                                                    egui::Label::new(
-                                                        RichText::new(row_text).color(fg),
+                                            ui.horizontal(|ui| {
+                                                let resp = ui
+                                                    .add(
+                                                        egui::Label::new(
+                                                            RichText::new(row_text).color(fg),
+                                                        )
+                                                        .sense(Sense::click()),
                                                     )
-                                                    .sense(Sense::click()),
-                                                )
-                                                .on_hover_text("Click or press Enter to jump to line");
-                                            if resp.clicked() {
-                                                state.selected_idx = idx;
-                                                action = Some(OutputAction::JumpTo(
-                                                    diag.line_start,
-                                                    diag.column_start,
-                                                ));
-                                            }
+                                                    .on_hover_text(
+                                                        "Click or press Enter to jump to line",
+                                                    );
+                                                if resp.clicked() {
+                                                    state.selected_idx = idx;
+                                                    action = Some(OutputAction::JumpTo(
+                                                        diag.line_start,
+                                                        diag.column_start,
+                                                    ));
+                                                }
+
+                                                if diag.code.as_deref() == Some("E0601") {
+                                                    if let Some(snippet) = missing_main_fix {
+                                                        let btn = egui::Button::new(
+                                                            RichText::new(format!(
+                                                                "[ADD {snippet}]"
+                                                            ))
+                                                            .color(fg)
+                                                            .strong(),
+                                                        )
+                                                        .frame(false);
+                                                        if ui
+                                                            .add(btn)
+                                                            .on_hover_text(format!(
+                                                                "Append `{snippet}` to this file"
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            action = Some(
+                                                                OutputAction::AppendSketchMacro(
+                                                                    snippet.to_string(),
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            });
                                         });
                                 }
                             });
@@ -294,7 +326,7 @@ pub fn show_output_pane(
                                     full.push_str(&format!("[GIF EXPORT ERROR]\n{err}\n\n"));
                                 }
                                 if !sketch_logs.is_empty() {
-                                    full.push_str("[SKETCH PRINTLN]\n");
+                                    full.push_str("[SKETCH LOG]\n");
                                     for line in sketch_logs {
                                         full.push_str(line);
                                         full.push('\n');

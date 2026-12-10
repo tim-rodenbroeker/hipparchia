@@ -263,7 +263,7 @@ mod tests {
         );
         for tpl in BUNDLED_TEMPLATES {
             assert!(tpl.source.contains("use hipparchia::prelude::*;"));
-            assert!(tpl.source.contains("hipparchia::run("));
+            assert!(tpl.source.contains("sketch!("));
         }
     }
 

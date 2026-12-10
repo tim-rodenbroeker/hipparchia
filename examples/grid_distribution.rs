@@ -14,33 +14,34 @@
 
 use hipparchia::prelude::*;
 
+#[derive(Default)]
 struct GridDistribution;
 
 impl Sketch for GridDistribution {
-    fn setup(&mut self, h: &mut Context) {
-        h.size(900, 900); // canvas/GIF clamped to 128x128
-        h.zoom(900.0 / MAX_SIZE as f32); // window: 900x900 preview
-        h.dur(60); // stop after 60 frames
-        h.save_gif(15, 60, GifMode::EveryFrame); // -> grid_distribution-1.gif
+    fn setup(&mut self) {
+        size(900, 900); // canvas/GIF clamped to 128x128
+        zoom(900.0 / MAX_SIZE as f32); // window: 900x900 preview
+        dur(60); // stop after 60 frames
+        save_gif(15, 60, GifMode::EveryFrame); // -> grid_distribution-1.gif
     }
 
-    fn draw(&mut self, h: &mut Context) {
-        h.background(0); // black
-        h.no_stroke();
-        h.fill(120); // #f1f1f1 as gray level
+    fn draw(&mut self) {
+        background(0); // black
+        no_stroke();
+        fill(120); // #f1f1f1 as gray level
 
         // float tilesX = mouseX/10 -> animated via frame_count
-        let tiles_x = 3.0 + ((h.frame_count / 6) % 10) as f32;
+        let tiles_x = 3.0 + ((frame_count() / 6) % 10) as f32;
         let tiles_y = tiles_x;
 
-        let tile_w = h.width as f32 / tiles_x;
-        let tile_h = h.height as f32 / tiles_y;
+        let tile_w = width() as f32 / tiles_x;
+        let tile_h = height() as f32 / tiles_y;
 
-        h.push();
-        h.translate(tile_w / 2.0, tile_h / 2.0);
+        push();
+        translate(tile_w / 2.0, tile_h / 2.0);
         for x in 0..tiles_x as i32 {
             for y in 0..tiles_y as i32 {
-                h.ellipse(
+                ellipse(
                     x as f32 * tile_w,
                     y as f32 * tile_h,
                     tile_w * 0.9,
@@ -48,10 +49,8 @@ impl Sketch for GridDistribution {
                 );
             }
         }
-        h.pop();
+        pop();
     }
 }
 
-fn main() {
-    hipparchia::run(GridDistribution);
-}
+sketch!(GridDistribution);

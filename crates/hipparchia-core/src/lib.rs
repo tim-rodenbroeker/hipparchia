@@ -50,7 +50,7 @@ pub mod prelude {
     pub use crate::math::{cos, map, sin, tan};
     pub use crate::modes::{EllipseMode, RectMode};
     pub use crate::random::{random, random_max, random_range, random_unit};
-    pub use crate::{Context, Sketch, GRAY_LEVELS, MAX_SIZE};
+    pub use crate::{Sketch, GRAY_LEVELS, MAX_SIZE};
 }
 
 /// Derive a snake_case sketch name from the type name — for examples this is
@@ -77,8 +77,8 @@ pub const GRAY_LEVELS: u8 = 128;
 
 /// A creative coding sketch: `setup` runs once, `draw` runs once per frame.
 pub trait Sketch {
-    fn setup(&mut self, _ctx: &mut Context) {}
-    fn draw(&mut self, _ctx: &mut Context) {}
+    fn setup(&mut self) {}
+    fn draw(&mut self) {}
 }
 
 /// Run the sketch **headless** (no window) and record it as an animated GIF —
@@ -97,7 +97,7 @@ pub fn run_headless<S: Sketch + 'static>(
     let mut h = Context::new(MAX_SIZE, MAX_SIZE);
     h.set_sketch_name(sketch_name::<S>());
     h.set_gpu(device.clone(), queue.clone());
-    sketch.setup(&mut h);
+    with_context(&mut h, || sketch.setup());
     // apply a size requested in setup (already clamped by `size()`)
     h.apply_pending_size();
     // if the sketch did not start a recording in setup, use the defaults
@@ -116,7 +116,7 @@ pub fn run_headless<S: Sketch + 'static>(
         // the recording is finished
         h.frame_count += 1;
         h.check_duration();
-        sketch.draw(&mut h);
+        with_context(&mut h, || sketch.draw());
         let (clear, fills, strokes, image_draws) = h.take_commands();
         let mut rgba = renderer::render_to_rgba(
             &device,
@@ -158,14 +158,14 @@ mod tests {
     struct TinySketch;
 
     impl Sketch for TinySketch {
-        fn setup(&mut self, h: &mut Context) {
-            h.size(64, 32); // clamped fine, under MAX_SIZE
+        fn setup(&mut self) {
+            size(64, 32); // clamped fine, under MAX_SIZE
         }
-        fn draw(&mut self, h: &mut Context) {
-            h.background(12);
-            h.no_stroke();
-            h.fill(100);
-            h.rect(10.0, 10.0, 20.0, 10.0);
+        fn draw(&mut self) {
+            background(12);
+            no_stroke();
+            fill(100);
+            rect(10.0, 10.0, 20.0, 10.0);
         }
     }
 
@@ -188,13 +188,13 @@ mod tests {
     struct DurSketch;
 
     impl Sketch for DurSketch {
-        fn setup(&mut self, h: &mut Context) {
-            h.size(32, 32);
-            h.dur(3); // sketch length: 3 frames, less than the 100 default frames
+        fn setup(&mut self) {
+            size(32, 32);
+            dur(3); // sketch length: 3 frames, less than the 100 default frames
         }
-        fn draw(&mut self, h: &mut Context) {
-            h.background(12);
-            LAST_FRAME.store(h.frame_count, std::sync::atomic::Ordering::SeqCst);
+        fn draw(&mut self) {
+            background(12);
+            LAST_FRAME.store(frame_count(), std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -215,14 +215,14 @@ mod tests {
     struct GreenSketch;
 
     impl Sketch for GreenSketch {
-        fn setup(&mut self, h: &mut Context) {
-            h.size(32, 32);
+        fn setup(&mut self) {
+            size(32, 32);
         }
-        fn draw(&mut self, h: &mut Context) {
-            h.background(0);
-            h.no_stroke();
-            h.highlight(HighlightColor::Green);
-            h.rect(8.0, 8.0, 16.0, 16.0);
+        fn draw(&mut self) {
+            background(0);
+            no_stroke();
+            highlight(HighlightColor::Green);
+            rect(8.0, 8.0, 16.0, 16.0);
         }
     }
 
@@ -231,12 +231,12 @@ mod tests {
         renderer::with_test_device(|device, queue| {
             let mut h = Context::new(32, 32);
             let mut sketch = GreenSketch;
-            sketch.setup(&mut h);
+            with_context(&mut h, || sketch.setup());
             h.apply_pending_size();
             let (cw, ch) = h.canvas();
             let renderer = renderer::Renderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
             h.frame_count = 1;
-            sketch.draw(&mut h);
+            with_context(&mut h, || sketch.draw());
             let (clear, fills, strokes, image_draws) = h.take_commands();
             let rgba = renderer::render_to_rgba(
                 device,
@@ -263,12 +263,12 @@ mod tests {
     }
 
     impl Sketch for ImageSketch {
-        fn setup(&mut self, h: &mut Context) {
-            h.size(32, 32);
+        fn setup(&mut self) {
+            size(32, 32);
         }
-        fn draw(&mut self, h: &mut Context) {
-            h.background(0);
-            h.image(&self.png, 8.0, 8.0); // 4x4 image at natural size
+        fn draw(&mut self) {
+            background(0);
+            image(&self.png, 8.0, 8.0); // 4x4 image at natural size
         }
     }
 
@@ -290,12 +290,12 @@ mod tests {
                 png: png.to_str().unwrap().to_string(),
             };
             h.set_gpu(device.clone(), queue.clone());
-            sketch.setup(&mut h);
+            with_context(&mut h, || sketch.setup());
             h.apply_pending_size();
             let (cw, ch) = h.canvas();
             let renderer = renderer::Renderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
             h.frame_count = 1;
-            sketch.draw(&mut h);
+            with_context(&mut h, || sketch.draw());
             let (clear, fills, strokes, image_draws) = h.take_commands();
             let rgba = renderer::render_to_rgba(
                 device,

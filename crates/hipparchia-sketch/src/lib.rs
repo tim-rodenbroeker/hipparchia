@@ -1,12 +1,11 @@
 //! **hipparchia-sketch** — guest crate for compiling Hipparchia sketches to
 //! `wasm32-unknown-unknown`.
 //!
-//! Exposes the same user-facing API as `hipparchia` (`Sketch`, `Context`,
-//! `run`, `prelude`, math/random helpers, enums, constants) so an existing
-//! sketch compiles for wasm by changing only the crate import (or aliasing
-//! `hipparchia = { package = "hipparchia-sketch", ... }`).
+//! Exposes the same user-facing API as `hipparchia` (`Sketch`, `sketch!`,
+//! `run`, `prelude`, plain drawing/value/list/math/random helpers, enums,
+//! constants) so the exact same sketch file compiles natively and for wasm.
 //!
-//! `Context` methods forward to `extern "C"` host imports in wasm module
+//! Plain drawing functions forward to `extern "C"` host imports in wasm module
 //! `"hipparchia"`, and [`run`] registers the sketch so the host can call
 //! exported `hp_setup()` and `hp_draw()`.
 
@@ -44,7 +43,7 @@ pub enum HighlightColor {
     Cyan = 5,
 }
 
-/// Dithering algorithm used by [`Context::dither`].
+/// Dithering algorithm used by [`dither`].
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DitherAlgorithm {
@@ -64,7 +63,7 @@ pub enum GifMode {
     OnKey = 1,
 }
 
-/// How [`Context::rect`] / [`Context::square`] interpret their arguments.
+/// How [`rect`] / [`square`] interpret their arguments.
 #[repr(u32)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RectMode {
@@ -74,7 +73,7 @@ pub enum RectMode {
     Radius = 3,
 }
 
-/// How [`Context::ellipse`] / [`Context::circle`] interpret their arguments.
+/// How [`ellipse`] / [`circle`] interpret their arguments.
 #[repr(u32)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EllipseMode {
@@ -562,189 +561,10 @@ pub fn image_size(path: &str, x: f32, y: f32, w: f32, h: f32) {
     unsafe { hp_image_size(path.as_ptr(), path.len() as u32, x, y, w, h) };
 }
 
-/// Per-frame drawing context handed to [`Sketch::setup`] and [`Sketch::draw`].
-pub struct Context {
-    /// Canvas width in pixels (at most [`MAX_SIZE`]); also the GIF width.
-    pub width: u32,
-    /// Canvas height in pixels (at most [`MAX_SIZE`]); also the GIF height.
-    pub height: u32,
-    /// Number of the current frame, starts at 1 and counts up every frame.
-    pub frame_count: u64,
-    /// Mouse cursor X in canvas coordinates (0..=width).
-    pub mouse_x: f32,
-    /// Mouse cursor Y in canvas coordinates (0..=height).
-    pub mouse_y: f32,
-    /// Whether a mouse button is currently pressed.
-    pub mouse_pressed: bool,
-}
-
-impl Context {
-    fn from_host() -> Self {
-        unsafe {
-            Context {
-                width: hp_width(),
-                height: hp_height(),
-                frame_count: hp_frame_count(),
-                mouse_x: hp_mouse_x(),
-                mouse_y: hp_mouse_y(),
-                mouse_pressed: hp_mouse_pressed() != 0,
-            }
-        }
-    }
-
-    pub fn exit(&mut self) {
-        unsafe { hp_exit() };
-    }
-
-    pub fn println(&mut self, msg: impl std::fmt::Display) {
-        let s = msg.to_string();
-        unsafe { hp_println(s.as_ptr(), s.len() as u32) };
-    }
-
-    pub fn dur(&mut self, frames: u64) {
-        unsafe { hp_dur(frames) };
-    }
-
-    pub fn size(&mut self, w: u32, h: u32) {
-        unsafe { hp_size(w, h) };
-    }
-
-    pub fn zoom(&mut self, factor: f32) {
-        unsafe { hp_zoom(factor) };
-    }
-
-    pub fn background(&mut self, gray: u8) {
-        unsafe { hp_background(gray as u32) };
-    }
-
-    pub fn fill(&mut self, gray: u8) {
-        unsafe { hp_fill(gray as u32) };
-    }
-
-    pub fn highlight(&mut self, color: HighlightColor) {
-        unsafe { hp_highlight(color as u32) };
-    }
-
-    pub fn no_fill(&mut self) {
-        unsafe { hp_no_fill() };
-    }
-
-    pub fn stroke(&mut self, gray: u8) {
-        unsafe { hp_stroke(gray as u32) };
-    }
-
-    pub fn stroke_weight(&mut self, w: f32) {
-        unsafe { hp_stroke_weight(w) };
-    }
-
-    pub fn stroke_cap(&mut self, cap: StrokeCap) {
-        unsafe { hp_stroke_cap(cap as u32) };
-    }
-
-    pub fn no_stroke(&mut self) {
-        unsafe { hp_no_stroke() };
-    }
-
-    pub fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32) {
-        unsafe { hp_line(x1, y1, x2, y2) };
-    }
-
-    pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
-        unsafe { hp_rect(x, y, w, h) };
-    }
-
-    pub fn square(&mut self, x: f32, y: f32, extent: f32) {
-        unsafe { hp_square(x, y, extent) };
-    }
-
-    pub fn circle(&mut self, x: f32, y: f32, d: f32) {
-        unsafe { hp_circle(x, y, d) };
-    }
-
-    pub fn ellipse(&mut self, x: f32, y: f32, w: f32, h: f32) {
-        unsafe { hp_ellipse(x, y, w, h) };
-    }
-
-    pub fn rect_mode(&mut self, mode: RectMode) {
-        unsafe { hp_rect_mode(mode as u32) };
-    }
-
-    pub fn ellipse_mode(&mut self, mode: EllipseMode) {
-        unsafe { hp_ellipse_mode(mode as u32) };
-    }
-
-    pub fn push(&mut self) {
-        unsafe { hp_push() };
-    }
-
-    pub fn pop(&mut self) {
-        unsafe { hp_pop() };
-    }
-
-    pub fn translate(&mut self, x: f32, y: f32) {
-        unsafe { hp_translate(x, y) };
-    }
-
-    pub fn rotate(&mut self, angle: f32) {
-        unsafe { hp_rotate(angle) };
-    }
-
-    pub fn scale(&mut self, x: f32, y: f32) {
-        unsafe { hp_scale(x, y) };
-    }
-
-    pub fn scale_uniform(&mut self, s: f32) {
-        unsafe { hp_scale_uniform(s) };
-    }
-
-    pub fn dither(&mut self, algorithm: DitherAlgorithm, colors: u8) {
-        unsafe { hp_dither(algorithm as u32, colors as u32) };
-    }
-
-    pub fn save_gif(&mut self, fps: u16, frames: u64, mode: GifMode) {
-        unsafe { hp_save_gif(fps as u32, frames, mode as u32) };
-    }
-
-    pub fn save_gif_to(
-        &mut self,
-        path: &str,
-        fps: u16,
-        frames: u64,
-        mode: GifMode,
-    ) -> std::io::Result<()> {
-        let rc = unsafe {
-            hp_save_gif_to(
-                path.as_ptr(),
-                path.len() as u32,
-                fps as u32,
-                frames,
-                mode as u32,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::other("host save_gif_to failed"))
-        }
-    }
-
-    pub fn is_recording_gif(&self) -> bool {
-        unsafe { hp_is_recording_gif() != 0 }
-    }
-
-    pub fn image(&mut self, path: &str, x: f32, y: f32) {
-        unsafe { hp_image(path.as_ptr(), path.len() as u32, x, y) };
-    }
-
-    pub fn image_size(&mut self, path: &str, x: f32, y: f32, w: f32, h: f32) {
-        unsafe { hp_image_size(path.as_ptr(), path.len() as u32, x, y, w, h) };
-    }
-}
-
 /// A creative coding sketch: `setup` runs once, `draw` runs once per frame.
 pub trait Sketch {
-    fn setup(&mut self, _ctx: &mut Context) {}
-    fn draw(&mut self, _ctx: &mut Context) {}
+    fn setup(&mut self) {}
+    fn draw(&mut self) {}
 }
 
 /// Generate `fn main()` that registers `Name::default()` as a Hipparchia sketch.
@@ -765,8 +585,8 @@ pub mod prelude {
         mouse_pressed, mouse_x, mouse_y, no_fill, no_stroke, pop, push, random, random_max,
         random_range, random_unit, rect, rect_mode, rotate, save_gif, save_gif_to, scale,
         scale_uniform, sin, size, sketch, square, stroke, stroke_cap, stroke_weight, tan,
-        translate, width, zoom, Context, DitherAlgorithm, EllipseMode, GifMode, HighlightColor,
-        List, ListExt, RectMode, Sketch, StrokeCap, GRAY_LEVELS, MAX_SIZE,
+        translate, width, zoom, DitherAlgorithm, EllipseMode, GifMode, HighlightColor, List,
+        ListExt, RectMode, Sketch, StrokeCap, GRAY_LEVELS, MAX_SIZE,
     };
 }
 
@@ -810,8 +630,7 @@ pub fn run<S: Sketch + 'static>(sketch: S) {
 pub extern "C" fn hp_setup() {
     REGISTERED_SKETCH.with(|slot| {
         if let Some(sketch) = slot.borrow_mut().as_mut() {
-            let mut ctx = Context::from_host();
-            sketch.setup(&mut ctx);
+            sketch.setup();
         }
     });
 }
@@ -821,8 +640,7 @@ pub extern "C" fn hp_setup() {
 pub extern "C" fn hp_draw() {
     REGISTERED_SKETCH.with(|slot| {
         if let Some(sketch) = slot.borrow_mut().as_mut() {
-            let mut ctx = Context::from_host();
-            sketch.draw(&mut ctx);
+            sketch.draw();
         }
     });
 }

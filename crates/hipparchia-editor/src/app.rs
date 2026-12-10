@@ -1,6 +1,8 @@
 use crate::code_editor::show_code_editor;
 use crate::compiler::{BuildEvent, BuildWorker, CompilerConfig};
-use crate::diagnostics::CompilerDiagnostic;
+use crate::diagnostics::{
+    append_sketch_macro, detect_missing_sketch_macro, has_missing_main_error, CompilerDiagnostic,
+};
 use crate::gif_export::{
     export_gif_to_file, format_kb, is_within_budget, show_gif_preview_window, ExportedGifPreview,
     GifExportEvent, GifExportPlugin, DEFAULT_EXPORT_FPS, DEFAULT_EXPORT_FRAMES,
@@ -1408,11 +1410,18 @@ impl EditorApp {
         };
         let toolchain_summary = self.toolchain_status.summary();
         let focused = self.focused_pane == FocusedPane::Output;
+        let missing_main_fix = if !self.is_read_only() && has_missing_main_error(&self.diagnostics)
+        {
+            detect_missing_sketch_macro(&self.code)
+        } else {
+            None
+        };
 
         let action = show_output_pane(
             ui,
             &mut self.output_state,
             &self.diagnostics,
+            missing_main_fix.as_deref(),
             &self.compiler_output,
             self.runtime_error.as_deref(),
             self.gif_export_error.as_deref(),
@@ -1432,6 +1441,20 @@ impl EditorApp {
                     self.pending_jump = Some((line, col));
                     self.highlighted_line = Some(line);
                     self.focused_pane = FocusedPane::Code;
+                }
+                OutputAction::AppendSketchMacro(snippet) => {
+                    if !self.is_read_only() {
+                        self.code = append_sketch_macro(&self.code, &snippet);
+                        self.dirty = self.code != self.last_disk_contents;
+                        let last_line = self.code.lines().count().max(1);
+                        self.pending_jump = Some((last_line, 1));
+                        self.highlighted_line = Some(last_line);
+                        self.focused_pane = FocusedPane::Code;
+                        if self.active_user_path().is_some() {
+                            let ctx = ui.ctx().clone();
+                            self.save_current_file(&ctx);
+                        }
+                    }
                 }
             }
         }

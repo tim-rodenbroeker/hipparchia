@@ -17,52 +17,51 @@
 
 use hipparchia::prelude::*;
 
+#[derive(Default)]
 struct RandomLines;
 
 impl Sketch for RandomLines {
-    fn setup(&mut self, h: &mut Context) {
-        h.size(900, 900); // canvas/GIF clamped to 128x128
-        h.zoom(900.0 / MAX_SIZE as f32); // window: 900x900 preview
-        h.stroke_cap(StrokeCap::Rect);
-        h.dur(60); // stop after 60 frames
-        h.save_gif(2, 60, GifMode::EveryFrame); // frameRate(2): 2 fps, 60 frames = 30 s
+    fn setup(&mut self) {
+        size(900, 900); // canvas/GIF clamped to 128x128
+        zoom(900.0 / MAX_SIZE as f32); // window: 900x900 preview
+        stroke_cap(StrokeCap::Rect);
+        dur(60); // stop after 60 frames
+        save_gif(2, 60, GifMode::EveryFrame); // frameRate(2): 2 fps, 60 frames = 30 s
     }
 
-    fn draw(&mut self, h: &mut Context) {
+    fn draw(&mut self) {
         let s = MAX_SIZE as f32 / 900.0; // 900px original -> 128px canvas
 
-        h.background(120); // #f1f1f1 as gray level
+        background(120); // #f1f1f1 as gray level
 
         // circle (fill only)
-        let x = random_max(h.width as f32);
-        let y = random_max(h.height as f32);
+        let x = random_max(width() as f32);
+        let y = random_max(height() as f32);
         let diameter = random_range(50.0, 300.0) * s;
-        h.no_stroke();
-        h.fill(0); // #000000 as gray level
-        h.circle(x, y, diameter);
+        no_stroke();
+        fill(0); // #000000 as gray level
+        circle(x, y, diameter);
 
         // line 1: thin
-        let x1 = random_max(h.width as f32);
-        let y1 = random_max(h.height as f32);
-        let x2 = random_max(h.width as f32);
-        let y2 = random_max(h.height as f32);
-        h.stroke(0);
-        h.stroke_weight(5.0 * s);
-        h.line(x1, y1, x2, y2);
+        let x1 = random_max(width() as f32);
+        let y1 = random_max(height() as f32);
+        let x2 = random_max(width() as f32);
+        let y2 = random_max(height() as f32);
+        stroke(0);
+        stroke_weight(5.0 * s);
+        line(x1, y1, x2, y2);
 
         // line 2: very thick
-        let lx1 = random_max(h.width as f32);
-        let ly1 = random_max(h.height as f32);
-        let lx2 = random_max(h.width as f32);
-        let ly2 = random_max(h.height as f32);
-        h.stroke(0);
-        h.stroke_weight(150.0 * s);
-        h.line(lx1, ly1, lx2, ly2);
+        let lx1 = random_max(width() as f32);
+        let ly1 = random_max(height() as f32);
+        let lx2 = random_max(width() as f32);
+        let ly2 = random_max(height() as f32);
+        stroke(0);
+        stroke_weight(150.0 * s);
+        line(lx1, ly1, lx2, ly2);
 
         // saveFrame("out/####.png") -> one GIF frame per draw() call
     }
 }
 
-fn main() {
-    hipparchia::run(RandomLines);
-}
+sketch!(RandomLines);
