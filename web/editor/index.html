@@ -301,14 +301,14 @@
           </div>
           <hr class="thin-hrule" />
 
+          <p id="coach-optin-intro" class="coach-optin-copy">
+            Runs on this device. Your code stays here.
+          </p>
+          <p class="coach-optin-copy small muted">
+            HINT nudges · EXPLAIN explains · CODE fixes
+          </p>
+
           <div id="coach-optin-webllm-section">
-            <p class="coach-optin-copy">
-              Runs 100% locally in your browser on WebGPU (via WebLLM). Your sketch code never leaves this device.
-              Model weights are downloaded on demand and stored in browser cache (never bundled with the editor).
-            </p>
-            <p class="coach-optin-copy small muted">
-              Modes: HINT (default, short nudge + reference link), EXPLAIN (what an error means), CODE (fix verified with rustc before [APPLY]).
-            </p>
             <div id="coach-webgpu-unavailable" class="small coach-storage-warn" hidden>
               WebGPU is unavailable in this browser. Switch to "Remote server (OpenAI-compatible)" above to connect to your own server.
             </div>
@@ -321,9 +321,6 @@
           </div>
 
           <div id="coach-optin-remote-section" hidden>
-            <p class="coach-optin-copy">
-              Connect to your own OpenAI-compatible model server (Ollama, LM Studio, or llama-server). WebLLM is not loaded.
-            </p>
             <p class="coach-optin-copy small muted">
               The server must allow this editor's origin via CORS (for Ollama, set <code>OLLAMA_ORIGINS</code>). On HTTPS pages, only <code>https://</code> server URLs are allowed.
             </p>

@@ -20,7 +20,9 @@ import {
   assembleCoachPrompt,
   buildCfAccessHeadersForHost,
   buildCodeFixCandidates,
+  COACH_MODES_LEGEND,
   COACH_WEB_MODELS,
+  coachIntroCopy,
   computeLineDiff,
   defaultCoachModel,
   estimateTokens,
@@ -2316,4 +2318,48 @@ test("web Cloudflare Access headers are host-scoped, absent when empty, never le
     },
     /Remote server request failed/,
   );
+});
+
+test("Coach opt-in intro copy follows selected engine and HTML uses compact mode legend", () => {
+  assert.equal(COACH_MODES_LEGEND, "HINT nudges · EXPLAIN explains · CODE fixes");
+  assert.equal(
+    coachIntroCopy("webllm", "https://ollama.example.com/v1"),
+    "Runs on this device. Your code stays here.",
+  );
+  assert.equal(
+    coachIntroCopy("remote", "http://localhost:11434/v1"),
+    "Runs on this device. Your code stays here.",
+  );
+  assert.equal(
+    coachIntroCopy("remote", "http://127.0.0.1:11434/v1"),
+    "Runs on this device. Your code stays here.",
+  );
+  assert.equal(
+    coachIntroCopy("remote", "http://[::1]:11434/v1"),
+    "Runs on this device. Your code stays here.",
+  );
+  assert.equal(
+    coachIntroCopy("remote", "https://ollama.example.com/v1"),
+    "Uses ollama.example.com. Your code is sent there.",
+  );
+  assert.equal(
+    coachIntroCopy("remote", "http://192.168.1.50:11434/v1"),
+    "Uses 192.168.1.50:11434. Your code is sent there.",
+  );
+  assert.equal(
+    coachIntroCopy("remote", ""),
+    "Uses your server. Your code is sent there.",
+  );
+
+  const html = fs.readFileSync(
+    path.join(path.dirname(fileURLToPath(import.meta.url)), "index.html"),
+    "utf8",
+  );
+  assert.ok(html.includes('id="coach-optin-intro"'));
+  assert.ok(html.includes("Runs on this device. Your code stays here."));
+  assert.ok(html.includes("HINT nudges · EXPLAIN explains · CODE fixes"));
+  assert.ok(!html.includes("never leaves this device"));
+  assert.ok(!html.includes("Model weights are downloaded"));
+  assert.ok(!html.includes("verified with rustc"));
+  assert.ok(!html.includes("WebLLM is not loaded"));
 });

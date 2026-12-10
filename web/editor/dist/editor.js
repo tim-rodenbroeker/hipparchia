@@ -1,6 +1,6 @@
 import { initHipparchia, loadSketch, validate_wgsl_shader, } from "../../pkg/dist/index.js";
 import { applyCompletionInsert, buildWgslDiagnostics, extractWgslBlocks, kindBadge, lookupDocAtCursor, mergeDiagnostics, queryCompletions, } from "./autocomplete.js";
-import { assembleCoachPrompt, checkStorageForModel, COACH_WEB_MODELS, defaultCoachModel, detectWebGpuSupport, FakeCoachBackend, findCoachModel, resolveInitialCoachModel, formatCoachError, formatCodeDiffSummary, formatCodeRationale, formatExplainResponse, formatHintResponse, formatHistoryUserText, formatSizeMB, formatUserTurnLabel, isWebLlmRuntimeLoaded, mdBlockKey, parseAiPolicy, parseCoachMarkdown, parseTrustedRemoteHosts, RemoteCoachBackend, remoteHostNoticeMessage, renderMdBlockToHtml, serializeTrustedRemoteHosts, splitThinkingOutput, verifyCodeFixWith, WebLlmCoachBackend, } from "./coach.js";
+import { assembleCoachPrompt, checkStorageForModel, COACH_WEB_MODELS, coachIntroCopy, defaultCoachModel, detectWebGpuSupport, FakeCoachBackend, findCoachModel, resolveInitialCoachModel, formatCoachError, formatCodeDiffSummary, formatCodeRationale, formatExplainResponse, formatHintResponse, formatHistoryUserText, formatSizeMB, formatUserTurnLabel, isWebLlmRuntimeLoaded, mdBlockKey, parseAiPolicy, parseCoachMarkdown, parseTrustedRemoteHosts, RemoteCoachBackend, remoteHostNoticeMessage, renderMdBlockToHtml, serializeTrustedRemoteHosts, splitThinkingOutput, verifyCodeFixWith, WebLlmCoachBackend, } from "./coach.js";
 import { appendSketchMacro, detectMissingSketchMacro, hasMissingMainError, lineColToOffset, offsetToLineCol, parseRustcDiagnostics, } from "./diagnostics.js";
 import { renderHighlightedCodeHtml } from "./syntax.js";
 import { computeClosingCharDedent, computeEnterIndent, } from "./indent.js";
@@ -147,6 +147,7 @@ const coachOptInBackdrop = document.getElementById("coach-optin-backdrop");
 const btnCoachOptInClose = document.getElementById("btn-coach-optin-close");
 const btnCoachEngineWebLlm = document.getElementById("btn-coach-engine-webllm");
 const btnCoachEngineRemote = document.getElementById("btn-coach-engine-remote");
+const coachOptInIntroEl = document.getElementById("coach-optin-intro");
 const coachOptInWebLlmSection = document.getElementById("coach-optin-webllm-section");
 const coachWebGpuUnavailableEl = document.getElementById("coach-webgpu-unavailable");
 const coachModelListEl = document.getElementById("coach-model-list");
@@ -736,6 +737,7 @@ function renderCoachOptInDialog() {
         : "[Remote server (OpenAI-compatible)]";
     btnCoachEngineWebLlm.classList.toggle("muted-btn", isRemote);
     btnCoachEngineRemote.classList.toggle("muted-btn", !isRemote);
+    coachOptInIntroEl.textContent = coachIntroCopy(coachDraftEngine, coachRemoteUrlInput.value);
     coachOptInWebLlmSection.hidden = isRemote;
     coachOptInRemoteSection.hidden = !isRemote;
     if (!isRemote) {

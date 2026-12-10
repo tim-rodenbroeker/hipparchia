@@ -20,6 +20,7 @@ import {
   assembleCoachPrompt,
   checkStorageForModel,
   COACH_WEB_MODELS,
+  coachIntroCopy,
   defaultCoachModel,
   detectWebGpuSupport,
   FakeCoachBackend,
@@ -318,6 +319,7 @@ const coachOptInBackdrop = document.getElementById("coach-optin-backdrop") as HT
 const btnCoachOptInClose = document.getElementById("btn-coach-optin-close") as HTMLButtonElement;
 const btnCoachEngineWebLlm = document.getElementById("btn-coach-engine-webllm") as HTMLButtonElement;
 const btnCoachEngineRemote = document.getElementById("btn-coach-engine-remote") as HTMLButtonElement;
+const coachOptInIntroEl = document.getElementById("coach-optin-intro") as HTMLElement;
 const coachOptInWebLlmSection = document.getElementById("coach-optin-webllm-section") as HTMLElement;
 const coachWebGpuUnavailableEl = document.getElementById("coach-webgpu-unavailable") as HTMLElement;
 const coachModelListEl = document.getElementById("coach-model-list") as HTMLElement;
@@ -996,6 +998,7 @@ function renderCoachOptInDialog(): void {
   btnCoachEngineWebLlm.classList.toggle("muted-btn", isRemote);
   btnCoachEngineRemote.classList.toggle("muted-btn", !isRemote);
 
+  coachOptInIntroEl.textContent = coachIntroCopy(coachDraftEngine, coachRemoteUrlInput.value);
   coachOptInWebLlmSection.hidden = isRemote;
   coachOptInRemoteSection.hidden = !isRemote;
 

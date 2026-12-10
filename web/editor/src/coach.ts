@@ -1,9 +1,11 @@
-// Opt-in local AI Coach for the Hipparchia Web Editor.
+// Opt-in AI Coach for the Hipparchia Web Editor.
 //
-// - Runs 100% locally in-browser via lazily loaded @mlc-ai/web-llm over WebGPU.
-// - Never imports WebLLM or downloads weights until the user explicitly opts in.
-// - Model weights are cached lazily by WebLLM (Cache API / IndexedDB) and are
-//   never precached by the PWA service worker.
+// - Supports an in-browser WebGPU engine (lazily loaded @mlc-ai/web-llm) and an
+//   opt-in remote OpenAI-compatible server engine (which never loads WebLLM).
+// - Never imports WebLLM or downloads weights until the user explicitly opts in
+//   to the in-browser engine.
+// - In-browser model weights are cached lazily by WebLLM (Cache API / IndexedDB)
+//   and are never precached by the PWA service worker.
 // - Model-agnostic chat messages (no Qwen-specific prompt tokens).
 
 import {
@@ -3066,6 +3068,32 @@ export function isLoopbackHostname(hostname: string): boolean {
     return Number(v4[0]) === 127;
   }
   return false;
+}
+
+export const COACH_MODES_LEGEND = "HINT nudges · EXPLAIN explains · CODE fixes";
+
+/**
+ * Returns the short one-line Coach intro copy for the selected engine and server URL.
+ */
+export function coachIntroCopy(engine: CoachEngineKind, endpointUrl: string): string {
+  if (engine === "webllm") {
+    return "Runs on this device. Your code stays here.";
+  }
+  const trimmed = endpointUrl.trim();
+  if (trimmed) {
+    try {
+      const parsed = new URL(trimmed);
+      if ((parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname) {
+        if (isLoopbackHostname(parsed.hostname)) {
+          return "Runs on this device. Your code stays here.";
+        }
+        return `Uses ${parsed.host.toLowerCase()}. Your code is sent there.`;
+      }
+    } catch {
+      // Incomplete URL while typing; fall through to generic remote copy.
+    }
+  }
+  return "Uses your server. Your code is sent there.";
 }
 
 /**
