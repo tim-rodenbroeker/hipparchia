@@ -339,6 +339,7 @@ a.example-card-link:hover { color: var(--accent); }
 .example-card img {
   width: 100%;
   height: auto;
+  image-rendering: crisp-edges;
   image-rendering: pixelated;
   background: #000;
 }
@@ -376,6 +377,7 @@ img.example-gif {
   margin: 0 auto; /* always centered */
   width: 256px;
   height: 256px;
+  image-rendering: crisp-edges;
   image-rendering: pixelated;
   background: #000;
 }

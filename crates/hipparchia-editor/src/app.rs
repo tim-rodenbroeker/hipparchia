@@ -161,6 +161,8 @@ enum DocumentSource {
     ReadOnlyExample(&'static BundledExample),
 }
 
+const CANVAS_TEXTURE_OPTIONS: TextureOptions = TextureOptions::NEAREST;
+
 struct ActiveSketch {
     runner: SketchRunner,
     wasm_bytes: Vec<u8>,
@@ -215,12 +217,12 @@ impl ActiveSketch {
             frame.rgba,
         );
         match &mut self.texture {
-            Some(tex) => tex.set(image, TextureOptions::NEAREST),
+            Some(tex) => tex.set(image, CANVAS_TEXTURE_OPTIONS),
             None => {
                 self.texture = Some(ctx.load_texture(
                     "hipparchia-live-canvas",
                     image,
-                    TextureOptions::NEAREST,
+                    CANVAS_TEXTURE_OPTIONS,
                 ));
             }
         }
@@ -3090,5 +3092,18 @@ mod tests {
         assert!(reg.panes().len() >= 3);
         assert!(reg.commands().len() >= 8);
         assert!(reg.keybindings().len() >= 10);
+    }
+
+    #[test]
+    fn live_canvas_texture_options_use_nearest_filtering() {
+        assert_eq!(
+            CANVAS_TEXTURE_OPTIONS.magnification,
+            egui::TextureFilter::Nearest
+        );
+        assert_eq!(
+            CANVAS_TEXTURE_OPTIONS.minification,
+            egui::TextureFilter::Nearest
+        );
+        assert_eq!(CANVAS_TEXTURE_OPTIONS.mipmap_mode, None);
     }
 }

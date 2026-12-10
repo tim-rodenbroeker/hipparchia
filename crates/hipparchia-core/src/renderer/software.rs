@@ -1,6 +1,6 @@
 //! Pure-Rust CPU software rasterizer matching the WebGPU [`Renderer`](super::Renderer)
 //! pipeline (fills -> textured images -> strokes, top-left fill rule, 8-bit
-//! subpixel precision, bilinear image sampling with alpha blending).
+//! subpixel precision, nearest-neighbor image sampling with alpha blending).
 //!
 //! Used as an automatic fallback when WebGPU is unavailable (for example in
 //! browsers without `navigator.gpu` or headless environments) and verified
@@ -161,47 +161,23 @@ fn rasterize_solid_triangles(
     }
 }
 
-fn sample_bilinear(img: &Image, u: f64, v: f64) -> [f32; 4] {
+fn sample_nearest(img: &Image, u: f64, v: f64) -> [f32; 4] {
     if img.width == 0 || img.height == 0 || img.rgba.len() < (img.width * img.height * 4) as usize {
         return [0.0, 0.0, 0.0, 0.0];
     }
     let w = img.width as i32;
     let h = img.height as i32;
-    let tx = u.clamp(0.0, 1.0) * (w as f64) - 0.5;
-    let ty = v.clamp(0.0, 1.0) * (h as f64) - 0.5;
-    let x0_raw = tx.floor() as i32;
-    let y0_raw = ty.floor() as i32;
-    let fx = (tx - x0_raw as f64) as f32;
-    let fy = (ty - y0_raw as f64) as f32;
-
-    let x0 = x0_raw.clamp(0, w - 1) as usize;
-    let x1 = (x0_raw + 1).clamp(0, w - 1) as usize;
-    let y0 = y0_raw.clamp(0, h - 1) as usize;
-    let y1 = (y0_raw + 1).clamp(0, h - 1) as usize;
-    let stride = img.width as usize;
-
-    let fetch = |x: usize, y: usize| -> [f32; 4] {
-        let i = (y * stride + x) * 4;
-        [
-            img.rgba[i] as f32 / 255.0,
-            img.rgba[i + 1] as f32 / 255.0,
-            img.rgba[i + 2] as f32 / 255.0,
-            img.rgba[i + 3] as f32 / 255.0,
-        ]
-    };
-
-    let c00 = fetch(x0, y0);
-    let c10 = fetch(x1, y0);
-    let c01 = fetch(x0, y1);
-    let c11 = fetch(x1, y1);
-
-    let mut out = [0.0f32; 4];
-    for ch in 0..4 {
-        let top = c00[ch] + (c10[ch] - c00[ch]) * fx;
-        let bot = c01[ch] + (c11[ch] - c01[ch]) * fx;
-        out[ch] = top + (bot - top) * fy;
-    }
-    out
+    let x = (u.clamp(0.0, 1.0) * (w as f64)).floor() as i32;
+    let y = (v.clamp(0.0, 1.0) * (h as f64)).floor() as i32;
+    let x = x.clamp(0, w - 1) as usize;
+    let y = y.clamp(0, h - 1) as usize;
+    let i = (y * img.width as usize + x) * 4;
+    [
+        img.rgba[i] as f32 / 255.0,
+        img.rgba[i + 1] as f32 / 255.0,
+        img.rgba[i + 2] as f32 / 255.0,
+        img.rgba[i + 3] as f32 / 255.0,
+    ]
 }
 
 fn rasterize_image_triangle(
@@ -281,7 +257,7 @@ fn rasterize_image_triangle(
                 let w2 = (e2 as f64) * inv_area;
                 let u = w0 * uv0[0] + w1 * uv1[0] + w2 * uv2[0];
                 let v = w0 * uv0[1] + w1 * uv1[1] + w2 * uv2[1];
-                let src = sample_bilinear(img, u, v);
+                let src = sample_nearest(img, u, v);
                 let sa = src[3];
                 let pix_idx = row_off + px as usize;
                 let dst = pix_idx * 4;
@@ -564,5 +540,41 @@ mod tests {
             max_diff <= 1,
             "in-memory image max channel delta was {max_diff} (expected <= 1)"
         );
+    }
+
+    #[test]
+    fn image_drawn_at_2x_uses_nearest_filtering_with_hard_edges_on_gpu_and_cpu() {
+        let mut png_bytes = Vec::new();
+        {
+            let mut img = ::image::RgbaImage::new(2, 2);
+            img.put_pixel(0, 0, ::image::Rgba([0, 0, 0, 255]));
+            img.put_pixel(1, 0, ::image::Rgba([255, 255, 255, 255]));
+            img.put_pixel(0, 1, ::image::Rgba([255, 255, 255, 255]));
+            img.put_pixel(1, 1, ::image::Rgba([0, 0, 0, 255]));
+            let mut cursor = std::io::Cursor::new(&mut png_bytes);
+            img.write_to(&mut cursor, ::image::ImageFormat::Png).unwrap();
+        }
+        let (gpu, cpu) = render_both(|h| {
+            h.size(4, 4);
+            h.register_image_bytes("mem/check.png", &png_bytes).unwrap();
+            h.background(64);
+            h.image_size("mem/check.png", 0.0, 0.0, 4.0, 4.0);
+        });
+
+        assert_eq!(gpu, cpu, "GPU and CPU nearest-neighbor image scaling must match byte-for-byte");
+
+        let black = [0u8, 0, 0, 255];
+        let white = [255u8, 255, 255, 255];
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let i = (y * 4 + x) * 4;
+                let px = &gpu[i..i + 4];
+                let expected = if (x < 2) == (y < 2) { &black } else { &white };
+                assert_eq!(
+                    px, expected,
+                    "pixel ({x}, {y}) had unexpected/interpolated value {px:?} (expected {expected:?})"
+                );
+            }
+        }
     }
 }

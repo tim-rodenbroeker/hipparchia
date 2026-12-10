@@ -402,16 +402,8 @@ impl Renderer {
             cache: None,
         });
 
-        // --- pixel shader shared layout & linear clamp sampler ---
-        let shader_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("hipparchia-pixel-shader-sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
+        // --- pixel shader shared layout & nearest clamp sampler ---
+        let shader_sampler = device.create_sampler(&pixel_shader_sampler_descriptor());
         let shader_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("hipparchia-pixel-shader-layout"),
@@ -921,6 +913,19 @@ impl Renderer {
     }
 }
 
+pub(crate) fn pixel_shader_sampler_descriptor() -> wgpu::SamplerDescriptor<'static> {
+    wgpu::SamplerDescriptor {
+        label: Some("hipparchia-pixel-shader-sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Nearest,
+        min_filter: wgpu::FilterMode::Nearest,
+        mipmap_filter: wgpu::FilterMode::Nearest,
+        ..Default::default()
+    }
+}
+
 fn create_mask_texture(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("hipparchia-highlight-mask"),
@@ -936,4 +941,17 @@ fn create_mask_texture(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Texture
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pixel_shader_sampler_uses_nearest_filtering() {
+        let desc = pixel_shader_sampler_descriptor();
+        assert_eq!(desc.mag_filter, wgpu::FilterMode::Nearest);
+        assert_eq!(desc.min_filter, wgpu::FilterMode::Nearest);
+        assert_eq!(desc.mipmap_filter, wgpu::FilterMode::Nearest);
+    }
 }
