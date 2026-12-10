@@ -39,6 +39,21 @@ const TS_OUTPUT_PATH = path.join(
   "src",
   "completion_catalogue.ts",
 );
+const RUST_COACH_OUTPUT_PATH = path.join(
+  REPO_ROOT,
+  "crates",
+  "hipparchia-editor",
+  "src",
+  "coach_catalogue.rs",
+);
+const TS_COACH_OUTPUT_PATH = path.join(
+  REPO_ROOT,
+  "web",
+  "editor",
+  "src",
+  "coach_catalogue.ts",
+);
+const DOCS_REFERENCE_BASE_URL = "https://timrodenbroeker.github.io/hipparchia/reference/";
 
 function normalizeNewlines(s) {
   return s.replace(/\r\n/g, "\n");
@@ -136,8 +151,22 @@ export function parseReferenceFrontMatter(markdown) {
   return entry;
 }
 
+export function parseReferenceBody(markdown) {
+  const normalized = normalizeNewlines(markdown);
+  const body = normalized.replace(/^---\n[\s\S]*?\n---\s*/, "").trim();
+  if (!body) return "";
+  // Keep a concise excerpt (max ~520 chars) for BM25 indexing & prompt grounding
+  // without bloating the embedded corpus with long tables already on the API card.
+  const compact = body.replace(/\n{3,}/g, "\n\n").trim();
+  if (compact.length <= 520) return compact;
+  const cut = compact.slice(0, 520);
+  const lastBreak = Math.max(cut.lastIndexOf("\n\n"), cut.lastIndexOf("\n"), cut.lastIndexOf(" "));
+  return (lastBreak > 240 ? cut.slice(0, lastBreak) : cut).trimEnd() + "...";
+}
+
 export function parseReferenceDocs(referenceDir = REFERENCE_DIR) {
   const byTitle = new Map();
+  const refPages = [];
   let pixelShaderMd = "";
   for (const fname of fs.readdirSync(referenceDir).sort()) {
     if (!fname.endsWith(".md") || fname === "_index.md") continue;
@@ -149,6 +178,23 @@ export function parseReferenceDocs(referenceDir = REFERENCE_DIR) {
     const parsed = parseReferenceFrontMatter(content);
     if (parsed && parsed.title) {
       byTitle.set(parsed.title, parsed);
+      const slug = fname.slice(0, -3);
+      const argSummary = parsed.arguments
+        .map((a) => {
+          const typPart = a.typ ? `: ${a.typ}` : "";
+          const descPart = a.desc ? ` (${cleanDocText(a.desc)})` : "";
+          return `${a.name}${typPart}${descPart}`;
+        })
+        .join(", ");
+      refPages.push({
+        slug,
+        title: parsed.title,
+        category: parsed.category || "Reference",
+        description: cleanDocText(parsed.description || ""),
+        arguments: argSummary,
+        body: parseReferenceBody(content),
+        url: `${DOCS_REFERENCE_BASE_URL}${slug}/`,
+      });
     }
   }
 
@@ -189,7 +235,7 @@ export function parseReferenceDocs(referenceDir = REFERENCE_DIR) {
     }
   }
 
-  return { byTitle, wgslDocs, uniformDocs };
+  return { byTitle, refPages, wgslDocs, uniformDocs };
 }
 
 function simplifyWgslCategory(heading) {
@@ -662,7 +708,7 @@ export function buildCatalogue() {
   const shaderLibWgsl = fs.readFileSync(SHADER_LIB_WGSL_PATH, "utf8");
 
   const { preludeNames, symbols, enumVariants, methods } = parseSketchLib(sketchSrc);
-  const { byTitle, wgslDocs, uniformDocs } = parseReferenceDocs(REFERENCE_DIR);
+  const { byTitle, refPages, wgslDocs, uniformDocs } = parseReferenceDocs(REFERENCE_DIR);
   const { helperNames, wgslSignatures, uniformNames, uniformTypes } = parseShaderSources(
     shaderRs,
     shaderLibWgsl,
@@ -855,7 +901,135 @@ export function buildCatalogue() {
     rustMethodItems,
     wgslItems,
     wgslUniforms,
+    refPages,
   };
+}
+
+export function buildCoachApiCard(cat) {
+  const lines = [
+    "Hipparchia API Card (Rust + WGSL, offline creative coding framework):",
+    "Rules: canvas max 128x128; gray 0..=127 (u8) + 1 HighlightColor; 128 KB GIF budget; `use hipparchia::prelude::*;`; stateful sketches use `#[derive(Default)] struct Name { ... } impl Sketch for Name { fn setup(&mut self) {} fn draw(&mut self) {} } sketch!(Name);` or stateless `fn draw() {} sketch!(fn draw);`; coordinates/sizes are `f32`; trig (`sin`/`cos`/`tan`/`rotate`) uses degrees; shaders use WGSL (not GLSL) with `fn shade(uv: vec2f, color: vec4f) -> vec4f`.",
+    "",
+    "Rust prelude:",
+  ];
+
+  const preludeItems = cat.rustItems.filter(
+    (item) =>
+      item.kind !== "keyword" &&
+      item.kind !== "enum" &&
+      item.kind !== "struct" &&
+      item.kind !== "trait",
+  );
+  for (const item of preludeItems) {
+    lines.push(`- ${item.signature}`);
+  }
+
+  lines.push("", "Enums & constructors:");
+  const pathGroups = new Map();
+  for (const p of cat.rustPathItems) {
+    if (!pathGroups.has(p.owner)) pathGroups.set(p.owner, []);
+    pathGroups.get(p.owner).push(p.kind === "variant" ? p.label : p.signature);
+  }
+  for (const [owner, entries] of pathGroups) {
+    lines.push(`- ${owner}: ${entries.join(", ")}`);
+  }
+
+  lines.push("", "Methods (List<T>, Thing, PixelShader):");
+  const methodGroups = new Map();
+  for (const m of cat.rustMethodItems) {
+    if (!methodGroups.has(m.owner)) methodGroups.set(m.owner, []);
+    methodGroups.get(m.owner).push(m.signature.replace(/^fn /, ""));
+  }
+  for (const [owner, entries] of methodGroups) {
+    lines.push(`- ${owner}: ${entries.join("; ")}`);
+  }
+
+  lines.push("", "WGSL uniforms (`u`):");
+  lines.push(`- ${cat.wgslUniforms.map((u) => u.signature).join(", ")}`);
+
+  lines.push("", "WGSL helpers (auto-available in PixelShader):");
+  const wgslGroups = new Map();
+  for (const h of cat.wgslItems.filter((item) => item.kind === "wgsl_fn")) {
+    const grp = h.category || "WGSL";
+    if (!wgslGroups.has(grp)) wgslGroups.set(grp, []);
+    wgslGroups.get(grp).push(h.signature.replace(/^fn /, ""));
+  }
+  for (const [grp, sigs] of wgslGroups) {
+    lines.push(`- ${grp}: ${sigs.join("; ")}`);
+  }
+
+  return lines.join("\n");
+}
+
+export function generateRustCoachCatalogue(cat) {
+  const apiCard = buildCoachApiCard(cat);
+  const lines = [
+    "// @generated by scripts/generate-completions.mjs from:",
+    "//   - crates/hipparchia-sketch/src/lib.rs",
+    "//   - docs/content/reference/*.md",
+    "//   - crates/hipparchia-core/src/shader.rs",
+    "//   - crates/hipparchia-core/src/shader_lib.wgsl",
+    "// Do not edit by hand; run `node scripts/generate-completions.mjs`.",
+    "",
+    "/// Compact signature-only Hipparchia API card (~1.3K tokens) for local Coach grounding.",
+    `pub const COACH_API_CARD: &str = ${rustStr(apiCard)};`,
+    "",
+    "/// Reference page entry extracted from `docs/content/reference/*.md` for BM25 retrieval.",
+    "#[derive(Debug, Clone, Copy, PartialEq, Eq)]",
+    "pub struct CoachRefDoc {",
+    "    pub slug: &'static str,",
+    "    pub title: &'static str,",
+    "    pub category: &'static str,",
+    "    pub description: &'static str,",
+    "    pub arguments: &'static str,",
+    "    pub body: &'static str,",
+    "    pub url: &'static str,",
+    "}",
+    "",
+    "pub const COACH_REFERENCE_DOCS: &[CoachRefDoc] = &[",
+  ];
+
+  for (const doc of cat.refPages) {
+    lines.push("    CoachRefDoc {");
+    lines.push(`        slug: ${rustStr(doc.slug)},`);
+    lines.push(`        title: ${rustStr(doc.title)},`);
+    lines.push(`        category: ${rustStr(doc.category)},`);
+    lines.push(`        description: ${rustStr(doc.description)},`);
+    lines.push(`        arguments: ${rustStr(doc.arguments)},`);
+    lines.push(`        body: ${rustStr(doc.body)},`);
+    lines.push(`        url: ${rustStr(doc.url)},`);
+    lines.push("    },");
+  }
+  lines.push("];", "");
+  return lines.join("\n");
+}
+
+export function generateTsCoachCatalogue(cat) {
+  const apiCard = buildCoachApiCard(cat);
+  const lines = [
+    "// @generated by scripts/generate-completions.mjs from:",
+    "//   - crates/hipparchia-sketch/src/lib.rs",
+    "//   - docs/content/reference/*.md",
+    "//   - crates/hipparchia-core/src/shader.rs",
+    "//   - crates/hipparchia-core/src/shader_lib.wgsl",
+    "// Do not edit by hand; run `node scripts/generate-completions.mjs`.",
+    "",
+    `export const COACH_API_CARD: string = ${JSON.stringify(apiCard)};`,
+    "",
+    "export interface CoachRefDoc {",
+    "  readonly slug: string;",
+    "  readonly title: string;",
+    "  readonly category: string;",
+    "  readonly description: string;",
+    "  readonly arguments: string;",
+    "  readonly body: string;",
+    "  readonly url: string;",
+    "}",
+    "",
+    `export const COACH_REFERENCE_DOCS: ReadonlyArray<CoachRefDoc> = ${JSON.stringify(cat.refPages, null, 2)};`,
+    "",
+  ];
+  return lines.join("\n");
 }
 
 function rustStr(s) {
@@ -1103,10 +1277,14 @@ function main() {
   const catalogue = buildCatalogue();
   const rustOut = generateRustCatalogue(catalogue);
   const tsOut = generateTsCatalogue(catalogue);
+  const rustCoachOut = generateRustCoachCatalogue(catalogue);
+  const tsCoachOut = generateTsCoachCatalogue(catalogue);
 
   const outputs = [
     [RUST_OUTPUT_PATH, rustOut],
     [TS_OUTPUT_PATH, tsOut],
+    [RUST_COACH_OUTPUT_PATH, rustCoachOut],
+    [TS_COACH_OUTPUT_PATH, tsCoachOut],
   ];
 
   if (checkOnly) {

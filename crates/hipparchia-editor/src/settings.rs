@@ -13,6 +13,15 @@ pub struct EditorSettings {
     /// Optional explicit theme override (`Some(true)` = dark, `Some(false)` = light,
     /// `None` = follow system preference).
     pub dark_mode: Option<bool>,
+    /// Teacher/instructor switch (`ai=off`): hides the local AI Coach completely
+    /// while keeping static API/WGSL autocomplete active.
+    pub ai_disabled: bool,
+    /// Whether the user has completed the one-time local AI Coach opt-in prompt.
+    pub ai_opted_in: bool,
+    /// Optional configured local OpenAI-compatible base URL (default `http://localhost:11434/v1`).
+    pub ai_endpoint: Option<String>,
+    /// Optional configured local model name (default `qwen2.5-coder:1.5b`).
+    pub ai_model: Option<String>,
 }
 
 impl EditorSettings {
@@ -73,6 +82,23 @@ impl EditorSettings {
                     "light" => settings.dark_mode = Some(false),
                     _ => {}
                 },
+                "ai" => match value.to_ascii_lowercase().as_str() {
+                    "off" | "disabled" | "false" | "0" => settings.ai_disabled = true,
+                    "on" | "enabled" | "true" | "1" => settings.ai_disabled = false,
+                    _ => {}
+                },
+                "ai_opted_in" => {
+                    settings.ai_opted_in = matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "true" | "1" | "yes" | "on"
+                    );
+                }
+                "ai_endpoint" if !value.is_empty() => {
+                    settings.ai_endpoint = Some(value.to_string());
+                }
+                "ai_model" if !value.is_empty() => {
+                    settings.ai_model = Some(value.to_string());
+                }
                 _ => {}
             }
         }
@@ -86,6 +112,22 @@ impl EditorSettings {
         }
         if let Some(dark) = self.dark_mode {
             out.push_str(&format!("theme={}\n", if dark { "dark" } else { "light" }));
+        }
+        if self.ai_disabled {
+            out.push_str("ai=off\n");
+        }
+        if self.ai_opted_in {
+            out.push_str("ai_opted_in=true\n");
+        }
+        if let Some(endpoint) = &self.ai_endpoint {
+            if !endpoint.trim().is_empty() {
+                out.push_str(&format!("ai_endpoint={}\n", endpoint.trim()));
+            }
+        }
+        if let Some(model) = &self.ai_model {
+            if !model.trim().is_empty() {
+                out.push_str(&format!("ai_model={}\n", model.trim()));
+            }
         }
         out
     }
@@ -105,14 +147,30 @@ mod tests {
         let original = EditorSettings {
             my_sketches_dir: Some(temp.path().join("my-sketches")),
             dark_mode: Some(false),
+            ai_disabled: true,
+            ai_opted_in: true,
+            ai_endpoint: Some("http://localhost:8080/v1".to_string()),
+            ai_model: Some("llama3.2:1b".to_string()),
         };
         original.save_to(&file).expect("save settings");
 
         let raw = fs::read_to_string(&file).expect("read plain text");
         assert!(raw.contains("my_sketches_dir="));
         assert!(raw.contains("theme=light"));
+        assert!(raw.contains("ai=off"));
+        assert!(raw.contains("ai_endpoint=http://localhost:8080/v1"));
+        assert!(raw.contains("ai_model=llama3.2:1b"));
 
         let loaded = EditorSettings::load_from(&file);
         assert_eq!(loaded, original);
+    }
+
+    #[test]
+    fn settings_ai_off_enables_teacher_switch() {
+        let parsed = EditorSettings::parse_text("# workshop lock\nai=off\n");
+        assert!(parsed.ai_disabled);
+        let default = EditorSettings::parse_text("theme=dark\n");
+        assert!(!default.ai_disabled);
+        assert!(!default.ai_opted_in);
     }
 }

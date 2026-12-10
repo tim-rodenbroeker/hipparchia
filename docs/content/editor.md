@@ -97,6 +97,25 @@ Both the desktop and web editors include built-in Rust and WGSL autocomplete bac
 - **Quick docs** appear when hovering over a Hipparchia symbol or by pressing `F2` at the cursor, showing the signature, description, and arguments.
 - **Live WGSL shader checking** validates `PixelShader::new(r#"..."#)` strings as you type using `naga` (matching runtime validation). Shader errors map directly to the offending line in your Rust file and appear in the `[PROBLEMS]` tab and line-number gutter alongside compiler diagnostics without blocking compilation.
 
+## Local AI Coach (opt-in)
+
+Both the desktop and web editors include an optional **Coach** panel grounded in Hipparchia's prelude API card and reference docs. It is **off by default**, runs **locally only** (your sketch code is never sent to cloud services), and stays completely hidden and inert until you opt in via `[AI:OFF]` in the top bar (or `Ctrl/Cmd+K`).
+
+- **Modes**:
+  - `[HINT]` *(default)* — gives a short nudge and a link to the relevant Hipparchia reference page without writing out the full answer.
+  - `[EXPLAIN]` — explains what a compiler or shader error means and why it happens. While Coach is open, every row in `[PROBLEMS]` also offers an `[EXPLAIN]` button.
+  - `[CODE]` — suggests a minimal fix and compiles it through the editor's own Rust compiler before `[APPLY]` appears. If the suggestion does not build, `[APPLY]` is not shown.
+- **Desktop setup (local OpenAI-compatible server)**: Desktop Coach connects only to a localhost server you run (`http://localhost:11434/v1` by default) and lists available models via `GET /v1/models` so you can pick any local model. For example, with [Ollama](https://ollama.com):
+
+```bash
+ollama serve
+ollama pull qwen2.5-coder:1.5b
+```
+
+  You can also point the Coach `[CFG]` drawer (or `ai_endpoint=` / `ai_model=` in `settings.txt`) at LM Studio (`http://localhost:1234/v1`) or `llama-server` (`http://localhost:8080/v1`).
+- **Web editor setup (in-browser WebGPU)**: On browsers with WebGPU support, enabling `[AI:OFF]` opens an opt-in dialog listing local models (including `Qwen2.5-Coder 1.5B` default, `Qwen2.5-Coder 0.5B`, `Qwen3.5 2B`, `SmolLM2 1.7B`, and `Llama 3.2 1B`), their download sizes, and a browser storage check. WebLLM is loaded lazily only after opt-in, weights are cached by the browser (never precached by the PWA), and `[REMOVE]` deletes the downloaded model. Without WebGPU, the Coach UI stays hidden.
+- **Teacher / workshop switch**: Pass `--no-ai` to the desktop editor, add `?ai=off` to the web editor URL, or add `ai=off` to `settings.txt` to hide the Coach completely while keeping static API/WGSL autocomplete and live shader checking active.
+
 ## Themes and syntax colors
 
 The editor uses a monochrome terminal interface with Dark and Light themes (inverted black, white, and grays) that initially follows your system preference. Click `[THEME:DARK]` / `[THEME:LIGHT]` or press `Ctrl/Cmd+I` to switch; the choice is saved in `settings.txt`.
@@ -115,6 +134,7 @@ Press `F1` or `Ctrl/Cmd+/` at any time to open the built-in Help overlay.
 | `Ctrl/Cmd+D` | Global | Duplicate active read-only example into My Sketches |
 | `Ctrl/Cmd+B` | Global | Toggle Explorer sidebar |
 | `Ctrl/Cmd+J` | Global | Toggle Output pane |
+| `Ctrl/Cmd+K` | Global | Toggle opt-in local AI Coach panel (when not disabled) |
 | `Ctrl/Cmd+1` | Global | Focus Explorer pane |
 | `Ctrl/Cmd+2` | Global | Focus Code editor pane |
 | `Ctrl/Cmd+3` | Global | Focus Render preview pane |

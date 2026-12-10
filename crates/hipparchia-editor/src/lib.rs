@@ -1,5 +1,8 @@
 pub mod app;
 pub mod autocomplete;
+pub mod coach;
+pub mod coach_catalogue;
+pub mod coach_ui;
 pub mod code_editor;
 pub mod compiler;
 pub mod completion_catalogue;

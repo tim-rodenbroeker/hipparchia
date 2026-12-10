@@ -20,6 +20,8 @@ const SHELL_ASSETS = [
   "./icons/icon-maskable-512.png",
   "./dist/editor.js",
   "./dist/autocomplete.js",
+  "./dist/coach.js",
+  "./dist/coach_catalogue.js",
   "./dist/completion_catalogue.js",
   "./dist/deeplink.js",
   "./dist/diagnostics.js",

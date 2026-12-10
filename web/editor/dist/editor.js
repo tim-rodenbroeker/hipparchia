@@ -1,5 +1,6 @@
 import { initHipparchia, loadSketch, validate_wgsl_shader, } from "../../pkg/dist/index.js";
 import { applyCompletionInsert, buildWgslDiagnostics, extractWgslBlocks, kindBadge, lookupDocAtCursor, mergeDiagnostics, queryCompletions, } from "./autocomplete.js";
+import { assembleCoachPrompt, checkStorageForModel, COACH_WEB_MODELS, defaultCoachModel, detectWebGpuSupport, FakeCoachBackend, findCoachModel, formatSizeMB, isWebLlmRuntimeLoaded, parseAiPolicy, verifyCodeFixWith, WebLlmCoachBackend, } from "./coach.js";
 import { appendSketchMacro, detectMissingSketchMacro, hasMissingMainError, lineColToOffset, offsetToLineCol, parseRustcDiagnostics, } from "./diagnostics.js";
 import { renderHighlightedCodeHtml } from "./syntax.js";
 import { buildExampleUrl, resolveInitialDocument } from "./deeplink.js";
@@ -24,6 +25,7 @@ const exampleSelect = document.getElementById("example-select");
 const btnReset = document.getElementById("btn-reset");
 const btnExplorer = document.getElementById("btn-explorer");
 const btnAuto = document.getElementById("btn-auto");
+const btnAi = document.getElementById("btn-ai");
 const btnOutput = document.getElementById("btn-output");
 const btnTheme = document.getElementById("btn-theme");
 const btnHelp = document.getElementById("btn-help");
@@ -40,6 +42,8 @@ const splitExplorerCode = document.getElementById("split-explorer-code");
 const paneCode = document.getElementById("pane-code");
 const splitCodeRender = document.getElementById("split-code-render");
 const paneRender = document.getElementById("pane-render");
+const splitRenderCoach = document.getElementById("split-render-coach");
+const paneCoach = document.getElementById("pane-coach");
 const splitOutput = document.getElementById("split-output");
 const paneOutput = document.getElementById("pane-output");
 // Explorer
@@ -111,6 +115,40 @@ const docPopupEl = document.getElementById("doc-popup");
 const docPopupCategoryEl = document.getElementById("doc-popup-category");
 const docPopupSigEl = document.getElementById("doc-popup-sig");
 const docPopupBodyEl = document.getElementById("doc-popup-body");
+// Local AI Coach panel & opt-in modal
+const coachModeHintBtn = document.getElementById("coach-mode-hint");
+const coachModeExplainBtn = document.getElementById("coach-mode-explain");
+const coachModeCodeBtn = document.getElementById("coach-mode-code");
+const btnCoachModel = document.getElementById("btn-coach-model");
+const btnCoachClose = document.getElementById("btn-coach-close");
+const coachModelLabelEl = document.getElementById("coach-model-label");
+const coachStatusLabelEl = document.getElementById("coach-status-label");
+const btnCoachRemove = document.getElementById("btn-coach-remove");
+const coachProgressWrap = document.getElementById("coach-progress-wrap");
+const coachProgressText = document.getElementById("coach-progress-text");
+const coachProgressFill = document.getElementById("coach-progress-fill");
+const coachBodyEl = document.getElementById("coach-body");
+const coachDiagBannerEl = document.getElementById("coach-diag-banner");
+const coachErrorBoxEl = document.getElementById("coach-error-box");
+const coachIntroEl = document.getElementById("coach-intro");
+const coachResponseEl = document.getElementById("coach-response");
+const coachRefsEl = document.getElementById("coach-refs");
+const coachVerifyBoxEl = document.getElementById("coach-verify-box");
+const coachVerifyStatusEl = document.getElementById("coach-verify-status");
+const coachVerifyDetailEl = document.getElementById("coach-verify-detail");
+const btnCoachApply = document.getElementById("btn-coach-apply");
+const coachForm = document.getElementById("coach-form");
+const coachInputEl = document.getElementById("coach-input");
+const btnCoachAsk = document.getElementById("btn-coach-ask");
+const btnCoachStop = document.getElementById("btn-coach-stop");
+const coachOptInBackdrop = document.getElementById("coach-optin-backdrop");
+const btnCoachOptInClose = document.getElementById("btn-coach-optin-close");
+const coachModelListEl = document.getElementById("coach-model-list");
+const coachStorageInfoEl = document.getElementById("coach-storage-info");
+const coachStorageWarnEl = document.getElementById("coach-storage-warn");
+const btnCoachOptInCancel = document.getElementById("btn-coach-optin-cancel");
+const btnCoachOptInRemove = document.getElementById("btn-coach-optin-remove");
+const btnCoachOptInEnable = document.getElementById("btn-coach-optin-enable");
 // Editor state
 let worker = null;
 let toolchainReady = false;
@@ -168,6 +206,28 @@ let runtimeError = null;
 let gifExportError = null;
 let sketchLogs = [];
 let preloadedImages = [];
+// Local AI Coach state (opt-in, off by default; hidden without WebGPU or with ?ai=off)
+let aiPolicy = "allowed";
+let webGpuAvailable = false;
+let coachBackend = new WebLlmCoachBackend();
+let coachOptedIn = false;
+let coachOpen = false;
+let coachOptInOpen = false;
+let coachMode = "hint";
+let coachSelectedModelId = defaultCoachModel().id;
+let coachDraftModelId = coachSelectedModelId;
+let coachLoadingModel = false;
+let coachStreaming = false;
+let coachVerifying = false;
+let coachRequestSeq = 0;
+let coachAbortController = null;
+let coachResponseText = "";
+let coachErrorText = null;
+let coachFocusedDiagSummary = null;
+let coachRetrievedDocs = [];
+let coachCodeVerify = null;
+let coachLastContext = null;
+const coachVerifyJobs = new Map();
 // Runner & playback state
 let runner = null;
 let lastFrame = null;
@@ -419,9 +479,356 @@ function updateTopBarButtons() {
     btnReset.hidden = !isSourceModifiedFromExample();
     btnExplorer.textContent = explorerOpen ? "[EXPLORER*]" : "[EXPLORER]";
     btnAuto.textContent = autoCompile ? "[AUTO:ON]" : "[AUTO:OFF]";
+    const showAi = isCoachAvailable();
+    btnAi.hidden = !showAi;
+    btnAi.textContent = coachOpen ? "[AI:ON]" : "[AI:OFF]";
     btnOutput.textContent = outputOpen ? "[OUTPUT*]" : "[OUTPUT]";
     btnTheme.textContent = currentTheme() === "dark" ? "[THEME:DARK]" : "[THEME:LIGHT]";
     btnHelp.textContent = helpOpen ? "[HELP*]" : "[HELP:F1]";
+}
+// ---------------------------------------------------------------------------
+// Local AI Coach (opt-in WebLLM over WebGPU, lazy-loaded only on opt-in)
+// ---------------------------------------------------------------------------
+function isCoachAvailable() {
+    if (aiPolicy === "off")
+        return false;
+    if (coachBackend.kind === "fake")
+        return true;
+    return webGpuAvailable;
+}
+function cancelActiveCoachRequest() {
+    coachRequestSeq += 1;
+    if (coachAbortController) {
+        coachAbortController.abort();
+        coachAbortController = null;
+    }
+    coachBackend.interrupt();
+    coachStreaming = false;
+    coachVerifying = false;
+}
+function setCoachOpen(open) {
+    const next = open && isCoachAvailable();
+    if (!next) {
+        cancelActiveCoachRequest();
+    }
+    coachOpen = next;
+    paneCoach.classList.toggle("is-hidden", !next);
+    splitRenderCoach.classList.toggle("is-hidden", !next);
+    updateTopBarButtons();
+    renderDiagnosticsList();
+    renderCoachPane();
+    applyCanvasSize();
+}
+function setCoachOptInOpen(open) {
+    coachOptInOpen = open && isCoachAvailable();
+    coachOptInBackdrop.hidden = !coachOptInOpen;
+    if (coachOptInOpen) {
+        coachDraftModelId = coachSelectedModelId;
+        renderCoachOptInDialog();
+        void updateCoachStorageEstimate();
+    }
+}
+function renderCoachOptInDialog() {
+    const frag = document.createDocumentFragment();
+    const lowRam = typeof navigator !== "undefined" &&
+        typeof navigator.deviceMemory === "number" &&
+        (navigator.deviceMemory ?? 16) <= 8;
+    for (const m of COACH_WEB_MODELS) {
+        const label = document.createElement("label");
+        label.className =
+            m.id === coachDraftModelId ? "coach-model-option is-selected" : "coach-model-option";
+        const radio = document.createElement("input");
+        radio.type = "radio";
+        radio.name = "coach-model";
+        radio.value = m.id;
+        radio.checked = m.id === coachDraftModelId;
+        radio.addEventListener("change", () => {
+            coachDraftModelId = m.id;
+            renderCoachOptInDialog();
+            void updateCoachStorageEstimate();
+        });
+        const main = document.createElement("div");
+        main.className = "coach-model-option-main";
+        const title = document.createElement("div");
+        const tag = m.note ? ` [${m.note}]` : "";
+        const lowRamTip = lowRam && m.downloadMB <= 350 ? " (recommended for <=8 GB RAM)" : "";
+        title.textContent = `${m.label}${tag}${lowRamTip}`;
+        const meta = document.createElement("div");
+        meta.className = "small muted";
+        meta.textContent = `Download: ~${formatSizeMB(m.downloadMB)} | VRAM: ~${formatSizeMB(m.vramMB)} | ${m.recommendedRamGB}+ GB RAM | ${m.license}`;
+        main.append(title, meta);
+        label.append(radio, main);
+        frag.appendChild(label);
+    }
+    coachModelListEl.replaceChildren(frag);
+    btnCoachOptInRemove.hidden = !coachOptedIn;
+    btnCoachOptInEnable.textContent = coachBackend.isModelLoaded(coachDraftModelId)
+        ? "[ENABLE]"
+        : "[DOWNLOAD & ENABLE]";
+}
+async function updateCoachStorageEstimate() {
+    const model = findCoachModel(coachDraftModelId);
+    coachStorageInfoEl.textContent = "Checking browser storage...";
+    coachStorageWarnEl.hidden = true;
+    const est = await checkStorageForModel(model);
+    coachStorageInfoEl.textContent = est.summaryText;
+    if (!est.sufficientForModel) {
+        coachStorageWarnEl.hidden = false;
+        coachStorageWarnEl.textContent = `Low free browser storage for ${model.label} (~${formatSizeMB(model.downloadMB)} needed). Pick a smaller model or free space first.`;
+    }
+}
+async function confirmCoachOptIn() {
+    if (!isCoachAvailable())
+        return;
+    const model = findCoachModel(coachDraftModelId);
+    coachSelectedModelId = model.id;
+    coachOptedIn = true;
+    storageSet("coachOptedIn", "true");
+    storageSet("coachModel", model.id);
+    setCoachOptInOpen(false);
+    setCoachOpen(true);
+    await ensureCoachModelLoaded();
+}
+async function ensureCoachModelLoaded() {
+    if (!isCoachAvailable())
+        return false;
+    const model = findCoachModel(coachSelectedModelId);
+    if (coachBackend.isModelLoaded(model.id)) {
+        return true;
+    }
+    coachLoadingModel = true;
+    coachErrorText = null;
+    coachProgressWrap.hidden = false;
+    coachProgressText.textContent = `Loading ${model.label}...`;
+    coachProgressFill.style.width = "4%";
+    renderCoachPane();
+    try {
+        await coachBackend.loadModel(model.id, (p) => {
+            const pct = Math.max(0, Math.min(100, Math.round(p.progress * 100)));
+            coachProgressText.textContent = p.text || `Downloading ${model.label}... ${pct}%`;
+            coachProgressFill.style.width = `${Math.max(2, pct)}%`;
+        });
+        coachLoadingModel = false;
+        coachProgressWrap.hidden = true;
+        renderCoachPane();
+        return true;
+    }
+    catch (err) {
+        coachLoadingModel = false;
+        coachProgressWrap.hidden = true;
+        coachErrorText = `Failed to load local model ${model.label}: ${String(err)}`;
+        renderCoachPane();
+        return false;
+    }
+}
+async function removeCoachModel() {
+    cancelActiveCoachRequest();
+    const modelId = coachSelectedModelId;
+    coachLoadingModel = false;
+    coachProgressWrap.hidden = true;
+    await coachBackend.removeModel(modelId);
+    coachOptedIn = false;
+    coachResponseText = "";
+    coachErrorText = null;
+    coachRetrievedDocs = [];
+    coachCodeVerify = null;
+    coachFocusedDiagSummary = null;
+    coachLastContext = null;
+    storageRemove("coachOptedIn");
+    setCoachOptInOpen(false);
+    setCoachOpen(false);
+}
+function toggleCoachButton() {
+    if (!isCoachAvailable())
+        return;
+    if (coachOpen) {
+        setCoachOpen(false);
+        return;
+    }
+    if (!coachOptedIn || !coachBackend.isModelLoaded(coachSelectedModelId)) {
+        setCoachOptInOpen(true);
+        return;
+    }
+    setCoachOpen(true);
+}
+function compileCandidateViaWorker(candidateSource) {
+    if (!toolchainReady || !worker) {
+        return Promise.resolve({
+            ok: false,
+            error: "In-browser Rust compiler is not ready yet.",
+        });
+    }
+    return new Promise((resolve) => {
+        const id = nextJobId++;
+        coachVerifyJobs.set(id, resolve);
+        worker.postMessage({
+            type: "compile",
+            id,
+            source: candidateSource,
+            filename: currentFilename(),
+        });
+    });
+}
+async function runCoachRequest(mode, question, focusedDiagnostic) {
+    if (!isCoachAvailable() || !coachOpen)
+        return;
+    cancelActiveCoachRequest();
+    coachMode = mode;
+    const mySeq = coachRequestSeq;
+    const abort = new AbortController();
+    coachAbortController = abort;
+    coachErrorText = null;
+    coachResponseText = "";
+    coachCodeVerify = null;
+    coachFocusedDiagSummary = focusedDiagnostic
+        ? `line ${focusedDiagnostic.line}:${focusedDiagnostic.col} ${focusedDiagnostic.code
+            ? `[${focusedDiagnostic.code}] ${focusedDiagnostic.message}`
+            : focusedDiagnostic.message}`
+        : null;
+    const promptCtx = {
+        mode,
+        question,
+        sketchSource: codeEl.value,
+        diagnostics: [...currentDiagnostics],
+        focusedDiagnostic,
+    };
+    const assembled = assembleCoachPrompt(promptCtx);
+    coachRetrievedDocs = assembled.retrievedDocs;
+    coachLastContext = promptCtx;
+    renderCoachPane();
+    const ready = await ensureCoachModelLoaded();
+    if (!ready || mySeq !== coachRequestSeq || abort.signal.aborted) {
+        return;
+    }
+    coachStreaming = true;
+    renderCoachPane();
+    try {
+        const full = await coachBackend.streamChat({
+            modelId: coachSelectedModelId,
+            prompt: assembled,
+            signal: abort.signal,
+            onDelta: (chunk) => {
+                if (mySeq !== coachRequestSeq || abort.signal.aborted)
+                    return;
+                coachResponseText += chunk;
+                coachResponseEl.hidden = false;
+                coachIntroEl.hidden = true;
+                coachResponseEl.textContent = coachResponseText;
+                coachBodyEl.scrollTop = coachBodyEl.scrollHeight;
+            },
+        });
+        if (mySeq !== coachRequestSeq || abort.signal.aborted) {
+            return;
+        }
+        coachStreaming = false;
+        if (!coachResponseText && full) {
+            coachResponseText = full;
+        }
+        if (mode === "code") {
+            coachVerifying = true;
+            renderCoachPane();
+            const verify = await verifyCodeFixWith(coachResponseText, compileCandidateViaWorker);
+            if (mySeq !== coachRequestSeq || abort.signal.aborted) {
+                return;
+            }
+            coachVerifying = false;
+            coachCodeVerify = verify;
+        }
+        renderCoachPane();
+    }
+    catch (err) {
+        if (mySeq !== coachRequestSeq || abort.signal.aborted) {
+            return;
+        }
+        coachStreaming = false;
+        coachVerifying = false;
+        coachErrorText = `Coach error: ${String(err)}`;
+        renderCoachPane();
+    }
+}
+function renderCoachPane() {
+    const model = findCoachModel(coachSelectedModelId);
+    coachModelLabelEl.textContent = model.label;
+    coachModeHintBtn.textContent = coachMode === "hint" ? "[HINT*]" : "[HINT]";
+    coachModeExplainBtn.textContent = coachMode === "explain" ? "[EXPLAIN*]" : "[EXPLAIN]";
+    coachModeCodeBtn.textContent = coachMode === "code" ? "[CODE*]" : "[CODE]";
+    coachModeHintBtn.classList.toggle("muted-btn", coachMode !== "hint");
+    coachModeExplainBtn.classList.toggle("muted-btn", coachMode !== "explain");
+    coachModeCodeBtn.classList.toggle("muted-btn", coachMode !== "code");
+    coachStatusLabelEl.textContent = coachLoadingModel
+        ? "LOADING..."
+        : coachStreaming
+            ? "STREAMING..."
+            : coachVerifying
+                ? "VERIFYING..."
+                : coachBackend.isModelLoaded(model.id)
+                    ? "READY"
+                    : "LOCAL";
+    coachDiagBannerEl.hidden = coachFocusedDiagSummary === null;
+    if (coachFocusedDiagSummary !== null) {
+        coachDiagBannerEl.textContent = `DIAG: ${coachFocusedDiagSummary}`;
+    }
+    coachErrorBoxEl.hidden = coachErrorText === null;
+    if (coachErrorText !== null) {
+        coachErrorBoxEl.textContent = coachErrorText;
+    }
+    const hasText = coachResponseText.length > 0;
+    coachResponseEl.hidden = !hasText;
+    coachResponseEl.textContent = coachResponseText;
+    coachIntroEl.hidden = hasText || coachStreaming || coachLoadingModel;
+    if (!coachIntroEl.hidden) {
+        coachIntroEl.textContent =
+            coachMode === "hint"
+                ? "HINT mode: short nudge + reference link (no full code).\nClick [EXPLAIN] on any problem below, or ask about your sketch."
+                : coachMode === "explain"
+                    ? "EXPLAIN mode: beginner-friendly explanation of errors and Hipparchia APIs.\nClick [EXPLAIN] on any problem below, or ask a question."
+                    : "CODE mode: suggests a minimal fix and compiles it with rustc before [APPLY] appears.";
+    }
+    coachRefsEl.replaceChildren();
+    coachRefsEl.hidden = coachRetrievedDocs.length === 0;
+    if (coachRetrievedDocs.length > 0) {
+        const lbl = document.createElement("span");
+        lbl.className = "muted";
+        lbl.textContent = "REF:";
+        coachRefsEl.appendChild(lbl);
+        for (const doc of coachRetrievedDocs) {
+            const a = document.createElement("a");
+            a.className = "coach-ref-link";
+            a.href = doc.url;
+            a.target = "_blank";
+            a.rel = "noopener noreferrer";
+            a.textContent = `[${doc.title}]`;
+            coachRefsEl.appendChild(a);
+        }
+    }
+    if (coachMode === "code" && (coachVerifying || coachCodeVerify !== null)) {
+        coachVerifyBoxEl.hidden = false;
+        if (coachVerifying) {
+            coachVerifyBoxEl.classList.remove("is-verified");
+            coachVerifyStatusEl.textContent = "[VERIFYING FIX WITH RUSTC...]";
+            btnCoachApply.hidden = true;
+            coachVerifyDetailEl.hidden = true;
+        }
+        else if (coachCodeVerify?.ok) {
+            coachVerifyBoxEl.classList.add("is-verified");
+            coachVerifyStatusEl.textContent = "[BUILDS OK]";
+            btnCoachApply.hidden = false;
+            coachVerifyDetailEl.hidden = true;
+        }
+        else if (coachCodeVerify && !coachCodeVerify.ok) {
+            coachVerifyBoxEl.classList.remove("is-verified");
+            coachVerifyStatusEl.textContent = "No building fix was found.";
+            btnCoachApply.hidden = true;
+            coachVerifyDetailEl.hidden = false;
+            coachVerifyDetailEl.textContent = coachCodeVerify.reason;
+        }
+    }
+    else {
+        coachVerifyBoxEl.hidden = true;
+        btnCoachApply.hidden = true;
+    }
+    btnCoachAsk.hidden = coachStreaming;
+    btnCoachStop.hidden = !coachStreaming;
 }
 function rebuildQuickSelect() {
     exampleSelect.replaceChildren();
@@ -956,6 +1363,19 @@ function renderDiagnosticsList() {
             });
             li.appendChild(fixBtn);
         }
+        if (isCoachAvailable() && coachOpen) {
+            const explainBtn = document.createElement("button");
+            explainBtn.type = "button";
+            explainBtn.className = "diag-explain-btn";
+            explainBtn.textContent = "[EXPLAIN]";
+            explainBtn.title = "Ask local AI Coach to explain this diagnostic";
+            explainBtn.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                selectedDiagIdx = idx;
+                void runCoachRequest("explain", "", diag);
+            });
+            li.appendChild(explainBtn);
+        }
         diagListEl.appendChild(li);
     }
 }
@@ -1351,10 +1771,33 @@ function onWorkerMessage(ev) {
         return;
     }
     if (msg.type === "result") {
+        const verifyCb = coachVerifyJobs.get(msg.id);
+        if (verifyCb) {
+            coachVerifyJobs.delete(msg.id);
+            if (msg.ok) {
+                verifyCb({ ok: true });
+            }
+            else {
+                const diags = parseRustcDiagnostics(msg.stderr || "");
+                const first = diags[0]
+                    ? `line ${diags[0].line}: ${diags[0].code ? `[${diags[0].code}] ` : ""}${diags[0].message}`
+                    : (msg.stderr || "Compilation failed.").split("\n")[0];
+                verifyCb({ ok: false, error: first });
+            }
+            return;
+        }
         void handleCompileResult(msg);
         return;
     }
     if (msg.type === "error") {
+        if (msg.id !== null) {
+            const verifyCb = coachVerifyJobs.get(msg.id);
+            if (verifyCb) {
+                coachVerifyJobs.delete(msg.id);
+                verifyCb({ ok: false, error: msg.message });
+                return;
+            }
+        }
         compiling = false;
         lastCompileOk = false;
         lastCompileStatusText = "WORKER ERROR";
@@ -1857,6 +2300,9 @@ function renderHelpOverlayContent() {
         ["j/k, Enter, Tab", "[Output] Select diagnostic, jump, Problems/Raw"],
         ["Ctrl/Cmd+E / Alt+E", "[Global] Export GIF (download + 128 KB preview)"],
     ];
+    if (aiPolicy !== "off") {
+        moduleShortcuts.push(["Ctrl/Cmd+K", "[Global] Toggle opt-in local AI Coach (WebGPU)"]);
+    }
     const modules = [
         ["syntax", "Rust & WGSL Syntax Highlighting (9-color + greyscale)"],
         ["autocomplete", "Static API + WGSL Autocomplete, Docs & Live WGSL Check"],
@@ -1865,6 +2311,9 @@ function renderHelpOverlayContent() {
         ["gif-export", "GIF Export & 128 KB Budget Preview"],
         ["compiler", "In-Browser rustc.wasm + WebGPU/CPU Runtime"],
     ];
+    if (aiPolicy !== "off") {
+        modules.push(["coach", "Local AI Coach (opt-in WebLLM over WebGPU)"]);
+    }
     const pad = (s, w) => (s.length >= w ? `${s} ` : s.padEnd(w, " "));
     const fmtLines = (items, colW) => items.map(([k, d]) => `  ${pad(k, colW)} ${d}`).join("\n");
     helpBody.replaceChildren();
@@ -1928,6 +2377,24 @@ function bindSplitters() {
         };
         const onUp = () => {
             splitCodeRender.classList.remove("is-dragging");
+            window.removeEventListener("pointermove", onMove);
+            window.removeEventListener("pointerup", onUp);
+        };
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+    });
+    splitRenderCoach.addEventListener("pointerdown", (ev) => {
+        ev.preventDefault();
+        splitRenderCoach.classList.add("is-dragging");
+        const startX = ev.clientX;
+        const startW = paneCoach.getBoundingClientRect().width;
+        const onMove = (e) => {
+            const next = Math.max(260, Math.min(560, startW - (e.clientX - startX)));
+            paneCoach.style.flex = `0 0 ${next}px`;
+            applyCanvasSize();
+        };
+        const onUp = () => {
+            splitRenderCoach.classList.remove("is-dragging");
             window.removeEventListener("pointermove", onMove);
             window.removeEventListener("pointerup", onUp);
         };
@@ -2171,6 +2638,11 @@ function bindEvents() {
         const key = ev.key.toLowerCase();
         // 1. Escape closes active overlay first
         if (ev.key === "Escape") {
+            if (coachOptInOpen) {
+                ev.preventDefault();
+                setCoachOptInOpen(false);
+                return;
+            }
             if (helpOpen) {
                 ev.preventDefault();
                 setHelpOpen(false);
@@ -2226,6 +2698,11 @@ function bindEvents() {
         if (mod && !ev.shiftKey && key === "j") {
             ev.preventDefault();
             setOutputOpen(!outputOpen);
+            return;
+        }
+        if (mod && !ev.shiftKey && key === "k" && isCoachAvailable()) {
+            ev.preventDefault();
+            toggleCoachButton();
             return;
         }
         // 7. GIF Export: Ctrl/Cmd+E or Alt+E
@@ -2385,6 +2862,7 @@ function bindEvents() {
         }
         updateTopBarButtons();
     });
+    btnAi.addEventListener("click", toggleCoachButton);
     btnOutput.addEventListener("click", () => setOutputOpen(!outputOpen));
     btnTheme.addEventListener("click", toggleTheme);
     btnHelp.addEventListener("click", () => setHelpOpen(!helpOpen));
@@ -2503,6 +2981,76 @@ function bindEvents() {
         const blob = new Blob([new Uint8Array(gifPreview.bytes)], { type: "image/gif" });
         triggerBlobDownload(blob, gifPreview.filename);
     });
+    // Coach panel & opt-in modal controls
+    coachModeHintBtn.addEventListener("click", () => {
+        coachMode = "hint";
+        coachCodeVerify = null;
+        if (coachLastContext) {
+            void runCoachRequest("hint", coachLastContext.question, coachLastContext.focusedDiagnostic);
+        }
+        else {
+            renderCoachPane();
+        }
+    });
+    coachModeExplainBtn.addEventListener("click", () => {
+        coachMode = "explain";
+        coachCodeVerify = null;
+        if (coachLastContext) {
+            void runCoachRequest("explain", coachLastContext.question, coachLastContext.focusedDiagnostic);
+        }
+        else {
+            renderCoachPane();
+        }
+    });
+    coachModeCodeBtn.addEventListener("click", () => {
+        coachMode = "code";
+        coachCodeVerify = null;
+        if (coachLastContext) {
+            void runCoachRequest("code", coachLastContext.question, coachLastContext.focusedDiagnostic);
+        }
+        else {
+            renderCoachPane();
+        }
+    });
+    btnCoachModel.addEventListener("click", () => setCoachOptInOpen(true));
+    btnCoachClose.addEventListener("click", () => setCoachOpen(false));
+    btnCoachRemove.addEventListener("click", () => void removeCoachModel());
+    btnCoachStop.addEventListener("click", () => {
+        cancelActiveCoachRequest();
+        renderCoachPane();
+    });
+    btnCoachApply.addEventListener("click", () => {
+        if (!coachCodeVerify || !coachCodeVerify.ok)
+            return;
+        codeEl.value = coachCodeVerify.code;
+        persistCurrentCode();
+        jumpHighlightLine = null;
+        wgslCacheKey = "";
+        runWgslValidationNow();
+        updateCodeView();
+        updateTopBarButtons();
+        updateStatusBar();
+        if (toolchainReady) {
+            requestCompile();
+        }
+    });
+    coachForm.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        const q = coachInputEl.value;
+        coachInputEl.value = "";
+        const diag = q.trim().length === 0
+            ? currentDiagnostics[selectedDiagIdx] ?? currentDiagnostics[0] ?? null
+            : null;
+        void runCoachRequest(coachMode, q, diag);
+    });
+    btnCoachOptInClose.addEventListener("click", () => setCoachOptInOpen(false));
+    btnCoachOptInCancel.addEventListener("click", () => setCoachOptInOpen(false));
+    coachOptInBackdrop.addEventListener("click", (ev) => {
+        if (ev.target === coachOptInBackdrop)
+            setCoachOptInOpen(false);
+    });
+    btnCoachOptInEnable.addEventListener("click", () => void confirmCoachOptIn());
+    btnCoachOptInRemove.addEventListener("click", () => void removeCoachModel());
     // Permacomputing: zero render loop work when tab is backgrounded
     document.addEventListener("visibilitychange", () => {
         if (document.hidden) {
@@ -2658,6 +3206,17 @@ window.__hipparchiaEditor = {
             autocompleteItems: completionItems.map((i) => i.label),
             docPopupOpen,
             wgslWasmReady,
+            aiPolicy,
+            webGpuAvailable,
+            coachAvailable: isCoachAvailable(),
+            coachOpen,
+            coachOptInOpen,
+            coachMode,
+            coachModelId: coachSelectedModelId,
+            coachWebLlmLoaded: isWebLlmRuntimeLoaded(),
+            coachStreaming,
+            coachVerifying,
+            coachApplyVisible: !btnCoachApply.hidden,
         };
     },
     selectExample: (id) => selectExampleById(id, true),
@@ -2676,6 +3235,15 @@ window.__hipparchiaEditor = {
             return null;
         return { fileSize: res.fileSize, frames: res.frames, fps: res.fps };
     },
+    installFakeCoach: (responder) => {
+        coachBackend = new FakeCoachBackend((opts) => responder({
+            mode: coachMode,
+            prompt: opts.prompt.systemPrompt,
+            userPrompt: opts.prompt.userPrompt,
+        }));
+        updateTopBarButtons();
+        renderDiagnosticsList();
+    },
 };
 async function boot() {
     const savedTheme = storageGet("theme");
@@ -2690,6 +3258,13 @@ async function boot() {
     if (savedAuto === "off") {
         autoCompile = false;
     }
+    aiPolicy = parseAiPolicy(window.location.search, storageGet("ai"));
+    coachOptedIn = storageGet("coachOptedIn") === "true";
+    const savedCoachModel = storageGet("coachModel");
+    if (savedCoachModel) {
+        coachSelectedModelId = findCoachModel(savedCoachModel).id;
+        coachDraftModelId = coachSelectedModelId;
+    }
     loadUserSketches();
     renderHelpOverlayContent();
     bindEvents();
@@ -2698,6 +3273,14 @@ async function boot() {
     updatePlaybackHud();
     updateStatusBar();
     renderOutputPane();
+    // Feature-detect WebGPU asynchronously without ever loading WebLLM until opt-in.
+    if (aiPolicy !== "off") {
+        void detectWebGpuSupport().then((supported) => {
+            webGpuAvailable = supported;
+            updateTopBarButtons();
+            renderDiagnosticsList();
+        });
+    }
     if (document.fonts) {
         void document.fonts.ready.then(() => {
             cachedCharWidth = null;

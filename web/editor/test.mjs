@@ -12,8 +12,25 @@ import {
 import {
   buildCatalogue,
   generateRustCatalogue,
+  generateRustCoachCatalogue,
   generateTsCatalogue,
+  generateTsCoachCatalogue,
 } from "../../scripts/generate-completions.mjs";
+import {
+  assembleCoachPrompt,
+  COACH_WEB_MODELS,
+  defaultCoachModel,
+  FakeCoachBackend,
+  isWebLlmRuntimeLoaded,
+  modeSystemInstruction,
+  parseAiPolicy,
+  resetWebLlmRuntimeStateForTest,
+  retrieveReferenceDocs,
+  setWebLlmImporterForTest,
+  verifyCodeFixWith,
+  WebLlmCoachBackend,
+} from "./dist/coach.js";
+import { COACH_API_CARD, COACH_REFERENCE_DOCS } from "./dist/coach_catalogue.js";
 import {
   applyCompletionInsert,
   buildWgslDiagnostics,
@@ -584,4 +601,196 @@ test("buildWgslDiagnostics maps WGSL errors to Rust lines and merges with rustc 
   assert.equal(merged.length, 2);
   assert.equal(merged[0].code, "WGSL"); // errors sorted ahead of warnings
   assert.equal(merged[1].code, "dead_code");
+});
+
+test("generated coach catalogues stay in sync with generate-completions.mjs", () => {
+  const cat = buildCatalogue();
+  const rustCoach = fs.readFileSync(
+    path.join(REPO_ROOT, "crates", "hipparchia-editor", "src", "coach_catalogue.rs"),
+    "utf8",
+  );
+  const tsCoach = fs.readFileSync(
+    path.join(__dirname, "src", "coach_catalogue.ts"),
+    "utf8",
+  );
+  assert.equal(rustCoach, generateRustCoachCatalogue(cat));
+  assert.equal(tsCoach, generateTsCoachCatalogue(cat));
+  assert.ok(COACH_API_CARD.includes("fn rect(x: f32, y: f32, w: f32, h: f32)"));
+  assert.ok(COACH_API_CARD.includes("u.resolution: vec2f"));
+  assert.ok(COACH_REFERENCE_DOCS.length >= 55);
+});
+
+test("coach prompt assembly includes API card, mode instructions, diagnostics, and no model-specific tokens", () => {
+  const sketch = [
+    "use hipparchia::prelude::*;",
+    "fn draw() {",
+    "    background(0);",
+    "    rect(10, 20, 30, 40);",
+    "}",
+    "sketch!(fn draw);",
+  ].join("\n");
+  const rectDiag = {
+    severity: "error",
+    code: "E0308",
+    message: "mismatched types",
+    label: "expected `f32`, found integer",
+    file: "sketch.rs",
+    line: 4,
+    col: 10,
+    colEnd: 12,
+  };
+
+  for (const mode of ["hint", "explain", "code"]) {
+    const prompt = assembleCoachPrompt({
+      mode,
+      question: "",
+      sketchSource: sketch,
+      diagnostics: [rectDiag],
+      focusedDiagnostic: rectDiag,
+    });
+    assert.ok(prompt.systemPrompt.includes("Hipparchia API Card"));
+    assert.ok(prompt.systemPrompt.includes("fn rect(x: f32, y: f32, w: f32, h: f32)"));
+    assert.ok(prompt.systemPrompt.includes(modeSystemInstruction(mode)));
+    assert.ok(!prompt.systemPrompt.includes("<|im_start|>"));
+    assert.ok(!prompt.userPrompt.includes("<|im_start|>"));
+    assert.ok(prompt.userPrompt.includes("E0308"));
+    assert.ok(prompt.userPrompt.includes("rect(10, 20, 30, 40);"));
+    assert.ok(prompt.retrievedDocs.length > 0);
+    assert.equal(prompt.retrievedDocs[0].slug, "rect");
+  }
+
+  const hintPrompt = assembleCoachPrompt({
+    mode: "hint",
+    question: "",
+    sketchSource: sketch,
+    diagnostics: [rectDiag],
+    focusedDiagnostic: rectDiag,
+  });
+  assert.ok(hintPrompt.systemPrompt.includes("Do NOT provide the full fixed sketch"));
+});
+
+test("BM25 reference retrieval picks the right page for known errors", () => {
+  const rectHits = retrieveReferenceDocs("E0308 mismatched types expected f32 rect(10, 20, 30, 40)", 3);
+  assert.equal(rectHits[0]?.slug, "rect");
+
+  const sketchHits = retrieveReferenceDocs("E0601 `main` function not found in crate", 3);
+  assert.ok(sketchHits.some((d) => d.slug === "sketch"));
+
+  const shaderHits = retrieveReferenceDocs("WGSL PixelShader fn shade u.time draw_shader", 3);
+  assert.ok(shaderHits.some((d) => d.slug === "pixel_shader"));
+
+  const ditherHits = retrieveReferenceDocs("dither(DitherAlgorithm::Floyd, 3)", 3);
+  assert.ok(ditherHits.some((d) => d.slug === "dither"));
+});
+
+test("CODE compile gate allows APPLY only when fake model fix compiles", async () => {
+  const fakeModel = new FakeCoachBackend(() => [
+    "Use floats:\n```rust\n",
+    "use hipparchia::prelude::*;\nfn draw() { rect(10.0, 20.0, 30.0, 40.0); }\nsketch!(fn draw);\n",
+    "```\n",
+  ]);
+  const model = defaultCoachModel();
+  await fakeModel.loadModel(model.id, () => {});
+  const prompt = assembleCoachPrompt({
+    mode: "code",
+    question: "fix rect",
+    sketchSource: "rect(10, 20, 30, 40);",
+    diagnostics: [],
+    focusedDiagnostic: null,
+  });
+  const reply = await fakeModel.streamChat({
+    modelId: model.id,
+    prompt,
+    signal: new AbortController().signal,
+    onDelta: () => {},
+  });
+
+  const ok = await verifyCodeFixWith(reply, async (src) => ({
+    ok: src.includes("rect(10.0, 20.0, 30.0, 40.0)"),
+    error: "still broken",
+  }));
+  assert.equal(ok.ok, true);
+
+  const fail = await verifyCodeFixWith("```rust\nlet x: u32 = \"bad\";\n```", async () => ({
+    ok: false,
+    error: "line 1: [E0308] mismatched types",
+  }));
+  assert.equal(fail.ok, false);
+
+  const noBlock = await verifyCodeFixWith("Try passing float literals like 10.0.", async () => ({
+    ok: true,
+  }));
+  assert.equal(noBlock.ok, false);
+});
+
+test("teacher off switches (?ai=off and saved ai=off) disable coach", () => {
+  assert.equal(parseAiPolicy("", null), "allowed");
+  assert.equal(parseAiPolicy("?example=dither", null), "allowed");
+  assert.equal(parseAiPolicy("?ai=off", null), "off");
+  assert.equal(parseAiPolicy("?example=dither&ai=OFF", null), "off");
+  assert.equal(parseAiPolicy("?ai=0", null), "off");
+  assert.equal(parseAiPolicy("", "off"), "off");
+});
+
+test("WebLLM is never loaded when Coach is off and loads lazily only after opt-in", async () => {
+  resetWebLlmRuntimeStateForTest();
+  let importCalls = 0;
+  let createCalls = 0;
+  let deletedModel = null;
+
+  setWebLlmImporterForTest(async () => {
+    importCalls += 1;
+    return {
+      async CreateMLCEngine(modelId, opts) {
+        createCalls += 1;
+        opts?.initProgressCallback?.({ progress: 1, text: `loaded ${modelId}` });
+        return {
+          chat: {
+            completions: {
+              async create() {
+                return (async function* () {
+                  yield { choices: [{ delta: { content: "hi" } }] };
+                })();
+              },
+            },
+          },
+          interruptGenerate() {},
+          async unload() {},
+        };
+      },
+      async hasModelInCache() {
+        return false;
+      },
+      async deleteModelAllInfoInCache(modelId) {
+        deletedModel = modelId;
+      },
+    };
+  });
+
+  try {
+    const backend = new WebLlmCoachBackend();
+    assert.equal(isWebLlmRuntimeLoaded(), false);
+    assert.equal(await backend.hasModelCached(defaultCoachModel().id), false);
+    assert.equal(importCalls, 0, "hasModelCached before opt-in must NOT load WebLLM");
+
+    // Opt-in triggers lazy load
+    await backend.loadModel(defaultCoachModel().id, () => {});
+    assert.equal(importCalls, 1);
+    assert.equal(createCalls, 1);
+    assert.equal(isWebLlmRuntimeLoaded(), true);
+
+    // Removing model unloads and clears cached runtime state
+    await backend.removeModel(defaultCoachModel().id);
+    assert.equal(deletedModel, defaultCoachModel().id);
+    assert.equal(isWebLlmRuntimeLoaded(), false);
+  } finally {
+    resetWebLlmRuntimeStateForTest();
+  }
+
+  // Service worker must never precache WebLLM or model weights.
+  const swSrc = fs.readFileSync(path.join(__dirname, "sw.js"), "utf8");
+  assert.ok(!swSrc.includes("web-llm"));
+  assert.ok(!swSrc.includes("mlc-ai"));
+  assert.ok(COACH_WEB_MODELS.length >= 3);
+  assert.ok(COACH_WEB_MODELS.some((m) => !m.id.toLowerCase().includes("qwen")));
 });

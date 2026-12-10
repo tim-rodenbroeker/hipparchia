@@ -1,6 +1,13 @@
 use crate::autocomplete::{
     merge_diagnostics, AutocompletePlugin, AutocompleteState, LiveWgslChecker,
 };
+use crate::coach::{
+    assemble_prompt, spawn_coach_request, spawn_fetch_models, CoachEvent, CoachMode,
+    CoachPromptContext, DEFAULT_COACH_ENDPOINT, DEFAULT_COACH_MODEL,
+};
+use crate::coach_ui::{
+    show_coach_opt_in_dialog, show_coach_panel, CoachAction, CoachPaneState, CoachPlugin,
+};
 use crate::code_editor::show_code_editor;
 use crate::compiler::{BuildEvent, BuildWorker, CompilerConfig};
 use crate::diagnostics::{
@@ -37,7 +44,9 @@ use eframe::egui::{
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -46,6 +55,7 @@ const OPEN_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND
 const NEW_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
 const EXPLORER_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
 const OUTPUT_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::J);
+const COACH_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::K);
 const EXPORT_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::E);
 const PLAY_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::P);
 const RESTART_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::R);
@@ -69,10 +79,12 @@ pub struct LaunchOptions {
     pub initial_path: Option<PathBuf>,
     /// Optional GIF destination to export automatically once the initial sketch compiles.
     pub auto_export_gif: Option<PathBuf>,
+    /// Teacher/instructor switch (`--no-ai`): hides the local AI Coach while keeping autocomplete.
+    pub no_ai: bool,
 }
 
 impl LaunchOptions {
-    /// Parses CLI arguments: `[<sketch.rs>] [--export-gif <out.gif>]`.
+    /// Parses CLI arguments: `[<sketch.rs>] [--export-gif <out.gif>] [--no-ai]`.
     pub fn from_args<I, S>(args: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -86,11 +98,18 @@ impl LaunchOptions {
                 if let Some(out) = iter.next() {
                     opts.auto_export_gif = Some(PathBuf::from(out.into()));
                 }
+            } else if os == "--no-ai" {
+                opts.no_ai = true;
             } else if opts.initial_path.is_none() {
                 opts.initial_path = Some(PathBuf::from(os));
             }
         }
         opts
+    }
+
+    /// Returns `false` when either `--no-ai` or `ai=off` in `settings.txt` disables the Coach.
+    pub fn coach_allowed(&self, settings: &EditorSettings) -> bool {
+        !self.no_ai && !settings.ai_disabled
     }
 }
 
@@ -254,6 +273,12 @@ pub struct EditorApp {
     gif_preview: Option<ExportedGifPreview>,
     gif_preview_open: bool,
     pending_auto_export_gif: Option<PathBuf>,
+
+    // Local AI Coach (opt-in, off by default; hidden when `--no-ai` or `ai=off`)
+    coach_allowed: bool,
+    coach: CoachPaneState,
+    coach_tx: Sender<CoachEvent>,
+    coach_rx: Receiver<CoachEvent>,
 }
 
 impl EditorApp {
@@ -263,6 +288,7 @@ impl EditorApp {
             LaunchOptions {
                 initial_path,
                 auto_export_gif: None,
+                no_ai: false,
             },
         )
     }
@@ -276,16 +302,36 @@ impl EditorApp {
             .unwrap_or_else(|| cc.egui_ctx.global_style().visuals.dark_mode);
         let palette = apply_theme(&cc.egui_ctx, dark_mode);
 
+        let coach_allowed = options.coach_allowed(&settings);
+        let mut coach = CoachPaneState {
+            opted_in: settings.ai_opted_in,
+            endpoint: settings
+                .ai_endpoint
+                .clone()
+                .unwrap_or_else(|| DEFAULT_COACH_ENDPOINT.to_string()),
+            model: settings
+                .ai_model
+                .clone()
+                .unwrap_or_else(|| DEFAULT_COACH_MODEL.to_string()),
+            ..CoachPaneState::default()
+        };
+        coach.draft_endpoint = coach.endpoint.clone();
+        coach.draft_model = coach.model.clone();
+
         let mut plugins = PluginRegistry::default();
         plugins.register_plugin(&SyntaxPlugin);
         plugins.register_plugin(&AutocompletePlugin);
         plugins.register_plugin(&ExplorerPlugin);
         plugins.register_plugin(&OutputPlugin);
         plugins.register_plugin(&GifExportPlugin);
+        if coach_allowed {
+            plugins.register_plugin(&CoachPlugin);
+        }
 
         let (build_tx, build_rx) = mpsc::channel();
         let (watch_tx, watch_rx) = mpsc::channel();
         let (gif_tx, gif_rx) = mpsc::channel();
+        let (coach_tx, coach_rx) = mpsc::channel();
 
         let toolchain_status = ToolchainResolver::discover().resolve();
         let compiler_config = CompilerConfig::default();
@@ -361,6 +407,10 @@ impl EditorApp {
             gif_preview: None,
             gif_preview_open: false,
             pending_auto_export_gif: options.auto_export_gif,
+            coach_allowed,
+            coach,
+            coach_tx,
+            coach_rx,
         };
 
         let target_path = options
@@ -834,6 +884,270 @@ impl EditorApp {
         }
     }
 
+    fn toggle_coach(&mut self, ctx: &egui::Context) {
+        if !self.coach_allowed {
+            return;
+        }
+        if self.coach.open {
+            self.cancel_active_coach_request();
+            self.coach.open = false;
+            return;
+        }
+        if !self.coach.opted_in {
+            self.coach.draft_endpoint = self.coach.endpoint.clone();
+            self.coach.draft_model = self.coach.model.clone();
+            self.coach.opt_in_dialog_open = true;
+            return;
+        }
+        self.coach.open = true;
+        self.refresh_coach_models(ctx);
+    }
+
+    fn cancel_active_coach_request(&mut self) {
+        if let Some(flag) = self.coach.cancel_flag.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.coach.active_request_id = self.coach.active_request_id.wrapping_add(1);
+        self.coach.streaming = false;
+        self.coach.verifying_code = false;
+    }
+
+    fn refresh_coach_models(&mut self, ctx: &egui::Context) {
+        if !self.coach_allowed || !self.coach.open {
+            return;
+        }
+        self.coach.models_loading = true;
+        let endpoint = self.coach.endpoint.clone();
+        let tx = self.coach_tx.clone();
+        let ctx_clone = ctx.clone();
+        spawn_fetch_models(endpoint, tx, move || {
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn submit_coach_request(
+        &mut self,
+        mode: CoachMode,
+        question: String,
+        focused_diagnostic: Option<CompilerDiagnostic>,
+        ctx: &egui::Context,
+    ) {
+        if !self.coach_allowed || !self.coach.open {
+            return;
+        }
+        self.cancel_active_coach_request();
+        self.coach.mode = mode;
+
+        let request_id = self.coach.active_request_id;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.coach.cancel_flag = Some(Arc::clone(&cancel_flag));
+        self.coach.streaming = true;
+        self.coach.verifying_code = false;
+        self.coach.server_error = None;
+        self.coach.response_text.clear();
+        self.coach.code_verify = None;
+        self.coach.focused_diagnostic_summary = focused_diagnostic.as_ref().map(|d| {
+            format!(
+                "line {}:{} {}",
+                d.line_start,
+                d.column_start,
+                d.display_headline()
+            )
+        });
+
+        let prompt_ctx = CoachPromptContext {
+            mode,
+            question,
+            sketch_source: self.code.clone(),
+            diagnostics: self.diagnostics.clone(),
+            focused_diagnostic,
+        };
+        let assembled = assemble_prompt(&prompt_ctx);
+        self.coach.retrieved_docs = assembled.retrieved_docs.clone();
+        self.coach.last_context = Some(prompt_ctx);
+
+        let endpoint = self.coach.endpoint.clone();
+        let model = self.coach.model.clone();
+        let toolchain = self.toolchain_status.toolchain().cloned();
+        let compiler_config = self.compiler_config.clone();
+        let tx = self.coach_tx.clone();
+        let ctx_clone = ctx.clone();
+
+        spawn_coach_request(
+            request_id,
+            endpoint,
+            model,
+            mode,
+            assembled,
+            toolchain,
+            compiler_config,
+            cancel_flag,
+            tx,
+            move || {
+                ctx_clone.request_repaint();
+            },
+        );
+    }
+
+    fn poll_coach_events(&mut self) {
+        if !self.coach_allowed {
+            while self.coach_rx.try_recv().is_ok() {}
+            return;
+        }
+        while let Ok(ev) = self.coach_rx.try_recv() {
+            match ev {
+                CoachEvent::ModelsLoaded { endpoint, result } => {
+                    if endpoint != self.coach.endpoint {
+                        continue;
+                    }
+                    self.coach.models_loading = false;
+                    match result {
+                        Ok(models) => {
+                            self.coach.server_error = None;
+                            if !models.is_empty()
+                                && !models.iter().any(|m| m == &self.coach.model)
+                            {
+                                // Keep user's model if they typed one, otherwise pick the first available model.
+                                if self.coach.model == DEFAULT_COACH_MODEL {
+                                    self.coach.model = models[0].clone();
+                                    self.coach.draft_model = self.coach.model.clone();
+                                }
+                            }
+                            self.coach.available_models = models;
+                        }
+                        Err(err) => {
+                            self.coach.available_models.clear();
+                            self.coach.server_error = Some(err);
+                        }
+                    }
+                }
+                CoachEvent::Delta { request_id, chunk } => {
+                    if request_id != self.coach.active_request_id {
+                        continue;
+                    }
+                    self.coach.response_text.push_str(&chunk);
+                }
+                CoachEvent::VerifyingCode { request_id } => {
+                    if request_id != self.coach.active_request_id {
+                        continue;
+                    }
+                    self.coach.streaming = false;
+                    self.coach.verifying_code = true;
+                }
+                CoachEvent::Finished {
+                    request_id,
+                    full_text,
+                    code_verify,
+                } => {
+                    if request_id != self.coach.active_request_id {
+                        continue;
+                    }
+                    self.coach.streaming = false;
+                    self.coach.verifying_code = false;
+                    self.coach.cancel_flag = None;
+                    if self.coach.response_text.is_empty() {
+                        self.coach.response_text = full_text;
+                    }
+                    self.coach.code_verify = code_verify;
+                }
+                CoachEvent::Failed { request_id, error } => {
+                    if request_id != self.coach.active_request_id {
+                        continue;
+                    }
+                    self.coach.streaming = false;
+                    self.coach.verifying_code = false;
+                    self.coach.cancel_flag = None;
+                    self.coach.server_error = Some(error);
+                }
+                CoachEvent::Cancelled { request_id } => {
+                    if request_id != self.coach.active_request_id {
+                        continue;
+                    }
+                    self.coach.streaming = false;
+                    self.coach.verifying_code = false;
+                    self.coach.cancel_flag = None;
+                }
+            }
+        }
+    }
+
+    fn handle_coach_action(&mut self, action: CoachAction, ctx: &egui::Context) {
+        match action {
+            CoachAction::ConfirmOptIn { endpoint, model } => {
+                self.coach.opted_in = true;
+                self.coach.opt_in_dialog_open = false;
+                self.coach.endpoint = endpoint.clone();
+                self.coach.model = model.clone();
+                self.coach.draft_endpoint = endpoint.clone();
+                self.coach.draft_model = model.clone();
+                self.coach.open = true;
+                self.settings.ai_opted_in = true;
+                self.settings.ai_endpoint = Some(endpoint);
+                self.settings.ai_model = Some(model);
+                let _ = self.settings.save();
+                self.refresh_coach_models(ctx);
+            }
+            CoachAction::SaveConfig { endpoint, model } => {
+                if !endpoint.is_empty() {
+                    self.coach.endpoint = endpoint.clone();
+                    self.settings.ai_endpoint = Some(endpoint);
+                }
+                if !model.is_empty() {
+                    self.coach.model = model.clone();
+                    self.settings.ai_model = Some(model);
+                }
+                let _ = self.settings.save();
+                self.refresh_coach_models(ctx);
+            }
+            CoachAction::SelectModel(model) => {
+                self.coach.model = model.clone();
+                self.coach.draft_model = model.clone();
+                self.settings.ai_model = Some(model);
+                let _ = self.settings.save();
+            }
+            CoachAction::RefreshModels => {
+                self.refresh_coach_models(ctx);
+            }
+            CoachAction::SwitchMode(mode) => {
+                self.coach.mode = mode;
+                self.coach.code_verify = None;
+                if let Some(prev) = self.coach.last_context.clone() {
+                    self.submit_coach_request(mode, prev.question, prev.focused_diagnostic, ctx);
+                }
+            }
+            CoachAction::SubmitQuestion(question) => {
+                let diag = if question.trim().is_empty() {
+                    self.diagnostics
+                        .get(self.output_state.selected_idx)
+                        .or_else(|| self.diagnostics.first())
+                        .cloned()
+                } else {
+                    None
+                };
+                self.submit_coach_request(self.coach.mode, question, diag, ctx);
+            }
+            CoachAction::CancelRequest => {
+                self.cancel_active_coach_request();
+            }
+            CoachAction::ApplyVerifiedCode(new_code) => {
+                if !self.is_read_only() {
+                    self.code = new_code;
+                    self.dirty = self.code != self.last_disk_contents;
+                    self.wgsl_checker.check_now(&self.code);
+                    self.refresh_merged_diagnostics();
+                    self.focused_pane = FocusedPane::Code;
+                    if self.active_user_path().is_some() {
+                        self.save_current_file(ctx);
+                    }
+                }
+            }
+            CoachAction::CloseCoach => {
+                self.cancel_active_coach_request();
+                self.coach.open = false;
+            }
+        }
+    }
+
     fn poll_watch_events(&mut self) {
         while let Ok(ev) = self.watch_rx.try_recv() {
             if self.active_user_path() != Some(ev.path.as_path()) {
@@ -1116,10 +1430,12 @@ impl EditorApp {
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
         let popup_active = self.autocomplete.is_open() || self.autocomplete.doc_popup.is_some();
         if !popup_active
-            && (self.help_open || self.gif_preview_open)
+            && (self.help_open || self.gif_preview_open || self.coach.opt_in_dialog_open)
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
-            if self.help_open {
+            if self.coach.opt_in_dialog_open {
+                self.coach.opt_in_dialog_open = false;
+            } else if self.help_open {
                 self.help_open = false;
             } else {
                 self.gif_preview_open = false;
@@ -1145,6 +1461,9 @@ impl EditorApp {
         }
         if ctx.input_mut(|i| i.consume_shortcut(&OUTPUT_SHORTCUT)) {
             self.output_state.open = !self.output_state.open;
+        }
+        if self.coach_allowed && ctx.input_mut(|i| i.consume_shortcut(&COACH_SHORTCUT)) {
+            self.toggle_coach(ctx);
         }
         if ctx.input_mut(|i| i.consume_shortcut(&EXPORT_SHORTCUT)) {
             self.trigger_gif_export(ctx);
@@ -1251,6 +1570,20 @@ impl EditorApp {
                         };
                         if ui.add(egui::Button::new(out_lbl).frame(false)).clicked() {
                             self.output_state.open = !self.output_state.open;
+                        }
+                        if self.coach_allowed {
+                            let ai_lbl = if self.coach.open {
+                                "[AI:ON]"
+                            } else {
+                                "[AI:OFF]"
+                            };
+                            if ui
+                                .add(egui::Button::new(ai_lbl).frame(false))
+                                .on_hover_text("Toggle local AI Coach (Ctrl/Cmd+K)")
+                                .clicked()
+                            {
+                                self.toggle_coach(&ctx);
+                            }
                         }
                     });
                 });
@@ -1464,6 +1797,7 @@ impl EditorApp {
             None
         };
 
+        let show_explain_button = self.coach_allowed && self.coach.open;
         let action = show_output_pane(
             ui,
             &mut self.output_state,
@@ -1475,6 +1809,7 @@ impl EditorApp {
             &self.sketch_logs,
             &toolchain_summary,
             build_status_text,
+            show_explain_button,
             focused,
             self.palette,
         );
@@ -1500,6 +1835,19 @@ impl EditorApp {
                         if self.active_user_path().is_some() {
                             let ctx = ui.ctx().clone();
                             self.save_current_file(&ctx);
+                        }
+                    }
+                }
+                OutputAction::ExplainDiagnostic(idx) => {
+                    if self.coach_allowed && self.coach.open {
+                        if let Some(diag) = self.diagnostics.get(idx).cloned() {
+                            let ctx = ui.ctx().clone();
+                            self.submit_coach_request(
+                                CoachMode::Explain,
+                                String::new(),
+                                Some(diag),
+                                &ctx,
+                            );
                         }
                     }
                 }
@@ -1790,17 +2138,30 @@ impl eframe::App for EditorApp {
         self.poll_watch_events();
         self.poll_build_events(&ctx);
         self.poll_gif_events();
+        self.poll_coach_events();
         self.poll_wgsl_validation(&ctx);
         self.tick_playback(&ctx, window_active);
 
         // Fixed terminal-grid layout: top bar, bottom status line, output pane,
-        // left explorer tree, center code pane, right live pixel render pane.
+        // left explorer tree, center code pane, optional right Coach pane, live pixel render pane.
         self.render_top_bar(ui);
         self.render_status_line(ui, window_active);
         self.render_bottom_panel(ui);
         self.render_sidebar(ui);
         self.render_code_pane(ui);
+        if self.coach_allowed && self.coach.open {
+            let read_only = self.is_read_only();
+            if let Some(action) = show_coach_panel(ui, &mut self.coach, read_only, self.palette) {
+                self.handle_coach_action(action, &ctx);
+            }
+        }
         self.render_preview_pane(ui);
+
+        if self.coach_allowed {
+            if let Some(action) = show_coach_opt_in_dialog(&ctx, &mut self.coach, self.palette) {
+                self.handle_coach_action(action, &ctx);
+            }
+        }
 
         if let Some(preview) = &mut self.gif_preview {
             show_gif_preview_window(
@@ -1843,15 +2204,29 @@ mod tests {
     }
 
     #[test]
-    fn launch_options_parses_path_and_export_gif_flag() {
+    fn launch_options_parses_path_export_gif_and_no_ai_flags() {
         let opts = LaunchOptions::from_args([
             "hipparchia-editor",
             "examples/dither.rs",
             "--export-gif",
             "/tmp/out.gif",
+            "--no-ai",
         ]);
         assert_eq!(opts.initial_path, Some(PathBuf::from("examples/dither.rs")));
         assert_eq!(opts.auto_export_gif, Some(PathBuf::from("/tmp/out.gif")));
+        assert!(opts.no_ai);
+
+        let default_settings = EditorSettings::default();
+        assert!(!opts.coach_allowed(&default_settings));
+
+        let normal_opts = LaunchOptions::from_args(["hipparchia-editor"]);
+        assert!(normal_opts.coach_allowed(&default_settings));
+
+        let locked_settings = EditorSettings {
+            ai_disabled: true,
+            ..EditorSettings::default()
+        };
+        assert!(!normal_opts.coach_allowed(&locked_settings));
     }
 
     #[test]

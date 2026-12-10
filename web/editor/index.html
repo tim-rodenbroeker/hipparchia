@@ -26,6 +26,7 @@
         <div class="topbar-group">
           <button id="btn-auto" class="tbtn muted-btn" type="button" title="Toggle automatic compile after typing pause">[AUTO:ON]</button>
           <span class="sep">|</span>
+          <button id="btn-ai" class="tbtn" type="button" hidden title="Toggle local AI Coach (Ctrl/Cmd+K)">[AI:OFF]</button>
           <button id="btn-output" class="tbtn" type="button" title="Toggle output pane (Ctrl/Cmd+J)">[OUTPUT*]</button>
           <button id="btn-theme" class="tbtn" type="button" title="Invert dark/light monochrome theme (Ctrl/Cmd+I)">[THEME:DARK]</button>
           <button id="btn-help" class="tbtn" type="button" title="Toggle Help overlay (F1 or Ctrl/Cmd+/)">[HELP:F1]</button>
@@ -140,6 +141,67 @@
             <div id="render-notice" class="render-notice" hidden></div>
           </div>
         </section>
+
+        <div id="split-render-coach" class="vsplit is-hidden" role="separator" aria-orientation="vertical" aria-label="Resize render and coach panes"></div>
+
+        <aside id="pane-coach" class="pane pane-coach is-hidden" aria-label="Local AI Coach" tabindex="-1">
+          <div class="coach-toolbar" id="coach-toolbar">
+            <span class="small">[COACH]</span>
+            <div class="coach-toolbar-right">
+              <button id="coach-mode-hint" class="tbtn small" type="button">[HINT*]</button>
+              <button id="coach-mode-explain" class="tbtn small muted-btn" type="button">[EXPLAIN]</button>
+              <button id="coach-mode-code" class="tbtn small muted-btn" type="button">[CODE]</button>
+              <span class="small sep">|</span>
+              <button id="btn-coach-model" class="tbtn small muted-btn" type="button" title="Change or remove local model">[MODEL]</button>
+              <button id="btn-coach-close" class="tbtn small muted-btn" type="button" title="Turn off Coach">[X]</button>
+            </div>
+          </div>
+
+          <div class="coach-meta-bar">
+            <span id="coach-model-label" class="small coach-model-label"></span>
+            <span class="coach-meta-actions">
+              <span id="coach-status-label" class="small muted">LOCAL</span>
+              <button id="btn-coach-remove" class="tbtn small muted-btn" type="button" title="Unload and delete downloaded model from browser storage">[REMOVE]</button>
+            </span>
+          </div>
+
+          <div id="coach-progress-wrap" class="coach-progress-wrap" hidden>
+            <div id="coach-progress-text" class="small muted">Downloading model...</div>
+            <div class="coach-progress-bar">
+              <div id="coach-progress-fill" class="coach-progress-fill"></div>
+            </div>
+          </div>
+
+          <div id="coach-body" class="coach-body">
+            <div id="coach-diag-banner" class="coach-diag-banner small" hidden></div>
+            <div id="coach-error-box" class="coach-error-box small" hidden></div>
+            <div id="coach-intro" class="coach-intro small muted"></div>
+            <pre id="coach-response" class="coach-response" hidden></pre>
+          </div>
+
+          <div id="coach-refs" class="coach-refs small" hidden></div>
+          <div id="coach-verify-box" class="coach-verify-box small" hidden>
+            <div class="coach-verify-row">
+              <span id="coach-verify-status"></span>
+              <button id="btn-coach-apply" class="tbtn small coach-apply-btn" type="button" hidden>[APPLY]</button>
+            </div>
+            <div id="coach-verify-detail" class="small muted" hidden></div>
+          </div>
+
+          <form id="coach-form" class="coach-input-row">
+            <input
+              id="coach-input"
+              class="coach-input"
+              type="text"
+              placeholder="Ask about your sketch..."
+              autocomplete="off"
+              spellcheck="false"
+              aria-label="Ask about your sketch"
+            />
+            <button id="btn-coach-ask" class="tbtn small" type="submit">[ASK]</button>
+            <button id="btn-coach-stop" class="tbtn small" type="button" hidden>[STOP]</button>
+          </form>
+        </aside>
       </div>
 
       <div id="split-output" class="hsplit" role="separator" aria-orientation="horizontal" aria-label="Resize output pane"></div>
@@ -219,6 +281,39 @@
           <div class="gif-modal-footer">
             <button id="btn-gif-download" class="tbtn" type="button">[DOWNLOAD .GIF]</button>
             <span id="gif-frame-summary" class="small muted"></span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Local AI Coach Opt-In overlay -->
+    <div id="coach-optin-backdrop" class="modal-backdrop" hidden>
+      <div id="coach-optin-modal" class="modal-window modal-coach" role="dialog" aria-modal="true" aria-label="Enable local AI Coach">
+        <div class="modal-header">
+          <span>[LOCAL AI COACH -- OPT-IN]</span>
+          <button id="btn-coach-optin-close" class="tbtn modal-close-btn small" type="button">[ESC: CLOSE]</button>
+        </div>
+        <div class="modal-body">
+          <p class="coach-optin-copy">
+            Runs 100% locally in your browser on WebGPU (via WebLLM). Your sketch code never leaves this device.
+            Model weights are downloaded on demand and stored in browser cache (never bundled with the editor).
+          </p>
+          <p class="coach-optin-copy small muted">
+            Modes: HINT (default, short nudge + reference link), EXPLAIN (what an error means), CODE (fix verified with rustc before [APPLY]).
+          </p>
+          <hr class="thin-hrule" />
+          <div class="small coach-optin-heading">CHOOSE LOCAL MODEL:</div>
+          <div id="coach-model-list" class="coach-model-list" role="radiogroup" aria-label="Local AI model"></div>
+          <hr class="thin-hrule" />
+          <div id="coach-storage-info" class="small muted">Checking browser storage...</div>
+          <div id="coach-storage-warn" class="small coach-storage-warn" hidden></div>
+          <hr class="thin-hrule" />
+          <div class="coach-optin-footer">
+            <button id="btn-coach-optin-cancel" class="tbtn" type="button">[CANCEL]</button>
+            <div class="coach-optin-footer-right">
+              <button id="btn-coach-optin-remove" class="tbtn muted-btn" type="button" hidden>[REMOVE MODEL]</button>
+              <button id="btn-coach-optin-enable" class="tbtn coach-primary-btn" type="button">[DOWNLOAD &amp; ENABLE]</button>
+            </div>
           </div>
         </div>
       </div>

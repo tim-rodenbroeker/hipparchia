@@ -80,6 +80,7 @@ pub enum OutputAction {
     FocusOutput,
     JumpTo(usize, usize),
     AppendSketchMacro(String),
+    ExplainDiagnostic(usize),
 }
 
 /// State owned by the Output pane.
@@ -113,6 +114,7 @@ pub fn show_output_pane(
     sketch_logs: &VecDeque<String>,
     toolchain_summary: &str,
     build_status_text: &str,
+    show_explain_button: bool,
     focused: bool,
     palette: MonoPalette,
 ) -> Option<OutputAction> {
@@ -305,6 +307,27 @@ pub fn show_output_pane(
                                                                 ),
                                                             );
                                                         }
+                                                    }
+                                                }
+                                                if show_explain_button {
+                                                    let explain_btn = egui::Button::new(
+                                                        RichText::new("[EXPLAIN]")
+                                                            .color(fg)
+                                                            .small(),
+                                                    )
+                                                    .frame(false);
+                                                    if ui
+                                                        .add(explain_btn)
+                                                        .on_hover_text(
+                                                            "Ask local AI Coach to explain this diagnostic",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        state.selected_idx = idx;
+                                                        action =
+                                                            Some(OutputAction::ExplainDiagnostic(
+                                                                idx,
+                                                            ));
                                                     }
                                                 }
                                             });
