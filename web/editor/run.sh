@@ -40,12 +40,17 @@ fi
 
 # 2. Ensure web/editor TypeScript is compiled and up to date.
 NEEDS_TSC=0
-if [[ "$REBUILD" -eq 1 ]] || \
-   [[ ! -f "${SCRIPT_DIR}/dist/editor.js" ]] || \
-   [[ ! -f "${SCRIPT_DIR}/dist/diagnostics.js" ]] || \
-   [[ "${SCRIPT_DIR}/src/editor.ts" -nt "${SCRIPT_DIR}/dist/editor.js" ]] || \
-   [[ "${SCRIPT_DIR}/src/diagnostics.ts" -nt "${SCRIPT_DIR}/dist/diagnostics.js" ]]; then
+if [[ "$REBUILD" -eq 1 ]]; then
   NEEDS_TSC=1
+else
+  for src_file in "${SCRIPT_DIR}"/src/*.ts; do
+    base="$(basename "${src_file}" .ts)"
+    dist_file="${SCRIPT_DIR}/dist/${base}.js"
+    if [[ ! -f "${dist_file}" ]] || [[ "${src_file}" -nt "${dist_file}" ]]; then
+      NEEDS_TSC=1
+      break
+    fi
+  done
 fi
 
 if [[ "$NEEDS_TSC" -eq 1 ]]; then

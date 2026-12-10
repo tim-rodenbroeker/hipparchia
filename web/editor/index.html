@@ -1,42 +1,68 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="dark" data-syntax="color">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>HIPPARCHIA // WEB EDITOR</title>
+    <title>Hipparchia Editor</title>
     <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
     <div class="shell">
       <header class="topbar" role="toolbar" aria-label="Editor commands">
         <div class="topbar-group">
-          <span class="brand">HIPPARCHIA // WEB</span>
+          <button id="btn-open" class="tbtn" type="button" title="Open local .rs sketch (Alt+O / Ctrl/Cmd+O)">[OPEN]</button>
+          <button id="btn-new" class="tbtn" type="button" title="New sketch from desktop starter (Alt+N)">[NEW]</button>
+          <button id="btn-save" class="tbtn" type="button" disabled title="Save &amp; download .rs (Ctrl/Cmd+S compiles; click or Ctrl/Cmd+Shift+S downloads)">[SAVE]</button>
           <span class="sep">|</span>
-          <label class="inline-field" for="example-select">
-            <span class="muted">EXAMPLE:</span>
-            <select id="example-select" aria-label="Example sketch"></select>
-          </label>
-          <button id="btn-reset" class="tbtn" type="button" title="Reset current example to original source">[RESET]</button>
+          <select id="example-select" class="mono-select" aria-label="Example sketch" title="Switch example sketch"></select>
+          <button id="btn-reset" class="tbtn muted-btn" type="button" hidden title="Reset current example to original source">[RESET]</button>
+          <button id="btn-explorer" class="tbtn" type="button" title="Toggle Explorer sidebar (Ctrl/Cmd+B)">[EXPLORER]</button>
         </div>
 
         <div class="topbar-group">
-          <button id="btn-compile" class="tbtn" type="button" disabled title="Compile &amp; reload (Cmd/Ctrl+S)">[SAVE]</button>
-          <button id="btn-auto" class="tbtn" type="button" title="Toggle automatic compile after typing pause">[AUTO:ON]</button>
-          <button id="btn-output" class="tbtn" type="button" title="Toggle output pane (Cmd/Ctrl+J)">[OUTPUT]</button>
-          <button id="btn-theme" class="tbtn" type="button" title="Invert dark/light monochrome theme (Cmd/Ctrl+I)">[INV]</button>
+          <button id="btn-auto" class="tbtn muted-btn" type="button" title="Toggle automatic compile after typing pause">[AUTO:ON]</button>
+          <span class="sep">|</span>
+          <button id="btn-output" class="tbtn" type="button" title="Toggle output pane (Ctrl/Cmd+J)">[OUTPUT*]</button>
+          <button id="btn-theme" class="tbtn" type="button" title="Invert dark/light monochrome theme (Ctrl/Cmd+I)">[THEME:DARK]</button>
+          <button id="btn-help" class="tbtn" type="button" title="Toggle Help overlay (F1 or Ctrl/Cmd+/)">[HELP:F1]</button>
         </div>
       </header>
 
-      <div class="main-split">
-        <section id="pane-code" class="pane pane-code is-focused" aria-label="Sketch code editor">
-          <div class="pane-header" data-pane="code">
-            <span id="code-pane-title">[1: CODE -- sketch.rs]</span>
-            <span id="code-pane-hint" class="pane-meta">CMD/CTRL+S COMPILE</span>
+      <input id="file-open-input" type="file" accept=".rs,text/plain" hidden />
+
+      <div id="main-split" class="main-split">
+        <aside id="pane-explorer" class="pane pane-explorer is-hidden" aria-label="File explorer" tabindex="-1">
+          <div class="explorer-filter-row">
+            <span class="muted">/</span>
+            <input
+              id="explorer-filter"
+              class="explorer-filter-input"
+              type="text"
+              placeholder="filter..."
+              autocomplete="off"
+              spellcheck="false"
+              aria-label="Filter sketches, templates, and examples"
+            />
           </div>
+          <div class="explorer-meta-row">
+            <span class="small muted">dir: browser</span>
+            <span class="tree-actions">
+              <button id="btn-explorer-new" class="tree-action" type="button" title="New sketch (Alt+N)">[new]</button>
+              <button id="btn-explorer-open" class="tree-action" type="button" title="Open local .rs file (Alt+O)">[open]</button>
+            </span>
+          </div>
+          <div id="explorer-tree" class="explorer-tree" role="tree" aria-label="Sketches and examples"></div>
+        </aside>
+
+        <div id="split-explorer-code" class="vsplit is-hidden" role="separator" aria-orientation="vertical" aria-label="Resize explorer pane"></div>
+
+        <section id="pane-code" class="pane pane-code is-focused" aria-label="Sketch code editor">
           <div class="code-body">
             <div id="code-gutter" class="code-gutter" aria-hidden="true"></div>
             <div class="code-stage">
-              <div id="code-highlights" class="code-highlights" aria-hidden="true"></div>
+              <div id="code-syntax" class="code-syntax" aria-hidden="true">
+                <div id="code-syntax-inner" class="code-syntax-inner"></div>
+              </div>
               <textarea
                 id="code"
                 class="code-input"
@@ -51,31 +77,42 @@
           </div>
         </section>
 
-        <section id="pane-render" class="pane pane-render" aria-label="Live render preview">
-          <div class="pane-header" data-pane="render">
-            <span>[2: RENDER]</span>
-            <span id="render-pane-meta" class="pane-meta">128x128 | IDLE</span>
-          </div>
+        <div id="split-code-render" class="vsplit" role="separator" aria-orientation="vertical" aria-label="Resize code and render panes"></div>
 
-          <div class="subbar">
-            <div class="subbar-group">
-              <button id="btn-play" class="tbtn" type="button" disabled title="Play / Pause (Cmd/Ctrl+P)">[PAUSE]</button>
-              <button id="btn-restart" class="tbtn" type="button" disabled title="Restart sketch from frame 1">[RESTART]</button>
-              <button id="btn-step" class="tbtn" type="button" disabled title="Step one frame while paused">[STEP]</button>
-              <button id="btn-loop" class="tbtn" type="button" title="Toggle loop playback (Cmd/Ctrl+L)">[LOOP:ON]</button>
+        <section id="pane-render" class="pane pane-render" aria-label="Live render preview" tabindex="-1">
+          <div class="render-toolbar">
+            <div class="render-toolbar-group">
+              <button id="btn-play" class="tbtn" type="button" disabled title="Play / Pause (Ctrl/Cmd+P or Alt+P)">[PAUSE]</button>
+              <button id="btn-restart" class="tbtn" type="button" disabled title="Restart from frame 1 (Alt+R)">[RESTART]</button>
+              <button id="btn-step" class="tbtn" type="button" disabled title="Step one frame while paused (F6)">[STEP]</button>
+              <button id="btn-loop" class="tbtn" type="button" title="Loop playback on sketch end (Ctrl/Cmd+L)">[LOOP:ON]</button>
+              <span class="sep">|</span>
+              <button id="btn-export-gif" class="tbtn" type="button" disabled title="Export GIF (Ctrl/Cmd+E or Alt+E)">[EXPORT GIF]</button>
+              <span id="gif-export-status" class="small" hidden>EXPORTING...</span>
+              <span id="gif-fixed-info" class="small muted" hidden></span>
+              <span id="gif-custom-controls" class="gif-custom-controls" hidden>
+                <label class="small muted" for="input-gif-fps">fps:</label>
+                <input id="input-gif-fps" class="mono-num" type="number" min="1" max="60" value="15" aria-label="GIF export FPS" />
+                <label class="small muted" for="input-gif-frames">f:</label>
+                <input id="input-gif-frames" class="mono-num" type="number" min="1" max="1000" value="60" aria-label="GIF export frame count" />
+              </span>
+              <button id="btn-gif-pill" class="tbtn small" type="button" hidden title="Open GIF export preview"></button>
             </div>
-            <div class="subbar-group">
-              <label class="inline-field" for="select-zoom">
-                <span class="muted">ZOOM:</span>
-                <select id="select-zoom" aria-label="Canvas zoom">
+
+            <div class="render-toolbar-group render-toolbar-extras">
+              <label class="inline-field small" for="select-zoom">
+                <span class="muted">zoom:</span>
+                <select id="select-zoom" class="mono-select small" aria-label="Canvas zoom">
+                  <option value="auto" selected>AUTO</option>
+                  <option value="1">1X</option>
                   <option value="2">2X</option>
                   <option value="3">3X</option>
-                  <option value="4" selected>4X</option>
+                  <option value="4">4X</option>
                 </select>
               </label>
-              <label class="inline-field" for="select-backend">
-                <span class="muted">GPU:</span>
-                <select id="select-backend" aria-label="Rasterizer backend">
+              <label class="inline-field small" for="select-backend">
+                <span class="muted">gpu:</span>
+                <select id="select-backend" class="mono-select small" aria-label="Rasterizer backend">
                   <option value="auto" selected>AUTO</option>
                   <option value="cpu">CPU</option>
                 </select>
@@ -83,7 +120,7 @@
             </div>
           </div>
 
-          <div class="render-body">
+          <div id="render-body" class="render-body">
             <div class="canvas-box">
               <canvas id="hipparchia-canvas" width="128" height="128"></canvas>
               <div id="render-overlay" class="render-overlay">LOADING TOOLCHAIN...</div>
@@ -93,36 +130,86 @@
         </section>
       </div>
 
-      <section id="pane-output" class="pane pane-output" aria-label="Compiler and runtime output">
-        <div class="pane-header" data-pane="output">
-          <span>[3: OUTPUT]</span>
-          <div class="pane-header-right">
-            <span id="output-summary" class="pane-meta">INITIALIZING WORKER...</span>
-            <button id="btn-clear-output" class="tbtn tbtn-header" type="button">[CLEAR]</button>
+      <div id="split-output" class="hsplit" role="separator" aria-orientation="horizontal" aria-label="Resize output pane"></div>
+
+      <section id="pane-output" class="pane pane-output" aria-label="Compiler and runtime output" tabindex="-1">
+        <div class="output-toolbar" id="output-toolbar">
+          <span id="output-title" class="small">[OUTPUT]</span>
+          <div class="output-toolbar-right">
+            <button id="tab-problems" class="tbtn small" type="button">[PROBLEMS (0)*]</button>
+            <button id="tab-raw" class="tbtn small" type="button">[RAW]</button>
+            <span class="small output-sep">|</span>
+            <span id="output-toolchain" class="small">rustc 1.96.0-dev</span>
           </div>
         </div>
         <div id="output-scroll" class="output-body">
-          <ul id="diag-list" class="diag-list" aria-label="Compiler diagnostics"></ul>
-          <pre id="output-raw" class="output-raw">Initializing in-browser Rust compiler worker...</pre>
+          <div id="output-problems-view" class="output-problems-view">
+            <div id="problems-runtime-err" class="problems-banner" hidden></div>
+            <div id="problems-gif-err" class="problems-banner" hidden></div>
+            <div id="problems-empty" class="problems-empty">Initializing in-browser Rust compiler worker...</div>
+            <ul id="diag-list" class="diag-list" aria-label="Compiler diagnostics"></ul>
+          </div>
+          <div id="output-raw-view" class="output-raw-view" hidden>
+            <div class="output-raw-actions">
+              <button id="btn-clear-output" class="tbtn small muted-btn" type="button">[CLEAR]</button>
+            </div>
+            <pre id="output-raw" class="output-raw">Initializing in-browser Rust compiler worker...</pre>
+          </div>
         </div>
       </section>
 
       <footer class="statusbar" role="status" aria-live="polite">
         <div class="statusbar-group">
-          <span id="status-build">LOADING TOOLCHAIN...</span>
-          <span class="sep">|</span>
-          <span id="status-playback">PLAY LOOP:ON</span>
+          <span id="status-left">HIPPARCHIA | sketch.rs | LOADING TOOLCHAIN...</span>
         </div>
-        <div class="statusbar-group">
-          <span id="status-cursor">LN 1 COL 1</span>
-          <span class="sep">|</span>
-          <span id="status-frame">FRAME 0</span>
-          <span class="sep">|</span>
-          <span id="status-canvas">128x128</span>
-          <span class="sep">|</span>
-          <span id="status-backend">---</span>
+        <div class="statusbar-group statusbar-right">
+          <span id="status-right">NO SKETCH | LOOP:ON | Ln 1, Col 1 |</span>
+          <button id="btn-status-help" class="status-help-btn" type="button" title="Toggle Help overlay (F1 or Ctrl/Cmd+/)">F1:HELP</button>
         </div>
       </footer>
+    </div>
+
+    <!-- Help overlay (matches crates/hipparchia-editor/src/help.rs) -->
+    <div id="help-backdrop" class="modal-backdrop" hidden>
+      <div id="help-modal" class="modal-window modal-help" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts and modules">
+        <div class="modal-header">
+          <span>[HIPPARCHIA EDITOR -- KEYBOARD SHORTCUTS &amp; MODULES]</span>
+          <button id="btn-help-close" class="tbtn modal-close-btn small" type="button">[ESC: CLOSE]</button>
+        </div>
+        <div id="help-body" class="modal-body"></div>
+      </div>
+    </div>
+
+    <!-- GIF Export Preview overlay (matches crates/hipparchia-editor/src/gif_export.rs) -->
+    <div id="gif-backdrop" class="modal-backdrop" hidden>
+      <div id="gif-modal" class="modal-window modal-gif" role="dialog" aria-modal="true" aria-label="GIF export preview">
+        <div class="modal-header">
+          <span>[GIF EXPORT PREVIEW]</span>
+          <button id="btn-gif-close" class="tbtn modal-close-btn small" type="button">[ESC: CLOSE]</button>
+        </div>
+        <div class="modal-body">
+          <div class="gif-size-row">
+            <span class="muted">SIZE:</span>
+            <span id="gif-size-label">0.0 KB / 128.0 KB (0%) [OK]</span>
+          </div>
+          <div class="gif-budget-bar">
+            <div id="gif-budget-fill" class="gif-budget-fill"></div>
+          </div>
+          <div id="gif-meta-line" class="small muted"></div>
+          <div id="gif-filename-line" class="small muted"></div>
+          <hr class="thin-hrule" />
+          <div class="gif-preview-stage">
+            <div class="gif-preview-frame">
+              <img id="gif-preview-img" alt="Exported GIF preview" />
+            </div>
+          </div>
+          <hr class="thin-hrule" />
+          <div class="gif-modal-footer">
+            <button id="btn-gif-download" class="tbtn" type="button">[DOWNLOAD .GIF]</button>
+            <span id="gif-frame-summary" class="small muted"></span>
+          </div>
+        </div>
+      </div>
     </div>
 
     <script type="module" src="./dist/editor.js"></script>
