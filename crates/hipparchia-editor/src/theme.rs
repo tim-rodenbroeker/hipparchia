@@ -172,8 +172,16 @@ pub fn install_embedded_font(ctx: &egui::Context) {
 /// no animations, 1px rules, pure inversion for light/dark) to `ctx`.
 pub fn apply_theme(ctx: &egui::Context, dark_mode: bool) -> MonoPalette {
     let p = MonoPalette::for_mode(dark_mode);
+    let target_theme = if dark_mode {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    };
+    // Pin egui's active theme preference so OS `system_theme` updates on Frame 1
+    // or at runtime cannot switch popups/widgets onto an unthemed style slot.
+    ctx.set_theme(target_theme);
 
-    let mut style = (*ctx.global_style()).clone();
+    let mut style = (*ctx.style_of(target_theme)).clone();
     style.animation_time = 0.0;
     style.spacing.item_spacing = egui::vec2(6.0, 2.0);
     style.spacing.window_margin = Margin::same(6);
@@ -199,10 +207,9 @@ pub fn apply_theme(ctx: &egui::Context, dark_mode: bool) -> MonoPalette {
         Visuals::light()
     };
     visuals.dark_mode = dark_mode;
-    // Leave `override_text_color` as `None` so widget states (such as selected
-    // ComboBox entries using `selection.stroke` on `selection.bg_fill`) can
-    // pick their own contrasting foreground color while default text still
-    // resolves to `widgets.noninteractive.text_color()` (`p.fg`).
+    // Leave `override_text_color` as `None` so widget states can pick their own
+    // contrasting foreground color while default text still resolves to
+    // `widgets.noninteractive.text_color()` (`p.fg`).
     visuals.override_text_color = None;
     visuals.weak_text_color = Some(p.muted);
     visuals.hyperlink_color = p.fg;
@@ -224,9 +231,20 @@ pub fn apply_theme(ctx: &egui::Context, dark_mode: bool) -> MonoPalette {
     visuals.resize_corner_size = 8.0;
     visuals.button_frame = true;
 
+    // Monochrome selection highlight distinct from both `bg` and `surface`
+    // (exact bitwise inversion `56 + 199 = 255`) paired with normal high-contrast
+    // `p.fg` text/stroke (>11:1 WCAG AAA contrast in both themes). Keeping
+    // `selection.stroke` at `p.fg` also keeps `RichText::strong()` / explicit
+    // `p.fg` text readable on selected rows and preserves focused `TextEdit`
+    // borders instead of painting `p.bg` on `p.bg`.
+    let selection_fill = if dark_mode {
+        Color32::from_gray(56)
+    } else {
+        Color32::from_gray(199)
+    };
     visuals.selection = Selection {
-        bg_fill: p.fg,
-        stroke: Stroke::new(1.0, p.bg),
+        bg_fill: selection_fill,
+        stroke: Stroke::new(1.0, p.fg),
     };
 
     visuals.widgets = Widgets {
@@ -276,7 +294,7 @@ pub fn apply_theme(ctx: &egui::Context, dark_mode: bool) -> MonoPalette {
     };
 
     style.visuals = visuals;
-    ctx.set_global_style(style);
+    ctx.set_style_of(target_theme, style);
     p
 }
 
@@ -376,6 +394,91 @@ pub fn mono_progress_bar(ui: &mut egui::Ui, fraction: f32, palette: MonoPalette)
         }
     }
     response
+}
+
+#[cfg(test)]
+pub(crate) fn wcag_contrast_ratio(a: Color32, b: Color32) -> f32 {
+    fn channel_linear(c: u8) -> f32 {
+        let s = c as f32 / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    fn rel_luminance(c: Color32) -> f32 {
+        0.2126 * channel_linear(c.r())
+            + 0.7152 * channel_linear(c.g())
+            + 0.0722 * channel_linear(c.b())
+    }
+    let l1 = rel_luminance(a);
+    let l2 = rel_luminance(b);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Finds the painted row rect behind the last matching `Shape::Text` containing `needle`
+/// (falling back to `default_bg`) and resolves the text's effective foreground color.
+#[cfg(test)]
+pub(crate) fn find_row_fill_and_text_color(
+    shapes: &[egui::epaint::ClippedShape],
+    needle: &str,
+    default_bg: Color32,
+) -> Option<(egui::Rect, Color32, Color32)> {
+    fn collect(
+        shape: &egui::epaint::Shape,
+        rects: &mut Vec<(egui::Rect, Color32)>,
+        texts: &mut Vec<(String, egui::Rect, Color32)>,
+    ) {
+        match shape {
+            egui::epaint::Shape::Rect(rs) => {
+                if rs.fill != Color32::TRANSPARENT {
+                    rects.push((rs.rect, rs.fill));
+                }
+            }
+            egui::epaint::Shape::Text(ts) => {
+                let color = ts
+                    .override_text_color
+                    .or_else(|| {
+                        ts.galley
+                            .job
+                            .sections
+                            .first()
+                            .map(|s| s.format.color)
+                            .filter(|c| *c != Color32::PLACEHOLDER)
+                    })
+                    .unwrap_or(ts.fallback_color);
+                texts.push((
+                    ts.galley.text().to_owned(),
+                    ts.galley.rect.translate(ts.pos.to_vec2()),
+                    color,
+                ));
+            }
+            egui::epaint::Shape::Vec(children) => {
+                for ch in children {
+                    collect(ch, rects, texts);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut rects = Vec::new();
+    let mut texts = Vec::new();
+    for cs in shapes {
+        collect(&cs.shape, &mut rects, &mut texts);
+    }
+    let (_, text_rect, text_color) = texts
+        .into_iter()
+        .rev()
+        .find(|(t, _, _)| t.contains(needle))?;
+    let text_center = text_rect.center();
+    let row_fill = rects
+        .into_iter()
+        .rev()
+        .find(|(r, _)| r.contains(text_center) && r.height() <= 40.0)
+        .map(|(_, fill)| fill)
+        .unwrap_or(default_bg);
+    Some((text_rect, row_fill, text_color))
 }
 
 #[cfg(test)]
@@ -535,6 +638,204 @@ mod tests {
             out.textures_delta.clear();
             assert!(saw_track, "expected square track rect (dark={dark_mode})");
             assert!(saw_fill, "expected square fill rect (dark={dark_mode})");
+        }
+    }
+
+    #[test]
+    fn apply_theme_selection_visuals_invert_cleanly_and_resist_system_theme_override() {
+        let dark_ctx = egui::Context::default();
+        let dark_palette = apply_theme(&dark_ctx, true);
+        let dark_sel = dark_ctx.global_style().visuals.selection;
+
+        let light_ctx = egui::Context::default();
+        let light_palette = apply_theme(&light_ctx, false);
+        let light_sel = light_ctx.global_style().visuals.selection;
+
+        // Exact monochrome bitwise inversion between dark and light selection fills
+        assert_eq!(dark_sel.bg_fill.r(), dark_sel.bg_fill.g());
+        assert_eq!(dark_sel.bg_fill.r(), dark_sel.bg_fill.b());
+        assert_eq!(light_sel.bg_fill.r(), light_sel.bg_fill.g());
+        assert_eq!(light_sel.bg_fill.r(), light_sel.bg_fill.b());
+        assert_eq!(dark_sel.bg_fill.r() as u16 + light_sel.bg_fill.r() as u16, 255);
+
+        for (dark_mode, ctx, palette) in [
+            (true, &dark_ctx, dark_palette),
+            (false, &light_ctx, light_palette),
+        ] {
+            let visuals = &ctx.global_style().visuals;
+            assert_ne!(visuals.selection.bg_fill, palette.bg);
+            assert_ne!(visuals.selection.bg_fill, palette.surface);
+            assert_ne!(visuals.selection.bg_fill, palette.fg);
+            assert_eq!(
+                visuals.selection.stroke.color, palette.fg,
+                "selection stroke (selected text & focused TextEdit outline) must be fg (dark={dark_mode})"
+            );
+            assert!(
+                wcag_contrast_ratio(visuals.selection.stroke.color, visuals.selection.bg_fill)
+                    >= 7.0,
+                "selected text must have >=7:1 contrast on selection fill (dark={dark_mode})"
+            );
+            assert!(
+                wcag_contrast_ratio(visuals.strong_text_color(), visuals.selection.bg_fill) >= 7.0,
+                "RichText::strong() must remain readable on selection fill (dark={dark_mode})"
+            );
+            assert!(
+                wcag_contrast_ratio(
+                    visuals.widgets.hovered.text_color(),
+                    visuals.widgets.hovered.weak_bg_fill
+                ) >= 7.0,
+                "hovered text must have >=7:1 contrast (dark={dark_mode})"
+            );
+
+            // Passing the opposite OS system_theme on Frame 1 must not reset our monochrome style.
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(400.0, 300.0),
+                )),
+                ..Default::default()
+            };
+            raw.system_theme = Some(if dark_mode {
+                egui::Theme::Light
+            } else {
+                egui::Theme::Dark
+            });
+            let mut out = ctx.run_ui(raw, |ui| {
+                assert_eq!(ui.visuals().dark_mode, dark_mode);
+                assert_eq!(ui.visuals().selection.bg_fill, visuals.selection.bg_fill);
+                assert_eq!(ui.visuals().window_fill, palette.bg);
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn headless_selectable_rows_and_combobox_maintain_contrast_in_both_themes() {
+        for dark_mode in [true, false] {
+            let ctx = egui::Context::default();
+            install_embedded_font(&ctx);
+            let palette = apply_theme(&ctx, dark_mode);
+            let expected_sel_fill = ctx.global_style().visuals.selection.bg_fill;
+
+            let mut choice = 1usize;
+            let make_input = |events: Vec<egui::Event>| egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(500.0, 400.0),
+                )),
+                events,
+                system_theme: Some(if dark_mode {
+                    egui::Theme::Light
+                } else {
+                    egui::Theme::Dark
+                }),
+                ..Default::default()
+            };
+
+            let render_ui = |ui: &mut egui::Ui, choice: &mut usize| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::ComboBox::from_id_salt("theme_test_combo")
+                        .selected_text(format!("Option {}", *choice))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(choice, 0, "Option 0");
+                            ui.selectable_value(choice, 1, "Option 1");
+                            ui.selectable_value(choice, 2, "Option 2");
+                        });
+                    ui.add_space(6.0);
+                    let _ = ui.selectable_label(true, egui::RichText::new("Selected Strong").strong());
+                    let _ = ui.selectable_label(true, egui::RichText::new("Selected Small").small());
+                    let _ = ui.selectable_label(
+                        true,
+                        egui::RichText::new("Selected Explicit").color(palette.fg),
+                    );
+                    let _ = ui.selectable_label(false, "Unselected Row");
+                });
+            };
+
+            // Open ComboBox by clicking it
+            let mut out = ctx.run_ui(make_input(vec![]), |ui| render_ui(ui, &mut choice));
+            let (combo_rect, _, _) = find_row_fill_and_text_color(&out.shapes, "Option 1", palette.bg)
+                .expect("combo button must render");
+            out.textures_delta.clear();
+            let click_pos = combo_rect.center();
+            for pressed in [true, false] {
+                let mut out = ctx.run_ui(
+                    make_input(vec![
+                        egui::Event::PointerMoved(click_pos),
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]),
+                    |ui| render_ui(ui, &mut choice),
+                );
+                out.textures_delta.clear();
+            }
+
+            // Settle popup and check selected + inactive rows
+            let mut out = ctx.run_ui(
+                make_input(vec![egui::Event::PointerMoved(egui::pos2(2.0, 2.0))]),
+                |ui| render_ui(ui, &mut choice),
+            );
+            let (sel_rect, sel_fill, sel_fg) =
+                find_row_fill_and_text_color(&out.shapes, "Option 1", palette.bg)
+                    .expect("selected ComboBox row must render");
+            assert_eq!(sel_fill, expected_sel_fill);
+            assert!(
+                wcag_contrast_ratio(sel_fg, sel_fill) >= 7.0,
+                "selected ComboBox row contrast too low: fg={sel_fg:?} on fill={sel_fill:?} (dark={dark_mode})"
+            );
+
+            for label in ["Selected Strong", "Selected Small", "Selected Explicit"] {
+                let (_, fill, fg) = find_row_fill_and_text_color(&out.shapes, label, palette.bg)
+                    .unwrap_or_else(|| panic!("{label} must render"));
+                assert_eq!(fill, expected_sel_fill, "{label} should use selection fill");
+                assert!(
+                    wcag_contrast_ratio(fg, fill) >= 7.0,
+                    "{label} must have >=7:1 contrast: fg={fg:?} on fill={fill:?} (dark={dark_mode})"
+                );
+            }
+
+            let (unsel_rect, _, _) =
+                find_row_fill_and_text_color(&out.shapes, "Option 0", palette.bg)
+                    .expect("unselected ComboBox row must render");
+            out.textures_delta.clear();
+
+            // Hover selected row (2 frames so previous-frame widget state applies)
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(
+                    make_input(vec![egui::Event::PointerMoved(sel_rect.center())]),
+                    |ui| render_ui(ui, &mut choice),
+                );
+                let (_, fill, fg) =
+                    find_row_fill_and_text_color(&out.shapes, "Option 1", palette.bg)
+                        .expect("hovered selected row must render");
+                assert_eq!(fill, expected_sel_fill);
+                assert!(
+                    wcag_contrast_ratio(fg, fill) >= 7.0,
+                    "hovered selected row contrast too low: fg={fg:?} on fill={fill:?} (dark={dark_mode})"
+                );
+                out.textures_delta.clear();
+            }
+
+            // Hover unselected row
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(
+                    make_input(vec![egui::Event::PointerMoved(unsel_rect.center())]),
+                    |ui| render_ui(ui, &mut choice),
+                );
+                let (_, fill, fg) =
+                    find_row_fill_and_text_color(&out.shapes, "Option 0", palette.bg)
+                        .expect("hovered unselected row must render");
+                assert_eq!(fill, palette.surface);
+                assert!(
+                    wcag_contrast_ratio(fg, fill) >= 7.0,
+                    "hovered unselected row contrast too low: fg={fg:?} on fill={fill:?} (dark={dark_mode})"
+                );
+                out.textures_delta.clear();
+            }
         }
     }
 }
