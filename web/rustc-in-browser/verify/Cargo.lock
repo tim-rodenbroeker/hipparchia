@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "hipparchia-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytemuck",
  "gif",
@@ -857,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "hipparchia-host"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "hipparchia-core",
  "thiserror 2.0.21",

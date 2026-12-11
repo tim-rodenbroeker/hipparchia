@@ -74,6 +74,28 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace
 
+      - name: Verify macOS hardened-runtime entitlements and signed sketch execution
+        if: runner.os == 'macOS'
+        run: |
+          plutil -lint crates/hipparchia-editor/packaging/macos/entitlements.plist
+          SIGNED_BIN="$RUNNER_TEMP/hipparchia-editor-hardened"
+          cp target/debug/hipparchia-editor "$SIGNED_BIN"
+          codesign --force --sign - --options runtime \
+            --entitlements crates/hipparchia-editor/packaging/macos/entitlements.plist \
+            "$SIGNED_BIN"
+          codesign -dv "$SIGNED_BIN" 2>&1 | grep -qE 'flags=.*runtime'
+          codesign -d --entitlements - --xml "$SIGNED_BIN" 2>/dev/null | python3 -c '
+          import plistlib, sys
+          ent = plistlib.loads(sys.stdin.buffer.read())
+          for key in (
+              "com.apple.security.cs.allow-jit",
+              "com.apple.security.cs.allow-unsigned-executable-memory",
+          ):
+              assert ent.get(key) is True, f"missing {key} in {ent}"
+          print("Verified embedded entitlements:", sorted(ent.keys()))
+          '
+          HIPPARCHIA_SKETCH_CRATE_DIR="$PWD/crates/hipparchia-sketch" "$SIGNED_BIN" --verify-sketch
+
   web-and-catalogue:
     name: Web editor & completion catalogue check
     runs-on: ubuntu-latest

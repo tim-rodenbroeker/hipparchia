@@ -150,9 +150,40 @@ if [[ -n "${MACOS_CERT_P12_BASE64:-}" && -n "${MACOS_CERT_PASSWORD:-}" ]]; then
     HAS_SIGNING_SECRETS=1
 fi
 
+verify_hardened_entitlements() {
+    local target="$1"
+    local info
+    info="$(run_with_timeout "codesign inspect $(basename "$target")" 60 codesign -dv "$target" 2>&1)"
+    if ! printf '%s\n' "$info" | grep -qE 'flags=.*runtime'; then
+        echo "ERROR: $target is missing the macOS Hardened Runtime flag (expected flags=...runtime)" >&2
+        printf '%s\n' "$info" >&2
+        exit 1
+    fi
+    local xml
+    xml="$(run_with_timeout "codesign entitlements $(basename "$target")" 60 codesign -d --entitlements - --xml "$target" 2>/dev/null)"
+    python3 -c '
+import plistlib, sys
+target = sys.argv[1]
+raw = sys.stdin.buffer.read()
+if not raw.strip():
+    sys.exit(f"ERROR: {target} has no embedded entitlements")
+ent = plistlib.loads(raw)
+required = [
+    "com.apple.security.cs.allow-jit",
+    "com.apple.security.cs.allow-unsigned-executable-memory",
+]
+missing = [k for k in required if ent.get(k) is not True]
+if missing:
+    sys.exit(f"ERROR: {target} is missing required entitlements: {missing} (found: {ent})")
+print(f"[codesign] verified hardened runtime entitlements on {target}: {sorted(ent.keys())}")
+' "$target" <<< "$xml"
+}
+
 sign_macho_inside_out() {
     local identity="$1"
     local hardened="$2" # 1 for Developer ID, 0 for ad-hoc
+
+    plutil -lint "$SCRIPT_DIR/entitlements.plist" >/dev/null
 
     local base_flags=(--force --sign "$identity")
     if [[ "$hardened" == "1" ]]; then
@@ -197,6 +228,11 @@ sign_macho_inside_out() {
     fi
 
     run_with_timeout "codesign verify app bundle" 120 codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+
+    if [[ "$hardened" == "1" ]]; then
+        verify_hardened_entitlements "$APP_DIR/Contents/MacOS/hipparchia-editor"
+        verify_hardened_entitlements "$APP_DIR"
+    fi
 }
 
 SIGNING_IDENTITY=""
@@ -265,6 +301,28 @@ if [[ "$SKIP_VERIFY" == "0" ]]; then
             TMPDIR="$VERIFY_TMP" \
             PATH="/usr/bin:/bin" \
             "$APP_DIR/Contents/MacOS/hipparchia-editor" --verify-sketch --require-bundled
+
+        # In ad-hoc (unsigned) local builds, the .app is signed without --options runtime
+        # (because ad-hoc hardened runtime rejects bundled ad-hoc dylibs lacking a Team ID).
+        # Still exercise the main executable under hardened runtime + entitlements.plist
+        # so missing JIT/executable-memory entitlements fail loudly on SIP-enabled Macs.
+        if [[ "$HAS_SIGNING_SECRETS" == "0" ]]; then
+            echo "[verify] checking ad-hoc hardened-runtime execution with entitlements.plist..."
+            HARDENED_PROBE="$WORK_TMP/hipparchia-editor-hardened"
+            cp "$APP_DIR/Contents/MacOS/hipparchia-editor" "$HARDENED_PROBE"
+            codesign --force --sign - --options runtime --entitlements "$SCRIPT_DIR/entitlements.plist" "$HARDENED_PROBE"
+            verify_hardened_entitlements "$HARDENED_PROBE"
+            env -i \
+                HOME="$VERIFY_HOME" \
+                TMPDIR="$VERIFY_TMP" \
+                PATH="/usr/bin:/bin" \
+                HIPPARCHIA_TOOLCHAIN_DIR="$APP_DIR/Contents/Resources/toolchain" \
+                HIPPARCHIA_SKETCH_CRATE_DIR="$APP_DIR/Contents/Resources/crates/hipparchia-sketch" \
+                "$HARDENED_PROBE" --verify-sketch
+        fi
+
+        echo "[verify] checking bundled llama-server loads cleanly..."
+        run_with_timeout "llama-server --version" 30 "$APP_DIR/Contents/Resources/llama/llama-server" --version
     else
         echo "[verify] checking Mach-O architecture of packaged binary:"
         lipo -archs "$APP_DIR/Contents/MacOS/hipparchia-editor"
