@@ -22,10 +22,12 @@ use crate::coach_format::{
     parse_coach_markdown, split_thinking_output, MdBlock, MdInline,
 };
 use crate::coach_models::{
-    check_disk_space_for_model, default_builtin_model, default_models_dir, format_bytes_compact,
-    is_model_downloaded, resolve_builtin_model, visible_builtin_models_for_gpu, CoachBuiltinModel,
-    DiskSpaceCheck, COACH_BUILTIN_MODELS, RETIRED_BUILTIN_MODELS,
+    check_disk_space_for_model, default_builtin_model, default_builtin_model_for_ram,
+    default_models_dir, format_bytes_compact, is_model_downloaded, model_ram_warning,
+    resolve_builtin_model, visible_builtin_models_for_gpu, CoachBuiltinModel, DiskSpaceCheck,
+    COACH_BUILTIN_MODELS, RETIRED_BUILTIN_MODELS,
 };
+use crate::diagnostics::CompilerDiagnostic;
 use crate::plugin::{CommandSpec, EditorPlugin, KeybindingSpec, PaneSlot, PaneSpec, PluginRegistry};
 use crate::settings::CoachEngine;
 use crate::syntax::build_code_block_layout_job;
@@ -142,6 +144,7 @@ pub enum CoachAction {
     RefreshExternalModels,
     SwitchMode(CoachMode),
     SubmitQuestion(String),
+    RetryTurn(u64),
     CancelRequest,
     ClearHistory,
     ApplyVerifiedCode(String),
@@ -202,6 +205,7 @@ impl std::fmt::Debug for CoachAction {
             Self::RefreshExternalModels => write!(f, "RefreshExternalModels"),
             Self::SwitchMode(m) => f.debug_tuple("SwitchMode").field(m).finish(),
             Self::SubmitQuestion(q) => f.debug_tuple("SubmitQuestion").field(q).finish(),
+            Self::RetryTurn(id) => f.debug_tuple("RetryTurn").field(id).finish(),
             Self::CancelRequest => write!(f, "CancelRequest"),
             Self::ClearHistory => write!(f, "ClearHistory"),
             Self::ApplyVerifiedCode(c) => f.debug_tuple("ApplyVerifiedCode").field(c).finish(),
@@ -214,9 +218,12 @@ impl std::fmt::Debug for CoachAction {
 #[derive(Debug, Clone)]
 pub struct CoachTurn {
     pub id: u64,
+    pub engine: CoachEngine,
     pub mode: CoachMode,
     pub user_label: String,
     pub history_user_text: String,
+    pub retry_question: String,
+    pub retry_diagnostic: Option<CompilerDiagnostic>,
     pub raw_response: String,
     pub thoughts: String,
     pub answer_text: String,
@@ -247,9 +254,12 @@ impl CoachTurn {
     ) -> Self {
         Self {
             id,
+            engine: CoachEngine::External,
             mode,
             user_label,
             history_user_text,
+            retry_question: String::new(),
+            retry_diagnostic: None,
             raw_response: String::new(),
             thoughts: String::new(),
             answer_text: String::new(),
@@ -317,6 +327,7 @@ pub struct CoachPaneState {
     pub draft_builtin_model_id: String,
     pub experimental_models: bool,
     pub detected_gpu_vram_mib: Option<u64>,
+    pub detected_system_ram_gb: Option<u32>,
     pub pending_download_confirm_model_id: Option<String>,
     pub downloaded_model_ids: HashSet<String>,
     pub disk_space_check: Option<DiskSpaceCheck>,
@@ -404,6 +415,7 @@ impl Default for CoachPaneState {
             draft_builtin_model_id: default_builtin,
             experimental_models: false,
             detected_gpu_vram_mib: None,
+            detected_system_ram_gb: None,
             pending_download_confirm_model_id: None,
             downloaded_model_ids: HashSet::new(),
             disk_space_check: None,
@@ -456,6 +468,11 @@ impl CoachPaneState {
     /// Returns `true` when this build includes a bundled `llama-server` binary.
     pub fn has_bundled_llama(&self) -> bool {
         self.bundled_llama_path.is_some()
+    }
+
+    /// Returns the RAM-appropriate default built-in model for this machine.
+    pub fn default_builtin_model(&self) -> &'static CoachBuiltinModel {
+        default_builtin_model_for_ram(self.detected_system_ram_gb)
     }
 
     /// Re-scans `models_dir` to update which curated and retired GGUF models exist on disk.
@@ -669,9 +686,32 @@ impl CoachPaneState {
         history_user_text: String,
         retrieved_docs: Vec<&'static CoachRefDoc>,
     ) -> u64 {
+        self.push_turn_with_retry(
+            mode,
+            user_label,
+            history_user_text,
+            retrieved_docs,
+            String::new(),
+            None,
+        )
+    }
+
+    /// Appends a new turn recording its active engine and original retry parameters.
+    pub fn push_turn_with_retry(
+        &mut self,
+        mode: CoachMode,
+        user_label: String,
+        history_user_text: String,
+        retrieved_docs: Vec<&'static CoachRefDoc>,
+        retry_question: String,
+        retry_diagnostic: Option<CompilerDiagnostic>,
+    ) -> u64 {
         let id = self.next_turn_id;
         self.next_turn_id = self.next_turn_id.wrapping_add(1);
-        let turn = CoachTurn::new(id, mode, user_label, history_user_text, retrieved_docs);
+        let mut turn = CoachTurn::new(id, mode, user_label, history_user_text, retrieved_docs);
+        turn.engine = self.engine;
+        turn.retry_question = retry_question;
+        turn.retry_diagnostic = retry_diagnostic;
         self.histories
             .entry(self.active_sketch_key.clone())
             .or_default()
@@ -929,7 +969,7 @@ pub fn show_coach_opt_in_dialog(
                             && !state.is_builtin_downloaded(&state.draft_builtin_model_id)
                         {
                             state.draft_builtin_model_id =
-                                default_builtin_model().id.to_string();
+                                state.default_builtin_model().id.to_string();
                             state.refresh_disk_space_check(
                                 &state.draft_builtin_model_id.clone(),
                             );
@@ -938,6 +978,7 @@ pub fn show_coach_opt_in_dialog(
                 }
                 ui.add_space(4.0);
 
+                let recommended_default_id = state.default_builtin_model().id;
                 for model in state.visible_models() {
                     let selected = state.draft_builtin_model_id == model.id;
                     let installed = state.is_builtin_downloaded(model.id);
@@ -949,7 +990,9 @@ pub fn show_coach_opt_in_dialog(
                         model.license,
                         model.recommended_ram_gb,
                     );
-                    if let Some(note) = model.note {
+                    if model.id == recommended_default_id {
+                        desc.push_str(" [default]");
+                    } else if let Some(note) = model.note.filter(|n| *n != "default") {
                         desc.push_str(&format!(" [{note}]"));
                     }
                     if installed {
@@ -1011,6 +1054,13 @@ pub fn show_coach_opt_in_dialog(
                             RichText::new(&space.summary_text).color(space_color).small(),
                         )
                         .wrap(),
+                    );
+                }
+                if let Some(ram_warn) =
+                    model_ram_warning(selected_model, state.detected_system_ram_gb)
+                {
+                    ui.add(
+                        egui::Label::new(RichText::new(ram_warn).color(palette.fg).small()).wrap(),
                     );
                 }
                 ui.add(
@@ -1432,6 +1482,8 @@ pub fn show_coach_panel(
                                             "STARTING...".to_string()
                                         } else if state.sidecar_error.is_some()
                                             || state.download_error.is_some()
+                                            || (state.server_error.is_some()
+                                                && state.sidecar_endpoint.is_none())
                                         {
                                             "ERROR".to_string()
                                         } else if state.sidecar_endpoint.is_some() {
@@ -1722,6 +1774,19 @@ pub fn show_coach_panel(
                                             .small(),
                                     );
                                 }
+                                let active_builtin =
+                                    resolve_builtin_model(Some(&state.builtin_model_id));
+                                if let Some(ram_warn) =
+                                    model_ram_warning(active_builtin, state.detected_system_ram_gb)
+                                {
+                                    ui.add_space(2.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(ram_warn).color(palette.fg).small(),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
                             }
                             CoachEngine::External => {
                                 ui.horizontal(|ui| {
@@ -1986,12 +2051,29 @@ pub fn show_coach_panel(
                                                     action =
                                                         Some(CoachAction::RetryBuiltInSidecar);
                                                 }
-                                                if ui.small_button("[MY OWN SERVER]").clicked() {
+                                                if ui
+                                                    .small_button("[MY OWN SERVER]")
+                                                    .on_hover_text(
+                                                        "Switch to an external server you run yourself (Ollama, LM Studio, or llama-server)",
+                                                    )
+                                                    .clicked()
+                                                {
                                                     action = Some(CoachAction::SwitchEngine(
                                                         CoachEngine::External,
                                                     ));
                                                 }
                                             });
+                                            ui.add_space(2.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(
+                                                        "[MY OWN SERVER] switches to an external server you run yourself (Ollama, LM Studio, or llama-server).",
+                                                    )
+                                                    .color(palette.muted)
+                                                    .small(),
+                                                )
+                                                .wrap(),
+                                            );
                                         });
                                     ui.add_space(6.0);
                                 } else if !state.is_builtin_downloaded(&state.builtin_model_id) {
@@ -2020,6 +2102,19 @@ pub fn show_coach_panel(
                                                     egui::Label::new(
                                                         RichText::new(&space.summary_text)
                                                             .color(palette.muted)
+                                                            .small(),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
+                                            if let Some(ram_warn) = model_ram_warning(
+                                                model,
+                                                state.detected_system_ram_gb,
+                                            ) {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(ram_warn)
+                                                            .color(palette.fg)
                                                             .small(),
                                                     )
                                                     .wrap(),
@@ -2103,7 +2198,7 @@ pub fn show_coach_panel(
                             }
 
                             if let Some(err) = &state.server_error {
-                                let formatted = format_coach_error(err);
+                                let formatted = format_coach_error(err, state.engine);
                                 egui::Frame::NONE
                                     .fill(palette.surface)
                                     .stroke(palette.strong_rule())
@@ -2185,6 +2280,10 @@ pub fn show_coach_panel(
                                     .wrap(),
                                 );
                             } else {
+                                let sidecar_running = state.sidecar_endpoint.is_some();
+                                let retry_disabled = state.streaming
+                                    || state.sidecar_starting
+                                    || state.downloading_model_id.is_some();
                                 for (t_idx, turn) in turns_snapshot.iter().enumerate() {
                                     if t_idx > 0 {
                                         ui.add_space(6.0);
@@ -2196,6 +2295,8 @@ pub fn show_coach_panel(
                                         turn,
                                         read_only_doc,
                                         syntax_enabled,
+                                        sidecar_running,
+                                        retry_disabled,
                                         palette,
                                         &mut action,
                                     );
@@ -2251,11 +2352,14 @@ pub fn show_coach_panel(
     action
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_coach_turn(
     ui: &mut egui::Ui,
     turn: &CoachTurn,
     read_only_doc: bool,
     syntax_enabled: bool,
+    sidecar_running: bool,
+    retry_disabled: bool,
     palette: MonoPalette,
     action: &mut Option<CoachAction>,
 ) {
@@ -2402,10 +2506,10 @@ fn render_coach_turn(
         }
     }
 
-    // 6. Per-turn error box with collapsible [DETAILS]
+    // 6. Per-turn error box with collapsible [DETAILS] and working retry button
     if let Some(err) = &turn.error {
         ui.add_space(4.0);
-        let formatted = format_coach_error(err);
+        let formatted = format_coach_error(err, turn.engine);
         egui::Frame::NONE
             .fill(palette.surface)
             .stroke(palette.strong_rule())
@@ -2431,6 +2535,44 @@ fn render_coach_turn(
                         );
                     });
                 }
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| match turn.engine {
+                    CoachEngine::BuiltIn => {
+                        let show_retry_engine =
+                            !sidecar_running || formatted.summary.contains("[RETRY ENGINE]");
+                        if show_retry_engine
+                            && ui
+                                .add_enabled(
+                                    !retry_disabled,
+                                    egui::Button::new(RichText::new("[RETRY ENGINE]").small()),
+                                )
+                                .clicked()
+                        {
+                            *action = Some(CoachAction::RetryBuiltInSidecar);
+                        }
+                        if sidecar_running
+                            && ui
+                                .add_enabled(
+                                    !retry_disabled,
+                                    egui::Button::new(RichText::new("[RETRY]").small()),
+                                )
+                                .clicked()
+                        {
+                            *action = Some(CoachAction::RetryTurn(turn.id));
+                        }
+                    }
+                    CoachEngine::External => {
+                        if ui
+                            .add_enabled(
+                                !retry_disabled,
+                                egui::Button::new(RichText::new("[RETRY]").small()),
+                            )
+                            .clicked()
+                        {
+                            *action = Some(CoachAction::RetryTurn(turn.id));
+                        }
+                    }
+                });
             });
     }
 
@@ -3625,5 +3767,166 @@ mod tests {
                 s.question_input = "a".repeat(200);
             }, 25);
         }
+    }
+
+    #[test]
+    fn headless_egui_renders_engine_aware_turn_errors_retry_buttons_and_ram_warning() {
+        use crate::coach::{format_builtin_sidecar_exit_error, unreachable_server_message};
+        use crate::coach_sidecar::SidecarExitReport;
+        use crate::theme::{apply_theme, install_embedded_font};
+
+        let ctx = egui::Context::default();
+        install_embedded_font(&ctx);
+        let palette = apply_theme(&ctx, true);
+
+        let render_panel = |state: &mut CoachPaneState| -> String {
+            let mut text = String::new();
+            for _ in 0..2 {
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(900.0, 1200.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw_input, |ui| {
+                    let _ = show_coach_panel(ui, state, false, true, palette);
+                });
+                text = collect_rendered_text(&out.shapes);
+                out.textures_delta.clear();
+            }
+            text
+        };
+
+        // 1. Built-in sidecar start failure explains what [MY OWN SERVER] does.
+        let mut state = CoachPaneState {
+            open: true,
+            opted_in: true,
+            bundled_llama_path: Some(PathBuf::from("/fake/llama-server")),
+            engine: CoachEngine::BuiltIn,
+            sidecar_error: Some("Built-in engine could not start.".to_string()),
+            ..CoachPaneState::default()
+        };
+        let start_fail_text = render_panel(&mut state);
+        assert!(start_fail_text.contains("[MY OWN SERVER]"));
+        assert!(
+            start_fail_text.contains("switches to an external server you run yourself"),
+            "got: {start_fail_text}"
+        );
+
+        // 2. Built-in crashed per-turn error shows [RETRY ENGINE] and never mentions Ollama.
+        state.sidecar_error = None;
+        state.sidecar_endpoint = None;
+        state.push_turn_with_retry(
+            CoachMode::Hint,
+            "[HINT] Why does rect fail?".to_string(),
+            "Why does rect fail?".to_string(),
+            Vec::new(),
+            "Why does rect fail?".to_string(),
+            None,
+        );
+        if let Some(t) = state.active_turn_mut() {
+            let report = SidecarExitReport {
+                status_summary: "signal 9 (SIGKILL)".to_string(),
+                stderr_tail: "out of memory".to_string(),
+            };
+            t.streaming = false;
+            t.error = Some(format_builtin_sidecar_exit_error(
+                &report,
+                Some("connection refused"),
+            ));
+        }
+        let crash_text = render_panel(&mut state);
+        assert!(
+            crash_text.contains("built-in engine stopped unexpectedly"),
+            "got: {crash_text}"
+        );
+        assert!(crash_text.contains("[RETRY ENGINE]"), "got: {crash_text}");
+        assert!(
+            !crash_text.to_ascii_lowercase().contains("start ollama"),
+            "built-in crash must never say Start Ollama: {crash_text}"
+        );
+
+        // 3. Built-in timeout while sidecar is alive shows [RETRY] and no Ollama text.
+        state.clear_current_history();
+        state.sidecar_endpoint = Some("http://127.0.0.1:41234/v1".to_string());
+        state.push_turn_with_retry(
+            CoachMode::Ask,
+            "Explain shaders".to_string(),
+            "Explain shaders".to_string(),
+            Vec::new(),
+            "Explain shaders".to_string(),
+            None,
+        );
+        if let Some(t) = state.active_turn_mut() {
+            t.streaming = false;
+            t.error = Some("Stream interrupted: timed out".to_string());
+        }
+        let timeout_text = render_panel(&mut state);
+        assert!(timeout_text.contains("took too long"), "got: {timeout_text}");
+        assert!(timeout_text.contains("[RETRY]"), "got: {timeout_text}");
+        assert!(
+            !timeout_text.to_ascii_lowercase().contains("ollama"),
+            "built-in timeout must never mention Ollama: {timeout_text}"
+        );
+
+        // 4. External engine per-turn error keeps local server message and renders [RETRY].
+        state.clear_current_history();
+        state.engine = CoachEngine::External;
+        state.push_turn_with_retry(
+            CoachMode::Ask,
+            "Help".to_string(),
+            "Help".to_string(),
+            Vec::new(),
+            "Help".to_string(),
+            None,
+        );
+        if let Some(t) = state.active_turn_mut() {
+            t.streaming = false;
+            t.error = Some(unreachable_server_message(
+                "http://localhost:11434/v1",
+                "connection refused",
+                CoachEngine::External,
+            ));
+        }
+        let ext_text = render_panel(&mut state);
+        assert!(
+            ext_text.contains("Start Ollama, LM Studio, or llama-server"),
+            "got: {ext_text}"
+        );
+        assert!(ext_text.contains("[RETRY]"), "got: {ext_text}");
+
+        // 5. Opt-in dialog shows RAM warning for oversized model on 8 GB machine without blocking.
+        let mut opt_state = CoachPaneState {
+            opt_in_dialog_open: true,
+            bundled_llama_path: Some(PathBuf::from("/fake/llama-server")),
+            draft_engine: CoachEngine::BuiltIn,
+            draft_builtin_model_id: "gemma-4-e4b".to_string(),
+            detected_system_ram_gb: Some(8),
+            ..CoachPaneState::default()
+        };
+        let mut opt_text = String::new();
+        for _ in 0..2 {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1000.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw_input, |ui| {
+                let _ = show_coach_opt_in_dialog(ui.ctx(), &mut opt_state, palette);
+            });
+            opt_text = collect_rendered_text(&out.shapes);
+            out.textures_delta.clear();
+        }
+        assert!(
+            opt_text.contains("recommends >=12 GB RAM") && opt_text.contains("~8 GB"),
+            "got: {opt_text}"
+        );
+        assert!(
+            opt_text.contains("[DOWNLOAD & ENABLE]"),
+            "user must not be blocked from choosing a larger model: {opt_text}"
+        );
     }
 }
