@@ -31,14 +31,17 @@ Unused developer components (`rustdoc`, debuggers, host sanitizer runtimes, Wind
   - `hipparchia-editor`
   - `toolchain/`
   - `crates/hipparchia-sketch/`
-  - `llama/` (`llama-server`, runtime `.so`s, and `LICENSE`)
+  - `llama/` (`llama-server`, runtime `.so`s including bundled `libgomp.so.1`, `libssl.so.3`, and `libcrypto.so.3`, plus `LICENSE`, `LICENSE-GCC-Runtime`, and `LICENSE-OpenSSL`)
   - `install.sh` (optional user-local install into `~/.local/opt/hipparchia-editor`)
+  - `README.txt` (includes Linux runtime requirements and third-party license list)
 
 `src/toolchain.rs`, `src/compiler.rs`, and `src/coach_sidecar.rs` automatically discover bundled assets before falling back to system `PATH` / `~/.cargo/bin` (for Rust) or external localhost servers (for Coach), and isolate `CARGO_HOME` + pass `--offline` so host Rust setups and offline environments never interfere with bundled builds.
 
 ## Bundled `llama-server`
 
 Each release archive also bundles a minimal `llama-server` pinned in [`llama-manifest.toml`](llama-manifest.toml) and assembled by [`fetch_llama.py`](fetch_llama.py) with SHA-256 verification and `llama.cpp`'s MIT `LICENSE`. Unused CLI tools (`llama-cli`, `llama-connect`, `llama-bench`, etc.) are excluded. On macOS, all bundled Mach-O binaries and `.dylib` files inside `Contents/Resources/llama/` are signed inside-out alongside the app.
+
+On Linux, `package_linux.sh` also bundles `libgomp.so.1` (GPLv3 + GCC Runtime Library Exception 3.1 in `llama/LICENSE-GCC-Runtime`) and OpenSSL 3.0 (`libssl.so.3`, `libcrypto.so.3`, Apache-2.0 in `llama/LICENSE-OpenSSL`) built at the Ubuntu 22.04 (`GLIBC <= 2.34`) baseline with `RUNPATH=$ORIGIN`. While `hipparchia-editor` and its bundled Rust toolchain target `GLIBC <= 2.31`, the bundled `llama-server` requires `GLIBC >= 2.34` and `libstdc++` `GLIBCXX_3.4.30` / `CXXABI_1.3.13` (Ubuntu 22.04+ / Debian 12+). `package_linux.sh` enforces these symbol ceilings with `check_glibc.py`, verifies `ldd` reports no missing libraries (except optional `libvulkan.so.1`), and verifies `llama-server --version` and `hipparchia-editor --verify-coach-engine` inside a minimal `debian:12-slim` container.
 
 ## Local Packaging
 

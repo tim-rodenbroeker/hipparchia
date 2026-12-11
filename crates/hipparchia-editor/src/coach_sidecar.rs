@@ -6,11 +6,11 @@
 //! Coach close, model switch, editor exit, or panic.
 
 use crate::toolchain::{bundled_resource_dirs, bundled_resource_dirs_from_exe, new_hidden_command};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ExitStatus, Stdio};
+use std::process::{Child, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::thread;
@@ -142,6 +142,9 @@ pub fn parse_llama_list_devices_max_vram_mib(output: &str) -> Option<u64> {
     max_mib
 }
 
+/// Timeout for short one-shot `llama-server` probe commands (`--version`, `--list-devices`).
+const LLAMA_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Result of probing `llama-server --list-devices` for usable GPU backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LlamaDeviceProbe {
@@ -204,17 +207,47 @@ pub fn stderr_indicates_cpu_only(stderr: &str) -> bool {
         || lower.contains("found 0 vulkan devices")
 }
 
-/// Runs `llama-server --list-devices` to determine whether any usable GPU device exists.
-pub fn probe_llama_gpu_devices(llama_binary: &Path) -> LlamaDeviceProbe {
+/// Result of probing whether the bundled `llama-server` binary can execute on this host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LlamaProbeResult {
+    /// `llama-server --version` exited with status 0.
+    Ready { version_output: String },
+    /// `llama-server --version` failed to launch, exited non-zero, or timed out.
+    Unavailable {
+        /// Short user-facing explanation naming the missing library/ABI and suggested fix.
+        user_message: String,
+        /// Raw exit status and captured stderr/stdout for diagnostics.
+        detail: String,
+    },
+}
+
+impl LlamaProbeResult {
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+
+    pub fn unavailable_message(&self) -> Option<&str> {
+        match self {
+            Self::Ready { .. } => None,
+            Self::Unavailable { user_message, .. } => Some(user_message.as_str()),
+        }
+    }
+}
+
+fn run_llama_subcommand(
+    llama_binary: &Path,
+    arg: &str,
+    timeout: Duration,
+) -> Result<Output, String> {
     let mut cmd = new_hidden_command(llama_binary);
-    cmd.arg("--list-devices")
+    cmd.arg(arg)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let Ok(mut child) = cmd.spawn() else {
-        return LlamaDeviceProbe::Unknown;
-    };
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to launch {}: {e}", llama_binary.display()))?;
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -222,25 +255,223 @@ pub fn probe_llama_gpu_devices(llama_binary: &Path) -> LlamaDeviceProbe {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return LlamaDeviceProbe::Unknown;
+                    return Err(format!(
+                        "Timed out waiting for `llama-server {arg}` after {}s",
+                        timeout.as_secs()
+                    ));
                 }
                 thread::sleep(Duration::from_millis(25));
             }
-            Err(_) => {
+            Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return LlamaDeviceProbe::Unknown;
+                return Err(format!("Failed polling `llama-server {arg}`: {e}"));
             }
         }
     }
-    let Ok(output) = child.wait_with_output() else {
+    child
+        .wait_with_output()
+        .map_err(|e| format!("Failed reading output from `llama-server {arg}`: {e}"))
+}
+
+fn combine_output(output: &Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => stdout.trim().to_string(),
+        (true, false) => stderr.trim().to_string(),
+        (false, false) => format!("{}\n{}", stdout.trim(), stderr.trim()),
+    }
+}
+
+/// Diagnoses a failed `llama-server --version` probe into a concise, actionable
+/// message naming any missing shared library or GLIBC/GLIBCXX version requirement.
+pub fn diagnose_llama_probe_failure(exit_code: Option<i32>, output: &str) -> String {
+    // 1. Missing shared library reported by the dynamic linker (ld.so / dyld).
+    for line in output.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("error while loading shared libraries:")
+            || lower.contains("cannot open shared object file")
+            || lower.contains("library not loaded:")
+        {
+            let lib = extract_missing_library_name(line)
+                .unwrap_or_else(|| "a required shared library".to_string());
+            let lib_lower = lib.to_ascii_lowercase();
+            let fix = if lib_lower.contains("libgomp") {
+                "Install libgomp1 (for example: sudo apt install libgomp1), or choose My own server."
+                    .to_string()
+            } else if lib_lower.contains("libssl") || lib_lower.contains("libcrypto") {
+                "Install libssl3 (for example: sudo apt install libssl3), or choose My own server."
+                    .to_string()
+            } else if lib_lower.contains("libstdc++") {
+                "Install libstdc++6 (for example: sudo apt install libstdc++6), or choose My own server."
+                    .to_string()
+            } else {
+                format!(
+                    "Install the system package providing {lib}, or choose My own server."
+                )
+            };
+            return format!(
+                "Built-in engine cannot run on this system: missing {lib}. {fix}"
+            );
+        }
+    }
+
+    // 2. Symbol version mismatch (e.g. GLIBC_2.34 or GLIBCXX_3.4.30 not found on older distros).
+    let missing_versions = extract_missing_symbol_versions(output);
+    if !missing_versions.is_empty() {
+        return format!(
+            "Built-in engine cannot run on this system: {} not found. Use a Linux distribution with glibc 2.34 or newer (such as Debian 12+ or Ubuntu 22.04+), or choose My own server.",
+            missing_versions.join(", ")
+        );
+    }
+
+    // 3. Generic launch/exit failure.
+    let code_str = exit_code
+        .map(|c| format!("exit code {c}"))
+        .unwrap_or_else(|| "terminated by signal".to_string());
+    let first_line = output
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty());
+    match first_line {
+        Some(line) => format!(
+            "Built-in engine could not start ({code_str}: {line}). Choose My own server or check your system libraries."
+        ),
+        None => format!(
+            "Built-in engine could not start ({code_str}). Choose My own server or check your system libraries."
+        ),
+    }
+}
+
+fn extract_missing_library_name(line: &str) -> Option<String> {
+    for marker in [
+        "error while loading shared libraries:",
+        "Library not loaded:",
+        "library not loaded:",
+    ] {
+        if let Some(idx) = line.find(marker) {
+            let rest = line[idx + marker.len()..].trim();
+            let candidate = rest.split(':').next().unwrap_or("").trim();
+            if !candidate.is_empty() {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    for token in line.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| matches!(c, ':' | '\'' | '"' | ',' | '(' | ')'));
+        if cleaned.contains(".so") || cleaned.ends_with(".dylib") || cleaned.ends_with(".dll") {
+            return Some(cleaned.to_string());
+        }
+    }
+    None
+}
+
+fn extract_missing_symbol_versions(output: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in output.lines() {
+        let lower = line.to_ascii_lowercase();
+        if !lower.contains("not found") {
+            continue;
+        }
+        for raw_token in line.split(|c: char| {
+            c.is_whitespace() || matches!(c, '`' | '\'' | '"' | '(' | ')' | ':' | ',' | ';')
+        }) {
+            let is_ver = raw_token.starts_with("GLIBC_")
+                || raw_token.starts_with("GLIBCXX_")
+                || raw_token.starts_with("CXXABI_")
+                || raw_token.starts_with("OPENSSL_")
+                || raw_token.starts_with("GOMP_");
+            if is_ver && !found.iter().any(|v| v == raw_token) {
+                found.push(raw_token.to_string());
+            }
+        }
+    }
+    found
+}
+
+/// Runs `llama-server --version` with a short timeout to verify that the bundled
+/// engine binary can execute on this host before offering or downloading a model.
+pub fn probe_llama_server(llama_binary: &Path) -> LlamaProbeResult {
+    match run_llama_subcommand(llama_binary, "--version", LLAMA_PROBE_TIMEOUT) {
+        Ok(output) => {
+            let combined = combine_output(&output);
+            if output.status.success() {
+                LlamaProbeResult::Ready {
+                    version_output: combined,
+                }
+            } else {
+                let user_message =
+                    diagnose_llama_probe_failure(output.status.code(), &combined);
+                let detail = if combined.is_empty() {
+                    format!("status={}", output.status)
+                } else {
+                    format!("status={} | {combined}", output.status)
+                };
+                LlamaProbeResult::Unavailable {
+                    user_message,
+                    detail,
+                }
+            }
+        }
+        Err(err) => LlamaProbeResult::Unavailable {
+            user_message: format!(
+                "Built-in engine cannot run on this system ({err}). Choose My own server."
+            ),
+            detail: err,
+        },
+    }
+}
+
+/// Session-cached wrapper around [`probe_llama_server`] so `llama-server --version`
+/// runs at most once per binary path during an editor session.
+pub fn probe_llama_server_cached(llama_binary: &Path) -> LlamaProbeResult {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, LlamaProbeResult>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(existing) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(llama_binary)
+        .cloned()
+    {
+        return existing;
+    }
+    let result = probe_llama_server(llama_binary);
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(llama_binary.to_path_buf(), result.clone());
+    result
+}
+
+/// Discovers the bundled `llama-server` via [`discover_llama_server`] and returns
+/// its session-cached startup probe result (or `None` if no binary is bundled).
+pub fn probe_bundled_llama_server_cached() -> Option<(PathBuf, LlamaProbeResult)> {
+    let path = discover_llama_server()?;
+    let result = probe_llama_server_cached(&path);
+    Some((path, result))
+}
+
+/// Runs `llama-server --list-devices` with a short timeout and returns the
+/// combined stdout/stderr text.
+pub fn run_llama_list_devices(llama_binary: &Path) -> Result<String, String> {
+    let output = run_llama_subcommand(llama_binary, "--list-devices", LLAMA_PROBE_TIMEOUT)?;
+    let combined = combine_output(&output);
+    if output.status.success() {
+        Ok(combined)
+    } else {
+        Err(format!("status={} | {combined}", output.status))
+    }
+}
+
+/// Runs `llama-server --list-devices` to determine whether any usable GPU device exists.
+pub fn probe_llama_gpu_devices(llama_binary: &Path) -> LlamaDeviceProbe {
+    let Ok(output) = run_llama_subcommand(llama_binary, "--list-devices", LLAMA_PROBE_TIMEOUT)
+    else {
         return LlamaDeviceProbe::Unknown;
     };
-    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-    if !output.stderr.is_empty() {
-        combined.push('\n');
-        combined.push_str(&String::from_utf8_lossy(&output.stderr));
-    }
+    let combined = combine_output(&output);
     parse_llama_list_devices_probe(&combined, output.status.success())
 }
 
@@ -1751,5 +1982,110 @@ warning: one possible reason is that llama.cpp was compiled without GPU support
             "expected captured stderr tail"
         );
         assert!(!outcome.sidecar.is_running());
+    }
+
+    #[test]
+    fn diagnose_probe_failure_names_missing_libs_and_glibc_versions() {
+        let gomp = diagnose_llama_probe_failure(
+            Some(127),
+            "./llama-server: error while loading shared libraries: libgomp.so.1: cannot open shared object file: No such file or directory",
+        );
+        assert!(gomp.contains("libgomp.so.1"), "got: {gomp}");
+        assert!(gomp.contains("libgomp1"), "got: {gomp}");
+        assert!(gomp.contains("My own server"), "got: {gomp}");
+
+        let ssl = diagnose_llama_probe_failure(
+            Some(127),
+            "./llama-server: error while loading shared libraries: libssl.so.3: cannot open shared object file: No such file or directory",
+        );
+        assert!(ssl.contains("libssl.so.3"), "got: {ssl}");
+        assert!(ssl.contains("libssl3"), "got: {ssl}");
+        assert!(ssl.contains("My own server"), "got: {ssl}");
+
+        let glibc = diagnose_llama_probe_failure(
+            Some(1),
+            "./llama-server: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.34' not found (required by ./libllama.so.1)\n\
+             ./llama-server: /lib/x86_64-linux-gnu/libstdc++.so.6: version `GLIBCXX_3.4.30' not found (required by ./libllama.so.1)",
+        );
+        assert!(glibc.contains("GLIBC_2.34"), "got: {glibc}");
+        assert!(glibc.contains("GLIBCXX_3.4.30"), "got: {glibc}");
+        assert!(glibc.contains("glibc 2.34"), "got: {glibc}");
+        assert!(glibc.contains("My own server"), "got: {glibc}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_llama_server_handles_fake_scripts_exit_0_exit_127_and_caching() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "hipparchia-probe-test-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create probe test dir");
+
+        let write_script = |name: &str, body: &str| -> PathBuf {
+            let path = dir.join(name);
+            fs::write(&path, body).expect("write fake script");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                .expect("chmod +x fake script");
+            path
+        };
+
+        // 1. Healthy fake script: exit 0 and records invocation count for caching check.
+        let counter_file = dir.join("ok-count.txt");
+        let ok_script = write_script(
+            "llama-server-ok",
+            &format!(
+                "#!/bin/sh\necho x >> \"{}\"\necho \"version: 1.1.1-dev (build 13146)\"\nexit 0\n",
+                counter_file.display()
+            ),
+        );
+        let first = probe_llama_server_cached(&ok_script);
+        assert!(first.is_ready(), "expected Ready, got {first:?}");
+        assert!(matches!(
+            &first,
+            LlamaProbeResult::Ready { version_output } if version_output.contains("build 13146")
+        ));
+        let second = probe_llama_server_cached(&ok_script);
+        assert_eq!(first, second);
+        let invocations = fs::read_to_string(&counter_file)
+            .expect("read counter")
+            .lines()
+            .count();
+        assert_eq!(invocations, 1, "cached probe should only run once per session");
+
+        // 2. Missing shared library fake script: exit 127 with typical ld.so stderr.
+        let missing_lib_script = write_script(
+            "llama-server-missing-gomp",
+            "#!/bin/sh\necho \"llama-server: error while loading shared libraries: libgomp.so.1: cannot open shared object file: No such file or directory\" >&2\nexit 127\n",
+        );
+        let missing = probe_llama_server(&missing_lib_script);
+        assert!(!missing.is_ready());
+        let msg = missing
+            .unavailable_message()
+            .expect("expected unavailable message");
+        assert!(msg.contains("libgomp.so.1"), "got: {msg}");
+        assert!(msg.contains("libgomp1"), "got: {msg}");
+        assert!(msg.contains("My own server"), "got: {msg}");
+
+        // 3. Older glibc/libstdc++ fake script: exit 1 with symbol version errors.
+        let old_glibc_script = write_script(
+            "llama-server-old-glibc",
+            "#!/bin/sh\necho \"llama-server: /lib/x86_64-linux-gnu/libc.so.6: version 'GLIBC_2.34' not found\" >&2\nexit 1\n",
+        );
+        let old_glibc = probe_llama_server(&old_glibc_script);
+        let glibc_msg = old_glibc
+            .unavailable_message()
+            .expect("expected unavailable message");
+        assert!(glibc_msg.contains("GLIBC_2.34"), "got: {glibc_msg}");
+        assert!(glibc_msg.contains("glibc 2.34"), "got: {glibc_msg}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

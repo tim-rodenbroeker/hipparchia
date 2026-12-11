@@ -1,4 +1,8 @@
 use hipparchia_editor::app::{EditorApp, LaunchOptions};
+use hipparchia_editor::coach_sidecar::{
+    discover_llama_server, parse_llama_list_devices_max_vram_mib, probe_llama_server,
+    run_llama_list_devices, LlamaProbeResult,
+};
 use hipparchia_editor::compiler::{compile_sketch, CompilerConfig, SketchCrateSource};
 use hipparchia_editor::runner::SketchRunner;
 use hipparchia_editor::settings::EditorSettings;
@@ -24,6 +28,10 @@ fn main() -> ExitCode {
 
     if args.iter().any(|arg| arg == "--verify-sketch") {
         return run_verify_sketch(&args);
+    }
+
+    if args.iter().any(|arg| arg == "--verify-coach-engine") {
+        return run_verify_coach_engine();
     }
 
     if args.iter().any(|arg| arg == "--check-update") {
@@ -168,6 +176,58 @@ fn run_cleanup_update_backup() -> ExitCode {
     } else {
         println!("cleanup-update-backup: no swappable install target");
     }
+    ExitCode::SUCCESS
+}
+
+/// Headless diagnostic check for the bundled AI Coach `llama-server` engine.
+///
+/// Prints the discovered binary path, `llama-server --version` probe output, and
+/// `llama-server --list-devices` output, returning exit 0 when the bundled engine
+/// is discovered and can execute cleanly.
+///
+/// Usage: `hipparchia-editor --verify-coach-engine`
+fn run_verify_coach_engine() -> ExitCode {
+    let Some(path) = discover_llama_server() else {
+        println!("discover: not found");
+        eprintln!("verify-coach-engine: FAILED: bundled llama-server not found");
+        return ExitCode::FAILURE;
+    };
+    println!("discover: {}", path.display());
+
+    match probe_llama_server(&path) {
+        LlamaProbeResult::Ready { version_output } => {
+            println!("version: OK");
+            for line in version_output.lines() {
+                println!("  {line}");
+            }
+        }
+        LlamaProbeResult::Unavailable {
+            user_message,
+            detail,
+        } => {
+            eprintln!("version: FAILED: {user_message}");
+            eprintln!("detail: {detail}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    match run_llama_list_devices(&path) {
+        Ok(devices_output) => {
+            println!("devices: OK");
+            for line in devices_output.lines() {
+                println!("  {line}");
+            }
+            match parse_llama_list_devices_max_vram_mib(&devices_output) {
+                Some(mib) => println!("gpu_vram_mib: {mib}"),
+                None => println!("gpu_vram_mib: none"),
+            }
+        }
+        Err(err) => {
+            eprintln!("devices: FAILED: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+
     ExitCode::SUCCESS
 }
 

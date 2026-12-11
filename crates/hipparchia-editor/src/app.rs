@@ -15,7 +15,8 @@ use crate::coach_models::{
     resolve_initial_builtin_model_for_ram, ModelDownloadError,
 };
 use crate::coach_sidecar::{
-    detect_llama_max_gpu_vram_mib, discover_llama_server, LlamaSidecar, SidecarStartConfig,
+    detect_llama_max_gpu_vram_mib, discover_llama_server, probe_llama_server_cached, LlamaSidecar,
+    SidecarStartConfig,
 };
 use crate::coach_ui::{
     show_coach_opt_in_dialog, show_coach_panel, CoachAction, CoachPaneState, CoachPlugin,
@@ -997,6 +998,14 @@ impl EditorApp {
         }
     }
 
+    fn ensure_builtin_llama_probed(&mut self) {
+        let Some(binary_path) = self.coach.bundled_llama_path.as_deref() else {
+            return;
+        };
+        let probe = probe_llama_server_cached(binary_path);
+        self.coach.bundled_llama_error = probe.unavailable_message().map(str::to_string);
+    }
+
     fn toggle_coach(&mut self, ctx: &egui::Context) {
         if !self.coach_allowed {
             return;
@@ -1005,6 +1014,7 @@ impl EditorApp {
             self.close_coach();
             return;
         }
+        self.ensure_builtin_llama_probed();
         if !self.coach.opted_in {
             self.coach.draft_engine = self.coach.engine;
             self.coach.draft_builtin_model_id = self.coach.builtin_model_id.clone();
@@ -1038,6 +1048,12 @@ impl EditorApp {
         match self.coach.engine {
             CoachEngine::BuiltIn => {
                 self.coach.server_error = None;
+                self.ensure_builtin_llama_probed();
+                if let Some(err) = self.coach.bundled_llama_error.clone() {
+                    self.stop_coach_sidecar();
+                    self.coach.sidecar_error = Some(err);
+                    return;
+                }
                 self.coach.refresh_downloaded_models();
                 self.coach
                     .refresh_disk_space_check(&self.coach.builtin_model_id.clone());
@@ -1097,6 +1113,13 @@ impl EditorApp {
     }
 
     fn start_coach_model_download(&mut self, model_id: &str, ctx: &egui::Context) {
+        self.ensure_builtin_llama_probed();
+        if let Some(err) = self.coach.bundled_llama_error.clone() {
+            self.cancel_active_coach_download();
+            self.stop_coach_sidecar();
+            self.coach.sidecar_error = Some(err);
+            return;
+        }
         let model = resolve_builtin_model(Some(model_id));
         self.cancel_active_coach_request();
         self.cancel_active_coach_download();
@@ -1143,6 +1166,11 @@ impl EditorApp {
             );
             return;
         };
+        self.ensure_builtin_llama_probed();
+        if let Some(err) = self.coach.bundled_llama_error.clone() {
+            self.coach.sidecar_error = Some(err);
+            return;
+        }
 
         let model = resolve_builtin_model(Some(&self.coach.builtin_model_id));
         let model_path = model_file_path(&self.coach.models_dir, model);
@@ -1626,6 +1654,7 @@ impl EditorApp {
     fn handle_coach_action(&mut self, action: CoachAction, ctx: &egui::Context) {
         match action {
             CoachAction::ConfirmOptInBuiltIn { model_id } => {
+                self.ensure_builtin_llama_probed();
                 if !self.coach.has_bundled_llama() {
                     return;
                 }
@@ -1726,6 +1755,9 @@ impl EditorApp {
                     self.coach.cf_access_client_secret.clone();
             }
             CoachAction::SwitchEngine(engine) => {
+                if engine == CoachEngine::BuiltIn {
+                    self.ensure_builtin_llama_probed();
+                }
                 if engine == CoachEngine::BuiltIn && !self.coach.has_bundled_llama() {
                     return;
                 }
