@@ -3285,7 +3285,13 @@ function resolveCompileWaiters(): void {
   for (const fn of list) fn();
 }
 
-function stopRunningSketchForReview(): void {
+function resetPreviewForLoad(): void {
+  if (debounceTimer !== null) {
+    window.clearTimeout(debounceTimer);
+    debounceTimer = null;
+  }
+  activeJobId = nextJobId++;
+  swapGeneration += 1;
   stopLoop();
   if (runner) {
     runner.dispose();
@@ -3297,9 +3303,14 @@ function stopRunningSketchForReview(): void {
   runtimeError = null;
   frameTimestamps = [];
   sketchLogs = [];
+  lastRawCompilerOutput = "";
   ctx2d.clearRect(0, 0, canvas.width, canvas.height);
   renderNotice.hidden = true;
   renderNotice.textContent = "";
+}
+
+function stopRunningSketchForReview(): void {
+  resetPreviewForLoad();
 }
 
 function runSharedSketch(): void {
@@ -3346,6 +3357,11 @@ function requestCompile(): void {
   if (!toolchainReady || !worker) return;
   if (compiling) {
     pendingCompile = true;
+    lastCompileStatusText = "BUILDING...";
+    buildStatusDetail = "Compiling sketch to wasm32-unknown-unknown...";
+    updateStatusBar();
+    updateTopBarButtons();
+    renderOutputPane();
     return;
   }
 
@@ -3389,18 +3405,22 @@ async function handleCompileResult(msg: WorkerResultMsg): Promise<void> {
 
       try {
         await swapRunningSketch(msg.wasmBytes);
-        lastCompileStatusText = `READY ${fmtSecs(msg.totalMs)}`;
-        renderOutputPane();
-      } catch (err) {
-        runtimeError = String(err);
-        lastCompileStatusText = "RUNTIME ERR";
-        if (runner) {
-          renderNotice.hidden = false;
-          renderNotice.textContent = "RUNTIME ERROR -- PREVIOUS SKETCH RUNNING";
+        if (msg.id === activeJobId) {
+          lastCompileStatusText = `READY ${fmtSecs(msg.totalMs)}`;
+          renderOutputPane();
         }
-        setOutputOpen(true);
-        setOutputTab("raw");
-        renderOutputPane();
+      } catch (err) {
+        if (msg.id === activeJobId) {
+          runtimeError = String(err);
+          lastCompileStatusText = "RUNTIME ERR";
+          if (runner) {
+            renderNotice.hidden = false;
+            renderNotice.textContent = "RUNTIME ERROR -- PREVIOUS SKETCH RUNNING";
+          }
+          setOutputOpen(true);
+          setOutputTab("raw");
+          renderOutputPane();
+        }
       }
     } else {
       lastCompileOk = false;
@@ -3426,15 +3446,18 @@ async function handleCompileResult(msg: WorkerResultMsg): Promise<void> {
       renderOutputPane();
     }
 
-    updateCodeView();
-    updateTopBarButtons();
-    updatePlaybackHud();
+    if (msg.id === activeJobId) {
+      updateCodeView();
+      updateTopBarButtons();
+      updatePlaybackHud();
+    }
   }
 
-  if (pendingCompile || codeEl.value !== lastSubmittedSource) {
+  if (!pendingSharedRun && (pendingCompile || codeEl.value !== lastSubmittedSource)) {
     pendingCompile = false;
     requestCompile();
   } else {
+    pendingCompile = false;
     resolveCompileWaiters();
   }
 }
@@ -3548,6 +3571,7 @@ function loadDocumentIntoEditor(
   syncUrl = true,
   awaitingManualRun = false,
 ): void {
+  resetPreviewForLoad();
   activeDoc = doc;
   pendingSharedRun = awaitingManualRun;
   if (shareStatusText) {
@@ -3592,6 +3616,8 @@ function loadDocumentIntoEditor(
     renderExplorerTree();
   }
   if (shouldCompile && toolchainReady && !pendingSharedRun) {
+    renderOverlay.hidden = false;
+    renderOverlay.textContent = "COMPILING SKETCH...";
     requestCompile();
   }
 }
@@ -3690,21 +3716,12 @@ function duplicateExample(ex: ExampleEntry): void {
 function resetCurrentExample(): void {
   if (!activeDoc || activeDoc.kind !== "example") return;
   storageRemove(`code.${activeDoc.example.id}`);
-  codeEl.value = activeDoc.example.source;
-  codeEl.scrollTop = 0;
-  codeEl.scrollLeft = 0;
-  codeEl.setSelectionRange(0, 0);
-  jumpHighlightLine = null;
-  closeCompletionPopup();
-  closeDocPopup();
-  wgslCacheKey = "";
-  runWgslValidationNow();
-  updateCodeView();
-  updateTopBarButtons();
-  updateStatusBar();
-  if (toolchainReady) {
-    requestCompile();
-  }
+  loadDocumentIntoEditor(
+    { kind: "example", example: activeDoc.example },
+    activeDoc.example.source,
+    true,
+    false,
+  );
 }
 
 function persistCurrentCode(): void {

@@ -2812,7 +2812,13 @@ function resolveCompileWaiters() {
     for (const fn of list)
         fn();
 }
-function stopRunningSketchForReview() {
+function resetPreviewForLoad() {
+    if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+        debounceTimer = null;
+    }
+    activeJobId = nextJobId++;
+    swapGeneration += 1;
     stopLoop();
     if (runner) {
         runner.dispose();
@@ -2824,9 +2830,13 @@ function stopRunningSketchForReview() {
     runtimeError = null;
     frameTimestamps = [];
     sketchLogs = [];
+    lastRawCompilerOutput = "";
     ctx2d.clearRect(0, 0, canvas.width, canvas.height);
     renderNotice.hidden = true;
     renderNotice.textContent = "";
+}
+function stopRunningSketchForReview() {
+    resetPreviewForLoad();
 }
 function runSharedSketch() {
     if (!pendingSharedRun)
@@ -2874,6 +2884,11 @@ function requestCompile() {
         return;
     if (compiling) {
         pendingCompile = true;
+        lastCompileStatusText = "BUILDING...";
+        buildStatusDetail = "Compiling sketch to wasm32-unknown-unknown...";
+        updateStatusBar();
+        updateTopBarButtons();
+        renderOutputPane();
         return;
     }
     const source = codeEl.value;
@@ -2910,19 +2925,23 @@ async function handleCompileResult(msg) {
             buildStatusDetail = "No errors or warnings.";
             try {
                 await swapRunningSketch(msg.wasmBytes);
-                lastCompileStatusText = `READY ${fmtSecs(msg.totalMs)}`;
-                renderOutputPane();
+                if (msg.id === activeJobId) {
+                    lastCompileStatusText = `READY ${fmtSecs(msg.totalMs)}`;
+                    renderOutputPane();
+                }
             }
             catch (err) {
-                runtimeError = String(err);
-                lastCompileStatusText = "RUNTIME ERR";
-                if (runner) {
-                    renderNotice.hidden = false;
-                    renderNotice.textContent = "RUNTIME ERROR -- PREVIOUS SKETCH RUNNING";
+                if (msg.id === activeJobId) {
+                    runtimeError = String(err);
+                    lastCompileStatusText = "RUNTIME ERR";
+                    if (runner) {
+                        renderNotice.hidden = false;
+                        renderNotice.textContent = "RUNTIME ERROR -- PREVIOUS SKETCH RUNNING";
+                    }
+                    setOutputOpen(true);
+                    setOutputTab("raw");
+                    renderOutputPane();
                 }
-                setOutputOpen(true);
-                setOutputTab("raw");
-                renderOutputPane();
             }
         }
         else {
@@ -2947,15 +2966,18 @@ async function handleCompileResult(msg) {
             setOutputTab(currentDiagnostics.length > 0 ? "problems" : "raw");
             renderOutputPane();
         }
-        updateCodeView();
-        updateTopBarButtons();
-        updatePlaybackHud();
+        if (msg.id === activeJobId) {
+            updateCodeView();
+            updateTopBarButtons();
+            updatePlaybackHud();
+        }
     }
-    if (pendingCompile || codeEl.value !== lastSubmittedSource) {
+    if (!pendingSharedRun && (pendingCompile || codeEl.value !== lastSubmittedSource)) {
         pendingCompile = false;
         requestCompile();
     }
     else {
+        pendingCompile = false;
         resolveCompileWaiters();
     }
 }
@@ -3055,6 +3077,7 @@ function persistActiveDocPointer() {
     }
 }
 function loadDocumentIntoEditor(doc, source, shouldCompile, syncUrl = true, awaitingManualRun = false) {
+    resetPreviewForLoad();
     activeDoc = doc;
     pendingSharedRun = awaitingManualRun;
     if (shareStatusText) {
@@ -3099,6 +3122,8 @@ function loadDocumentIntoEditor(doc, source, shouldCompile, syncUrl = true, awai
         renderExplorerTree();
     }
     if (shouldCompile && toolchainReady && !pendingSharedRun) {
+        renderOverlay.hidden = false;
+        renderOverlay.textContent = "COMPILING SKETCH...";
         requestCompile();
     }
 }
@@ -3192,21 +3217,7 @@ function resetCurrentExample() {
     if (!activeDoc || activeDoc.kind !== "example")
         return;
     storageRemove(`code.${activeDoc.example.id}`);
-    codeEl.value = activeDoc.example.source;
-    codeEl.scrollTop = 0;
-    codeEl.scrollLeft = 0;
-    codeEl.setSelectionRange(0, 0);
-    jumpHighlightLine = null;
-    closeCompletionPopup();
-    closeDocPopup();
-    wgslCacheKey = "";
-    runWgslValidationNow();
-    updateCodeView();
-    updateTopBarButtons();
-    updateStatusBar();
-    if (toolchainReady) {
-        requestCompile();
-    }
+    loadDocumentIntoEditor({ kind: "example", example: activeDoc.example }, activeDoc.example.source, true, false);
 }
 function persistCurrentCode() {
     if (!activeDoc)
