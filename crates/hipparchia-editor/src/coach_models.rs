@@ -342,6 +342,160 @@ pub fn default_builtin_model() -> &'static CoachBuiltinModel {
         .unwrap_or(&COACH_BUILTIN_MODELS[0])
 }
 
+/// Converts a raw byte count of total system RAM into rounded GiB for model matching.
+///
+/// Rounds to the nearest GiB so e.g. an 8 GB Linux laptop reporting ~7.6 GiB in
+/// `/proc/meminfo` (after BIOS/iGPU reservation) maps to 8 GB, and a 12 GB machine
+/// reporting ~11.6 GiB maps to 12 GB.
+pub fn ram_bytes_to_gb(bytes: u64) -> Option<u32> {
+    if bytes == 0 {
+        return None;
+    }
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let gib = (bytes as f64 / GIB).round();
+    if !gib.is_finite() || gib < 1.0 {
+        return Some(1);
+    }
+    Some(gib.min(u32::MAX as f64) as u32)
+}
+
+/// Parses Linux `/proc/meminfo` contents and returns `MemTotal` in bytes.
+pub fn parse_proc_meminfo_total_bytes(contents: &str) -> Option<u64> {
+    for line in contents.lines() {
+        let Some(rest) = line.strip_prefix("MemTotal:") else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let val = parts.next()?.parse::<u64>().ok()?;
+        if val == 0 {
+            return None;
+        }
+        let mult: u64 = match parts.next().map(str::to_ascii_lowercase).as_deref() {
+            Some("b") => 1,
+            Some("kb") | Some("kib") | None => 1024,
+            Some("mb") | Some("mib") => 1024 * 1024,
+            Some("gb") | Some("gib") => 1024 * 1024 * 1024,
+            _ => return None,
+        };
+        return val.checked_mul(mult);
+    }
+    None
+}
+
+/// Detects total physical system RAM in bytes using lightweight platform APIs.
+#[cfg(target_os = "linux")]
+pub fn detect_system_ram_bytes() -> Option<u64> {
+    let contents = fs::read_to_string("/proc/meminfo").ok()?;
+    parse_proc_meminfo_total_bytes(&contents)
+}
+
+/// Detects total physical system RAM in bytes using lightweight platform APIs.
+#[cfg(target_os = "macos")]
+pub fn detect_system_ram_bytes() -> Option<u64> {
+    let mut memsize: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&mut memsize as *mut u64).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && memsize > 0).then_some(memsize)
+}
+
+/// Detects total physical system RAM in bytes using lightweight platform APIs.
+#[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+pub fn detect_system_ram_bytes() -> Option<u64> {
+    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if pages <= 0 || page_size <= 0 {
+        return None;
+    }
+    (pages as u64).checked_mul(page_size as u64)
+}
+
+/// Detects total physical system RAM in bytes using lightweight platform APIs.
+#[cfg(windows)]
+pub fn detect_system_ram_bytes() -> Option<u64> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        _dw_memory_load: u32,
+        ull_total_phys: u64,
+        _ull_avail_phys: u64,
+        _ull_total_page_file: u64,
+        _ull_avail_page_file: u64,
+        _ull_total_virtual: u64,
+        _ull_avail_virtual: u64,
+        _ull_avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status: MemoryStatusEx = unsafe { std::mem::zeroed() };
+    status.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    (ok != 0 && status.ull_total_phys > 0).then_some(status.ull_total_phys)
+}
+
+/// Detects total physical system RAM in bytes using lightweight platform APIs.
+#[cfg(not(any(unix, windows)))]
+pub fn detect_system_ram_bytes() -> Option<u64> {
+    None
+}
+
+/// Detects total physical system RAM rounded to the nearest GiB.
+pub fn detect_system_ram_gb() -> Option<u32> {
+    detect_system_ram_bytes().and_then(ram_bytes_to_gb)
+}
+
+/// Selects the best standard built-in model that fits `total_ram_gb`.
+///
+/// - `None` (RAM unknown) or `>= 12 GB`: keeps the catalogue default (`Gemma 4 E4B`).
+/// - `8..=11 GB` (including `<= 10 GB` machines): selects the first standard model whose
+///   `recommended_ram_gb <= total_ram_gb` (`Gemma 4 E2B`).
+/// - `< 8 GB`: selects the smallest standard model (`Ministral 3 3B`).
+pub fn default_builtin_model_for_ram(total_ram_gb: Option<u32>) -> &'static CoachBuiltinModel {
+    let Some(ram_gb) = total_ram_gb else {
+        return default_builtin_model();
+    };
+    let standard = || {
+        COACH_BUILTIN_MODELS.iter().filter(|m| {
+            !m.retired
+                && !m.experimental
+                && !m.requires_download_confirm
+                && m.min_gpu_vram_mib.is_none()
+        })
+    };
+    if let Some(best_fit) = standard().find(|m| m.recommended_ram_gb <= ram_gb) {
+        return best_fit;
+    }
+    standard()
+        .min_by_key(|m| (m.recommended_ram_gb, m.size_bytes))
+        .unwrap_or_else(default_builtin_model)
+}
+
+/// Returns a short non-blocking warning when `model` recommends more RAM than
+/// `total_ram_gb` suggests is available on this machine.
+pub fn model_ram_warning(
+    model: &CoachBuiltinModel,
+    total_ram_gb: Option<u32>,
+) -> Option<String> {
+    let ram_gb = total_ram_gb?;
+    if ram_gb < model.recommended_ram_gb {
+        Some(format!(
+            "Warning: {} recommends >={} GB RAM (this machine has ~{} GB) and may be slow or run out of memory.",
+            model.label, model.recommended_ram_gb, ram_gb
+        ))
+    } else {
+        None
+    }
+}
+
 /// Finds a built-in model by ID across offered and retired models, returning `None` if unknown.
 pub fn find_builtin_model(id: &str) -> Option<&'static CoachBuiltinModel> {
     COACH_BUILTIN_MODELS
@@ -360,21 +514,22 @@ pub fn resolve_builtin_model(id: Option<&str>) -> &'static CoachBuiltinModel {
 /// - Saved offered models are preserved.
 /// - Saved retired models are preserved only while their `.gguf` file is still on disk
 ///   so existing users keep working without a forced re-download.
-/// - When no model was saved explicitly and the new default is not downloaded yet,
+/// - When no model was saved explicitly and the default is not downloaded yet,
 ///   an already-downloaded retired model is preserved instead of breaking the setup.
-/// - Fresh setups (and removed retired models) fall back to [`default_builtin_model`].
-pub fn resolve_initial_builtin_model(
+/// - Fresh setups (and removed retired models) fall back to [`default_builtin_model_for_ram`].
+pub fn resolve_initial_builtin_model_for_ram(
     saved_id: Option<&str>,
     models_dir: &Path,
+    total_ram_gb: Option<u32>,
 ) -> &'static CoachBuiltinModel {
+    let fallback_default = default_builtin_model_for_ram(total_ram_gb);
     if let Some(model) = saved_id.and_then(find_builtin_model) {
         if !model.retired || is_model_downloaded(models_dir, model) {
             return model;
         }
-        return default_builtin_model();
+        return fallback_default;
     }
-    let default_model = default_builtin_model();
-    if saved_id.is_none() && !is_model_downloaded(models_dir, default_model) {
+    if saved_id.is_none() && !is_model_downloaded(models_dir, fallback_default) {
         if let Some(installed_retired) = RETIRED_BUILTIN_MODELS
             .iter()
             .find(|m| is_model_downloaded(models_dir, m))
@@ -382,7 +537,15 @@ pub fn resolve_initial_builtin_model(
             return installed_retired;
         }
     }
-    default_model
+    fallback_default
+}
+
+/// Resolves the initial built-in model at startup without RAM-based adjustment.
+pub fn resolve_initial_builtin_model(
+    saved_id: Option<&str>,
+    models_dir: &Path,
+) -> &'static CoachBuiltinModel {
+    resolve_initial_builtin_model_for_ram(saved_id, models_dir, None)
 }
 
 /// Default local app data directory where downloaded GGUF models are stored:
@@ -1249,5 +1412,71 @@ mod tests {
         assert!(!is_model_downloaded(temp.path(), model));
         assert!(!gguf.exists());
         assert!(!part.exists());
+    }
+
+    #[test]
+    fn ram_detection_parser_and_ram_aware_default_selection() {
+        // Debian 12 8 GB ThinkPad /proc/meminfo sample (~7.59 GiB usable after iGPU reservation)
+        let debian_8gb = "\
+MemTotal:        7956420 kB
+MemFree:          812340 kB
+MemAvailable:    4123456 kB
+";
+        let bytes_8 = parse_proc_meminfo_total_bytes(debian_8gb).expect("parse 8 GB meminfo");
+        assert_eq!(bytes_8, 7_956_420 * 1024);
+        assert_eq!(ram_bytes_to_gb(bytes_8), Some(8));
+
+        // 12 GB machine with small reserved carve-out (~11.6 GiB) rounds to 12 GB
+        let linux_12gb = "MemTotal:       12163481 kB\n";
+        let bytes_12 = parse_proc_meminfo_total_bytes(linux_12gb).expect("parse 12 GB meminfo");
+        assert_eq!(ram_bytes_to_gb(bytes_12), Some(12));
+
+        assert_eq!(parse_proc_meminfo_total_bytes(""), None);
+        assert_eq!(parse_proc_meminfo_total_bytes("MemTotal: 0 kB\n"), None);
+        assert_eq!(ram_bytes_to_gb(0), None);
+
+        // Live host detection should return a positive RAM figure on Linux/macOS/Windows.
+        if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            assert!(
+                detect_system_ram_gb().is_some_and(|gb| gb >= 1),
+                "expected positive host RAM detection"
+            );
+        }
+
+        // Injected RAM model selection:
+        // - unknown or >= 12 GB -> Gemma 4 E4B
+        assert_eq!(default_builtin_model_for_ram(None).id, "gemma-4-e4b");
+        assert_eq!(default_builtin_model_for_ram(Some(64)).id, "gemma-4-e4b");
+        assert_eq!(default_builtin_model_for_ram(Some(16)).id, "gemma-4-e4b");
+        assert_eq!(default_builtin_model_for_ram(Some(12)).id, "gemma-4-e4b");
+        // - <= 10 GB -> lighter 8 GB model (Gemma 4 E2B for 8..=10 GB, Ministral 3 3B for <8 GB)
+        assert_eq!(default_builtin_model_for_ram(Some(10)).id, "gemma-4-e2b");
+        assert_eq!(default_builtin_model_for_ram(Some(8)).id, "gemma-4-e2b");
+        assert_eq!(default_builtin_model_for_ram(Some(6)).id, "ministral-3-3b");
+        assert_eq!(default_builtin_model_for_ram(Some(4)).id, "ministral-3-3b");
+
+        // Fresh startup resolution respects RAM while preserving explicit user choice.
+        let temp = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            resolve_initial_builtin_model_for_ram(None, temp.path(), Some(8)).id,
+            "gemma-4-e2b"
+        );
+        assert_eq!(
+            resolve_initial_builtin_model_for_ram(None, temp.path(), Some(16)).id,
+            "gemma-4-e4b"
+        );
+        assert_eq!(
+            resolve_initial_builtin_model_for_ram(Some("gemma-4-e4b"), temp.path(), Some(8)).id,
+            "gemma-4-e4b"
+        );
+
+        // RAM warning triggers only when selected model exceeds detected system RAM.
+        let e4b = find_builtin_model("gemma-4-e4b").expect("e4b");
+        let e2b = find_builtin_model("gemma-4-e2b").expect("e2b");
+        let warn_8 = model_ram_warning(e4b, Some(8)).expect("expected warning for E4B on 8 GB");
+        assert!(warn_8.contains("12 GB") && warn_8.contains("8 GB"), "got: {warn_8}");
+        assert_eq!(model_ram_warning(e2b, Some(8)), None);
+        assert_eq!(model_ram_warning(e4b, Some(12)), None);
+        assert_eq!(model_ram_warning(e4b, None), None);
     }
 }

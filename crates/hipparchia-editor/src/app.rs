@@ -2,16 +2,17 @@ use crate::autocomplete::{
     merge_diagnostics, AutocompletePlugin, AutocompleteState, LiveWgslChecker,
 };
 use crate::coach::{
-    assemble_prompt_with_budget, check_server_endpoint_access, format_code_diff_summary,
-    resolve_coach_engine, spawn_coach_request, spawn_fetch_models, spawn_model_download,
-    spawn_start_sidecar, validate_server_endpoint, CoachEvent, CoachMode, CoachPromptContext,
-    CodeVerifyResult, EndpointAccessCheck, DEFAULT_COACH_ENDPOINT, DEFAULT_COACH_MODEL,
+    assemble_prompt_with_budget, check_server_endpoint_access, format_builtin_sidecar_exit_error,
+    format_code_diff_summary, resolve_coach_engine, spawn_coach_request, spawn_fetch_models,
+    spawn_model_download, spawn_start_sidecar, validate_server_endpoint, CoachEvent, CoachMode,
+    CoachPromptContext, CodeVerifyResult, EndpointAccessCheck, DEFAULT_COACH_ENDPOINT,
+    DEFAULT_COACH_MODEL,
 };
 use crate::coach_format::{format_history_user_text, format_user_turn_label};
 use crate::coach_models::{
-    default_builtin_model, default_models_dir, is_model_downloaded, model_file_path,
-    remove_downloaded_model, resolve_builtin_model, resolve_initial_builtin_model,
-    ModelDownloadError,
+    default_builtin_model_for_ram, default_models_dir, detect_system_ram_gb, is_model_downloaded,
+    model_file_path, remove_downloaded_model, resolve_builtin_model,
+    resolve_initial_builtin_model_for_ram, ModelDownloadError,
 };
 use crate::coach_sidecar::{
     detect_llama_max_gpu_vram_mib, discover_llama_server, LlamaSidecar, SidecarStartConfig,
@@ -356,10 +357,14 @@ impl EditorApp {
         };
         let initial_engine = resolve_coach_engine(settings.ai_engine, bundled_llama_path.is_some());
         let models_dir = default_models_dir();
-        let initial_builtin_model =
-            resolve_initial_builtin_model(settings.ai_builtin_model.as_deref(), &models_dir)
-                .id
-                .to_string();
+        let detected_system_ram_gb = detect_system_ram_gb();
+        let initial_builtin_model = resolve_initial_builtin_model_for_ram(
+            settings.ai_builtin_model.as_deref(),
+            &models_dir,
+            detected_system_ram_gb,
+        )
+        .id
+        .to_string();
         let mut coach = CoachPaneState {
             opted_in: settings.ai_opted_in,
             bundled_llama_path,
@@ -370,6 +375,7 @@ impl EditorApp {
             draft_builtin_model_id: initial_builtin_model,
             experimental_models: settings.ai_experimental_models,
             detected_gpu_vram_mib,
+            detected_system_ram_gb,
             endpoint: settings
                 .ai_endpoint
                 .clone()
@@ -1266,6 +1272,21 @@ impl EditorApp {
         if !self.coach_allowed || !self.coach.open {
             return;
         }
+        if self.coach.engine == CoachEngine::BuiltIn {
+            if let Some(report) = self
+                .coach_sidecar
+                .as_mut()
+                .and_then(LlamaSidecar::check_unexpected_exit)
+            {
+                self.coach.sidecar_endpoint = None;
+                self.coach.sidecar_context_size = None;
+                self.coach.sidecar_model_id = None;
+                self.coach.sidecar_used_gpu = false;
+                self.coach_sidecar = None;
+                self.coach.server_error = Some(format_builtin_sidecar_exit_error(&report, None));
+                return;
+            }
+        }
         let Some(raw_endpoint) = self.coach.active_chat_endpoint().map(str::to_string) else {
             self.coach.server_error = Some(
                 "Built-in engine is not running yet. Wait for it to finish starting or download a model."
@@ -1319,6 +1340,8 @@ impl EditorApp {
             format_history_user_text(mode, &question, focused_diagnostic.as_ref());
         let history = self.coach.recent_history_for_prompt();
 
+        let retry_question = question.clone();
+        let retry_diagnostic = focused_diagnostic.clone();
         let prompt_ctx = CoachPromptContext {
             mode,
             question,
@@ -1329,11 +1352,13 @@ impl EditorApp {
         };
         let context_window = self.coach.active_context_window();
         let assembled = assemble_prompt_with_budget(&prompt_ctx, context_window);
-        self.coach.push_turn(
+        self.coach.push_turn_with_retry(
             mode,
             user_label,
             history_user_text,
             assembled.retrieved_docs.clone(),
+            retry_question,
+            retry_diagnostic,
         );
 
         let toolchain = self.toolchain_status.toolchain().cloned();
@@ -1343,6 +1368,7 @@ impl EditorApp {
 
         spawn_coach_request(
             request_id,
+            self.coach.engine,
             endpoint,
             trusted_hosts,
             cf_auth,
@@ -1545,13 +1571,37 @@ impl EditorApp {
                     self.coach.streaming = false;
                     self.coach.verifying_code = false;
                     self.coach.cancel_flag = None;
+                    let final_error = if self.coach.engine == CoachEngine::BuiltIn {
+                        let lower = error.to_ascii_lowercase();
+                        let grace = if lower.contains("timeout") || lower.contains("timed out") {
+                            Duration::ZERO
+                        } else {
+                            Duration::from_millis(60)
+                        };
+                        if let Some(report) = self
+                            .coach_sidecar
+                            .as_mut()
+                            .and_then(|s| s.check_unexpected_exit_with_grace(grace))
+                        {
+                            self.coach.sidecar_endpoint = None;
+                            self.coach.sidecar_context_size = None;
+                            self.coach.sidecar_model_id = None;
+                            self.coach.sidecar_used_gpu = false;
+                            self.coach_sidecar = None;
+                            format_builtin_sidecar_exit_error(&report, Some(&error))
+                        } else {
+                            error
+                        }
+                    } else {
+                        error
+                    };
                     if let Some(turn) = self.coach.active_turn_mut() {
                         turn.streaming = false;
                         turn.verifying_code = false;
-                        turn.error = Some(error);
+                        turn.error = Some(final_error);
                         turn.sync_derived();
                     } else {
-                        self.coach.server_error = Some(error);
+                        self.coach.server_error = Some(final_error);
                     }
                     self.coach.active_turn_id = None;
                 }
@@ -1699,7 +1749,11 @@ impl EditorApp {
                 if !enabled {
                     let current = resolve_builtin_model(Some(&self.coach.builtin_model_id));
                     if current.experimental && !self.coach.is_builtin_downloaded(current.id) {
-                        let fallback = default_builtin_model().id.to_string();
+                        let fallback = default_builtin_model_for_ram(
+                            self.coach.detected_system_ram_gb,
+                        )
+                        .id
+                        .to_string();
                         self.coach.builtin_model_id = fallback.clone();
                         self.coach.draft_builtin_model_id = fallback.clone();
                         self.settings.ai_builtin_model = Some(fallback);
@@ -1747,7 +1801,11 @@ impl EditorApp {
                 let _ = remove_downloaded_model(&self.coach.models_dir, model);
                 self.coach.refresh_downloaded_models();
                 if model.retired {
-                    let fallback = default_builtin_model().id.to_string();
+                    let fallback = default_builtin_model_for_ram(
+                        self.coach.detected_system_ram_gb,
+                    )
+                    .id
+                    .to_string();
                     if self.coach.builtin_model_id == model.id {
                         self.coach.builtin_model_id = fallback.clone();
                         self.settings.ai_builtin_model = Some(fallback.clone());
@@ -1815,6 +1873,19 @@ impl EditorApp {
                     self.submit_coach_request(self.coach.mode, question, diag, ctx);
                 } else {
                     self.submit_coach_request(CoachMode::Ask, question, None, ctx);
+                }
+            }
+            CoachAction::RetryTurn(turn_id) => {
+                if let Some(turn) = self
+                    .coach
+                    .current_turns()
+                    .iter()
+                    .find(|t| t.id == turn_id)
+                {
+                    let mode = turn.mode;
+                    let question = turn.retry_question.clone();
+                    let diag = turn.retry_diagnostic.clone();
+                    self.submit_coach_request(mode, question, diag, ctx);
                 }
             }
             CoachAction::CancelRequest => {

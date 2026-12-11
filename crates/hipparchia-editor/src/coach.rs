@@ -7,7 +7,9 @@ use crate::coach_format::{is_thinking_capable_model, split_thinking_output};
 use crate::coach_models::{
     download_model_with_progress, CoachBuiltinModel, ModelDownloadError,
 };
-use crate::coach_sidecar::{start_sidecar, SidecarStartConfig, SidecarStartOutcome};
+use crate::coach_sidecar::{
+    start_sidecar, SidecarExitReport, SidecarStartConfig, SidecarStartOutcome,
+};
 use crate::compiler::{compile_sketch, CompilerConfig};
 use crate::diagnostics::{CompilerDiagnostic, DiagnosticSeverity};
 use crate::settings::CoachEngine;
@@ -624,6 +626,40 @@ pub fn validate_local_endpoint(endpoint: &str) -> Result<String, String> {
     Ok(validated.base_url)
 }
 
+/// Short TCP/TLS connect timeout for chat completion requests.
+pub const CHAT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Timeout for writing HTTP request headers on a chat completion request.
+pub const CHAT_SEND_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// Timeout for writing the JSON prompt body on a chat completion request.
+pub const CHAT_SEND_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Generous wait for response headers / first token so slow CPU prefills of an 8K
+/// context are not killed prematurely (the user can cancel anytime with `[STOP]`).
+pub const CHAT_FIRST_TOKEN_TIMEOUT: Duration = Duration::from_secs(600);
+/// Generous per-read timeout between streamed chunks (resets on every read; no global cap).
+pub const CHAT_PER_READ_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Formats an unexpected built-in sidecar exit report into a raw error string whose
+/// exit status/signal and stderr tail are surfaced under `[DETAILS]`.
+pub fn format_builtin_sidecar_exit_error(
+    report: &SidecarExitReport,
+    transport_detail: Option<&str>,
+) -> String {
+    let mut out = format!(
+        "Built-in llama-server exited unexpectedly ({}).",
+        report.status_summary
+    );
+    if let Some(detail) = transport_detail.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("\nRequest error: ");
+        out.push_str(detail);
+    }
+    let stderr = report.stderr_tail.trim();
+    if !stderr.is_empty() {
+        out.push_str("\nRecent llama-server stderr:\n");
+        out.push_str(stderr);
+    }
+    out
+}
+
 /// Plain user-facing Coach error summary paired with optional raw details.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoachErrorDisplay {
@@ -633,11 +669,78 @@ pub struct CoachErrorDisplay {
 
 /// Maps raw server / engine errors into a short plain message while
 /// preserving the raw error string for the expandable details section.
-pub fn format_coach_error(raw: &str) -> CoachErrorDisplay {
+///
+/// Engine-aware: failures on [`CoachEngine::BuiltIn`] never instruct the user to
+/// start Ollama, LM Studio, or an external `llama-server`.
+pub fn format_coach_error(raw: &str, engine: CoachEngine) -> CoachErrorDisplay {
     let details_trimmed = raw.trim();
     let lower = details_trimmed.to_ascii_lowercase();
 
-    let summary = if lower.contains("confirmation required before sending sketch code")
+    let summary = if engine == CoachEngine::BuiltIn {
+        if lower.contains("confirmation required before sending sketch code")
+            || lower.contains("refusing to send sketch code")
+            || lower.contains("only http:// and https://")
+            || lower.contains("only local http://")
+            || lower.contains("cannot be empty")
+            || lower.contains("cannot contain")
+            || lower.contains("cannot include")
+            || lower.contains("missing a host")
+            || lower.contains("invalid host")
+            || lower.contains("invalid port")
+            || lower.contains("invalid ipv6")
+            || lower.contains("ipv6 hosts must be wrapped")
+        {
+            details_trimmed
+        } else if lower.contains("built-in llama-server exited unexpectedly")
+            || lower.contains("built-in engine stopped unexpectedly")
+        {
+            "The built-in engine stopped unexpectedly (possibly out of memory or a graphics driver error). Try a smaller model or click [RETRY ENGINE]."
+        } else if lower.contains("built-in engine is not running") {
+            "The built-in engine is not running yet. Wait for it to finish starting or click [RETRY ENGINE]."
+        } else if lower.contains("contextwindowsizeexceedederror")
+            || lower.contains("context window size")
+            || lower.contains("exceeds the available context")
+            || lower.contains("maximum context length")
+            || lower.contains("prompt is too long")
+            || lower.contains("too many tokens")
+            || lower.contains("n_ctx")
+        {
+            "This request is too large for the current model's context window. Try a shorter question or switch to HINT mode."
+        } else if lower.contains("out of memory")
+            || lower.contains("oom")
+            || lower.contains("allocation failed")
+            || lower.contains("device lost")
+        {
+            "The built-in model ran out of memory for this request. Try a smaller model or shorter sketch."
+        } else if lower.contains("timed out") || lower.contains("timeout") {
+            "The built-in model took too long to respond on this computer. Try a smaller model (such as Gemma 4 E2B or Ministral 3 3B) or a shorter question."
+        } else if lower.contains("built-in engine at")
+            || lower.contains("no local model server reachable")
+            || lower.contains("no remote model server reachable")
+            || lower.contains("cannot reach")
+            || lower.contains("connection refused")
+            || lower.contains("connection reset")
+            || lower.contains("unexpected eof")
+            || lower.contains("broken pipe")
+            || lower.contains("stream interrupted")
+            || lower.contains("stream read error")
+            || lower.contains("dns failed")
+            || lower.contains("no route to host")
+            || lower.contains("host unreachable")
+            || lower.contains("network unreachable")
+        {
+            "The built-in engine stopped responding (possibly out of memory or a graphics driver error). Try a smaller model or click [RETRY ENGINE]."
+        } else if lower.contains("http 404")
+            || (lower.contains("model") && lower.contains("not found"))
+            || lower.contains("no model selected")
+        {
+            "The selected built-in model is not loaded. Click [RETRY ENGINE] or pick another model in [CFG]."
+        } else if lower.contains("reasoning tokens") {
+            "The built-in model spent its reply on hidden reasoning tokens and produced no visible answer. Try a shorter question or switch models."
+        } else {
+            "The built-in engine returned an error. Try a smaller model or click [RETRY ENGINE]."
+        }
+    } else if lower.contains("confirmation required before sending sketch code")
         || lower.contains("refusing to send sketch code")
         || lower.contains("only http:// and https://")
         || lower.contains("only local http://")
@@ -1630,7 +1733,10 @@ pub fn retrieve_reference_docs_with_priority(
 }
 
 /// Beginner-friendly instructions shown when the configured model server is unreachable.
-pub fn unreachable_server_message(endpoint: &str, detail: &str) -> String {
+pub fn unreachable_server_message(endpoint: &str, detail: &str, engine: CoachEngine) -> String {
+    if engine == CoachEngine::BuiltIn {
+        return format!("Built-in engine at {endpoint} did not respond ({detail}).");
+    }
     if is_loopback_endpoint(endpoint) {
         format!(
             "No local model server reachable at {endpoint} ({detail}).\n\n\
@@ -3932,7 +4038,7 @@ fn make_agent(timeout_secs: u64, allow_redirects: bool) -> ureq::Agent {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut cfg = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(5)))
+        .timeout_connect(Some(CHAT_CONNECT_TIMEOUT))
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
         .http_status_as_error(false);
     if !allow_redirects {
@@ -3941,7 +4047,33 @@ fn make_agent(timeout_secs: u64, allow_redirects: bool) -> ureq::Agent {
     cfg.build().into()
 }
 
-fn classify_transport_error(validated: &ValidatedEndpoint, err: &ureq::Error) -> String {
+pub(crate) fn chat_stream_agent_config(allow_redirects: bool) -> ureq::config::Config {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut cfg = ureq::Agent::config_builder()
+        .timeout_connect(Some(CHAT_CONNECT_TIMEOUT))
+        .timeout_send_request(Some(CHAT_SEND_REQUEST_TIMEOUT))
+        .timeout_send_body(Some(CHAT_SEND_BODY_TIMEOUT))
+        .timeout_recv_response(Some(CHAT_FIRST_TOKEN_TIMEOUT))
+        .timeout_per_read(Some(CHAT_PER_READ_TIMEOUT))
+        .timeout_recv_body(None)
+        .timeout_global(None)
+        .http_status_as_error(false);
+    if !allow_redirects {
+        cfg = cfg.max_redirects(0);
+    }
+    cfg.build()
+}
+
+fn make_chat_stream_agent(allow_redirects: bool) -> ureq::Agent {
+    chat_stream_agent_config(allow_redirects).into()
+}
+
+fn classify_transport_error(
+    validated: &ValidatedEndpoint,
+    err: &ureq::Error,
+    engine: CoachEngine,
+) -> String {
     let raw = err.to_string();
     let lower = raw.to_ascii_lowercase();
     let is_tls = matches!(err, ureq::Error::Tls(_))
@@ -3955,7 +4087,7 @@ fn classify_transport_error(validated: &ValidatedEndpoint, err: &ureq::Error) ->
     if is_tls {
         format!("TLS error connecting to {}: {raw}", validated.base_url)
     } else {
-        unreachable_server_message(&validated.base_url, &raw)
+        unreachable_server_message(&validated.base_url, &raw, engine)
     }
 }
 
@@ -4047,7 +4179,7 @@ pub fn fetch_server_models(
     }
     let mut resp = req
         .call()
-        .map_err(|e| classify_transport_error(&validated, &e))?;
+        .map_err(|e| classify_transport_error(&validated, &e, CoachEngine::External))?;
 
     let status_code = resp.status().as_u16();
     let location = resp
@@ -4135,6 +4267,34 @@ pub fn stream_server_chat<F>(
     model: &str,
     prompt: &AssembledPrompt,
     cancel_flag: &AtomicBool,
+    on_delta: F,
+) -> Result<String, String>
+where
+    F: FnMut(&str),
+{
+    stream_server_chat_for_engine(
+        CoachEngine::External,
+        endpoint,
+        trusted_hosts,
+        cf_auth,
+        model,
+        prompt,
+        cancel_flag,
+        on_delta,
+    )
+}
+
+/// Engine-aware variant of [`stream_server_chat`] that formats transport errors according
+/// to whether the active backend is the managed built-in sidecar or an external server.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_server_chat_for_engine<F>(
+    engine: CoachEngine,
+    endpoint: &str,
+    trusted_hosts: &HashSet<String>,
+    cf_auth: Option<&CfAccessAuth>,
+    model: &str,
+    prompt: &AssembledPrompt,
+    cancel_flag: &AtomicBool,
     mut on_delta: F,
 ) -> Result<String, String>
 where
@@ -4196,7 +4356,7 @@ where
         serde_json::to_string(&payload).map_err(|e| format!("Failed to encode request: {e}"))?;
 
     let auth_headers = cf_auth.and_then(|a| a.headers_for_host(&validated.host_key));
-    let agent = make_agent(120, auth_headers.is_none());
+    let agent = make_chat_stream_agent(auth_headers.is_none());
     let mut req = agent
         .post(&url)
         .header("Content-Type", "application/json")
@@ -4208,7 +4368,7 @@ where
     }
     let mut resp = req
         .send(payload_str.as_str())
-        .map_err(|e| classify_transport_error(&validated, &e))?;
+        .map_err(|e| classify_transport_error(&validated, &e, engine))?;
 
     let status_code = resp.status().as_u16();
     let location = resp
@@ -4440,6 +4600,7 @@ pub fn spawn_start_sidecar<F>(
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_coach_request<F>(
     request_id: u64,
+    engine: CoachEngine,
     endpoint: String,
     trusted_hosts: HashSet<String>,
     cf_auth: Option<CfAccessAuth>,
@@ -4459,7 +4620,8 @@ pub fn spawn_coach_request<F>(
         .spawn(move || {
             const MIN_REPAINT_INTERVAL: Duration = Duration::from_millis(40);
             let mut last_repaint: Option<Instant> = None;
-            let stream_res = stream_server_chat(
+            let stream_res = stream_server_chat_for_engine(
+                engine,
                 &endpoint,
                 &trusted_hosts,
                 cf_auth.as_ref(),
@@ -5031,7 +5193,7 @@ mod tests {
             "expected Ollama options.num_ctx in request, got: {captured_req}"
         );
 
-        let mapped = format_coach_error(&err);
+        let mapped = format_coach_error(&err, CoachEngine::External);
         assert!(mapped.summary.to_ascii_lowercase().contains("context window"));
         assert!(mapped
             .details
@@ -5044,22 +5206,30 @@ mod tests {
     fn format_coach_error_maps_known_and_unknown_errors() {
         let ctx = format_coach_error(
             "ContextWindowSizeExceededError: Prompt tokens exceed context window size: 4647 > 4096",
+            CoachEngine::External,
         );
         assert!(ctx.summary.to_ascii_lowercase().contains("context window"));
         assert!(!ctx.summary.contains("ContextWindowSizeExceededError"));
         assert!(ctx.details.as_deref().unwrap_or("").contains("4647"));
 
-        let offline = format_coach_error(&unreachable_server_message(
-            "http://localhost:11434/v1",
-            "connection refused",
-        ));
+        let offline = format_coach_error(
+            &unreachable_server_message(
+                "http://localhost:11434/v1",
+                "connection refused",
+                CoachEngine::External,
+            ),
+            CoachEngine::External,
+        );
         assert!(offline.summary.contains("Cannot reach the local model server"));
         assert!(offline.details.as_deref().unwrap_or("").contains("ollama serve"));
 
-        let oom = format_coach_error("server returned out of memory while allocating kv cache");
+        let oom = format_coach_error(
+            "server returned out of memory while allocating kv cache",
+            CoachEngine::External,
+        );
         assert!(oom.summary.to_ascii_lowercase().contains("memory"));
 
-        let unknown = format_coach_error("unexpected internal engine panic");
+        let unknown = format_coach_error("unexpected internal engine panic", CoachEngine::External);
         assert!(!unknown.summary.contains("unexpected internal engine panic"));
         assert_eq!(
             unknown.details.as_deref(),
@@ -5724,7 +5894,7 @@ mod tests {
 
         let err = stream_local_chat(&endpoint, "gemma4:e2b", &prompt, &cancel, |_| {})
             .expect_err("reasoning-only reply must error");
-        let mapped = format_coach_error(&err);
+        let mapped = format_coach_error(&err, CoachEngine::External);
         assert!(mapped.summary.to_ascii_lowercase().contains("reasoning"));
 
         let reqs = server.join().expect("server thread");
@@ -5969,7 +6139,7 @@ mod tests {
 
         let err403 = fetch_server_models(&endpoint, &HashSet::new(), None)
             .expect_err("expected 403 error");
-        let mapped403 = format_coach_error(&err403);
+        let mapped403 = format_coach_error(&err403, CoachEngine::External);
         assert!(
             mapped403.summary.contains("Cloudflare Access")
                 && mapped403.summary.contains("allow your IP")
@@ -5980,10 +6150,16 @@ mod tests {
         server.join().expect("server thread");
 
         // 2. Error mapping for 401, TLS, and remote unreachable
-        let mapped401 = format_coach_error("Model server at https://ai.example.com/v1 returned HTTP 401 for /models.");
+        let mapped401 = format_coach_error(
+            "Model server at https://ai.example.com/v1 returned HTTP 401 for /models.",
+            CoachEngine::External,
+        );
         assert!(mapped401.summary.contains("Cloudflare Access"));
 
-        let mapped_tls = format_coach_error("TLS error connecting to https://ai.example.com/v1: invalid peer certificate: UnknownIssuer");
+        let mapped_tls = format_coach_error(
+            "TLS error connecting to https://ai.example.com/v1: invalid peer certificate: UnknownIssuer",
+            CoachEngine::External,
+        );
         assert!(
             mapped_tls.summary.contains("TLS connection")
                 && mapped_tls.summary.contains("certificate"),
@@ -5994,9 +6170,10 @@ mod tests {
         let remote_unreach = unreachable_server_message(
             "https://ai.example.com/v1",
             "dns failed: no such host",
+            CoachEngine::External,
         );
         assert!(!remote_unreach.contains("ollama serve"));
-        let mapped_remote = format_coach_error(&remote_unreach);
+        let mapped_remote = format_coach_error(&remote_unreach, CoachEngine::External);
         assert!(
             mapped_remote.summary.contains("Cannot reach the remote model server"),
             "unexpected remote unreachable summary: {}",
@@ -6088,7 +6265,11 @@ mod tests {
             .expect_err("redirect must error");
         assert!(!redir_err.contains("cf-id-secret-123"));
         assert!(!redir_err.contains("cf-secret-token-999"));
-        assert!(format_coach_error(&redir_err).summary.contains("Cloudflare Access"));
+        assert!(
+            format_coach_error(&redir_err, CoachEngine::External)
+                .summary
+                .contains("Cloudflare Access")
+        );
 
         let reqs = server.join().expect("server thread");
         let req0_lower = reqs[0].to_ascii_lowercase();
@@ -6387,5 +6568,127 @@ mod tests {
             "expected frequency_penalty in request, got: {}",
             reqs[0]
         );
+    }
+
+    #[test]
+    fn engine_aware_error_mapping_covers_builtin_crash_timeout_external_and_remote() {
+        // 1. Built-in crashed (e.g. OOM SIGKILL) -> plain built-in message + exit status & stderr in details,
+        //    never tells the user to start Ollama / LM Studio / llama-server.
+        let report = SidecarExitReport {
+            status_summary: "signal 9 (SIGKILL)".to_string(),
+            stderr_tail: "ggml_backend_alloc: out of memory".to_string(),
+        };
+        let raw_crash = format_builtin_sidecar_exit_error(&report, Some("connection reset by peer"));
+        let mapped_crash = format_coach_error(&raw_crash, CoachEngine::BuiltIn);
+        let summary_lower = mapped_crash.summary.to_ascii_lowercase();
+        assert!(
+            summary_lower.contains("built-in engine stopped unexpectedly"),
+            "got: {}",
+            mapped_crash.summary
+        );
+        assert!(summary_lower.contains("out of memory"));
+        assert!(summary_lower.contains("graphics driver"));
+        assert!(mapped_crash.summary.contains("[RETRY ENGINE]"));
+        assert!(!summary_lower.contains("ollama"));
+        assert!(!summary_lower.contains("lm studio"));
+        assert!(!summary_lower.contains("llama-server"));
+        let details = mapped_crash.details.as_deref().unwrap_or("");
+        assert!(details.contains("signal 9 (SIGKILL)"), "details: {details}");
+        assert!(
+            details.contains("ggml_backend_alloc: out of memory"),
+            "details: {details}"
+        );
+
+        // 2. Built-in timeout -> suggests smaller model / shorter question, never Ollama.
+        let raw_timeout_stream = "Stream interrupted: timed out waiting for next token";
+        let mapped_timeout = format_coach_error(raw_timeout_stream, CoachEngine::BuiltIn);
+        let timeout_lower = mapped_timeout.summary.to_ascii_lowercase();
+        assert!(
+            timeout_lower.contains("took too long"),
+            "got: {}",
+            mapped_timeout.summary
+        );
+        assert!(timeout_lower.contains("smaller model"));
+        assert!(timeout_lower.contains("shorter question"));
+        assert!(!timeout_lower.contains("ollama"));
+        assert!(!timeout_lower.contains("lm studio"));
+
+        let raw_builtin_unreach = unreachable_server_message(
+            "http://127.0.0.1:45678/v1",
+            "timeout: per read",
+            CoachEngine::BuiltIn,
+        );
+        assert!(!raw_builtin_unreach.to_ascii_lowercase().contains("ollama"));
+        let mapped_builtin_timeout = format_coach_error(&raw_builtin_unreach, CoachEngine::BuiltIn);
+        assert!(mapped_builtin_timeout
+            .summary
+            .to_ascii_lowercase()
+            .contains("took too long"));
+
+        // Even a connection-refused or legacy "no local model server reachable" string on BuiltIn
+        // must never tell the user to start Ollama.
+        for raw in [
+            unreachable_server_message(
+                "http://127.0.0.1:45678/v1",
+                "connection refused",
+                CoachEngine::BuiltIn,
+            ),
+            "No local model server reachable at http://127.0.0.1:45678/v1 (connection refused)."
+                .to_string(),
+        ] {
+            let mapped = format_coach_error(&raw, CoachEngine::BuiltIn);
+            let low = mapped.summary.to_ascii_lowercase();
+            assert!(!low.contains("ollama"), "leaked ollama: {}", mapped.summary);
+            assert!(!low.contains("lm studio"), "leaked lm studio: {}", mapped.summary);
+            assert!(mapped.summary.contains("[RETRY ENGINE]"), "got: {}", mapped.summary);
+        }
+
+        // 3. External local server down -> preserves existing Ollama / LM Studio / llama-server message.
+        let ext_local = unreachable_server_message(
+            "http://localhost:11434/v1",
+            "connection refused",
+            CoachEngine::External,
+        );
+        let mapped_ext_local = format_coach_error(&ext_local, CoachEngine::External);
+        assert_eq!(
+            mapped_ext_local.summary,
+            "Cannot reach the local model server. Start Ollama, LM Studio, or llama-server, then click [RETRY]."
+        );
+
+        // 4. External remote server down -> preserves remote server message.
+        let ext_remote = unreachable_server_message(
+            "https://coach.example.com/v1",
+            "connection refused",
+            CoachEngine::External,
+        );
+        let mapped_ext_remote = format_coach_error(&ext_remote, CoachEngine::External);
+        assert_eq!(
+            mapped_ext_remote.summary,
+            "Cannot reach the remote model server. Check the URL, that the server is running, and your network connection, then click [RETRY]."
+        );
+    }
+
+    #[test]
+    fn chat_stream_timeout_configuration_avoids_global_cap_and_allows_slow_prefill() {
+        let cfg = chat_stream_agent_config(true);
+        let timeouts = cfg.timeouts();
+        assert_eq!(
+            timeouts.global, None,
+            "chat stream must not enforce a 120s global timeout"
+        );
+        assert_eq!(
+            timeouts.recv_body, None,
+            "chat stream must not enforce a total body duration cap while tokens stream"
+        );
+        assert_eq!(timeouts.connect, Some(CHAT_CONNECT_TIMEOUT));
+        assert!(CHAT_CONNECT_TIMEOUT <= Duration::from_secs(10));
+        assert_eq!(timeouts.recv_response, Some(CHAT_FIRST_TOKEN_TIMEOUT));
+        assert!(CHAT_FIRST_TOKEN_TIMEOUT >= Duration::from_secs(300));
+        assert_eq!(cfg.timeout_per_read(), Some(CHAT_PER_READ_TIMEOUT));
+        assert!(CHAT_PER_READ_TIMEOUT >= Duration::from_secs(300));
+
+        let no_redir = chat_stream_agent_config(false);
+        assert_eq!(no_redir.max_redirects(), 0);
+        assert_eq!(no_redir.timeouts().global, None);
     }
 }

@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::thread;
@@ -26,8 +26,12 @@ pub const LLAMA_SERVER_ENV: &str = "HIPPARCHIA_LLAMA_SERVER";
 /// full API card, reference docs, sketch, history, and reply without truncation.
 pub const DEFAULT_CONTEXT_SIZE: u32 = 8192;
 
-/// Default maximum wait for `/health` to return HTTP 200 while loading a model.
-pub const DEFAULT_HEALTH_TIMEOUT: Duration = Duration::from_secs(45);
+/// Default maximum wait for `/health` to start responding on a fresh sidecar launch.
+pub const DEFAULT_HEALTH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Maximum total wait for `/health` when `llama-server` is alive and actively reporting
+/// HTTP 503 ("Loading model").
+pub const DEFAULT_HEALTH_LOADING_CEILING: Duration = Duration::from_secs(300);
 
 const MAX_STDERR_LINES: usize = 40;
 
@@ -138,15 +142,78 @@ pub fn parse_llama_list_devices_max_vram_mib(output: &str) -> Option<u64> {
     max_mib
 }
 
-/// Runs the bundled `llama-server --list-devices` and returns the largest GPU
-/// device's total memory in MiB (or `None` if execution/parsing fails or times out).
-pub fn detect_llama_max_gpu_vram_mib(llama_binary: &Path) -> Option<u64> {
+/// Result of probing `llama-server --list-devices` for usable GPU backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlamaDeviceProbe {
+    /// At least one non-CPU GPU device was reported (with largest VRAM in MiB when parseable).
+    HasGpu { max_vram_mib: Option<u64> },
+    /// `--list-devices` succeeded and reported no usable GPU devices (CPU-only).
+    NoGpu,
+    /// `--list-devices` failed, timed out, or produced unrecognizable output.
+    Unknown,
+}
+
+fn line_is_non_cpu_device(line: &str) -> bool {
+    let trimmed = line.trim();
+    let Some((dev_tag, rest)) = trimmed.split_once(':') else {
+        return false;
+    };
+    let tag = dev_tag.trim();
+    !tag.is_empty()
+        && !tag.chars().any(char::is_whitespace)
+        && !tag.eq_ignore_ascii_case("available")
+        && !tag.to_ascii_uppercase().starts_with("CPU")
+        && !rest.trim().is_empty()
+}
+
+/// Classifies the combined stdout/stderr of `llama-server --list-devices`.
+pub fn parse_llama_list_devices_probe(output: &str, exit_success: bool) -> LlamaDeviceProbe {
+    if !exit_success {
+        return LlamaDeviceProbe::Unknown;
+    }
+    if let Some(vram) = parse_llama_list_devices_max_vram_mib(output) {
+        return LlamaDeviceProbe::HasGpu {
+            max_vram_mib: Some(vram),
+        };
+    }
+    let mut saw_header = false;
+    for line in output.lines() {
+        let lower = line.trim().to_ascii_lowercase();
+        if lower.starts_with("available devices:") {
+            saw_header = true;
+            continue;
+        }
+        if saw_header && line_is_non_cpu_device(line) {
+            return LlamaDeviceProbe::HasGpu { max_vram_mib: None };
+        }
+    }
+    if saw_header {
+        LlamaDeviceProbe::NoGpu
+    } else {
+        LlamaDeviceProbe::Unknown
+    }
+}
+
+/// Returns `true` when `llama-server` stderr shows that GPU offload was ignored and
+/// inference is actually running on CPU.
+pub fn stderr_indicates_cpu_only(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("no usable gpu found")
+        || lower.contains("--gpu-layers option will be ignored")
+        || lower.contains("no vulkan devices found")
+        || lower.contains("found 0 vulkan devices")
+}
+
+/// Runs `llama-server --list-devices` to determine whether any usable GPU device exists.
+pub fn probe_llama_gpu_devices(llama_binary: &Path) -> LlamaDeviceProbe {
     let mut cmd = new_hidden_command(llama_binary);
     cmd.arg("--list-devices")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().ok()?;
+    let Ok(mut child) = cmd.spawn() else {
+        return LlamaDeviceProbe::Unknown;
+    };
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match child.try_wait() {
@@ -155,24 +222,35 @@ pub fn detect_llama_max_gpu_vram_mib(llama_binary: &Path) -> Option<u64> {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return None;
+                    return LlamaDeviceProbe::Unknown;
                 }
                 thread::sleep(Duration::from_millis(25));
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                return LlamaDeviceProbe::Unknown;
             }
         }
     }
-    let output = child.wait_with_output().ok()?;
+    let Ok(output) = child.wait_with_output() else {
+        return LlamaDeviceProbe::Unknown;
+    };
     let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
     if !output.stderr.is_empty() {
         combined.push('\n');
         combined.push_str(&String::from_utf8_lossy(&output.stderr));
     }
-    parse_llama_list_devices_max_vram_mib(&combined)
+    parse_llama_list_devices_probe(&combined, output.status.success())
+}
+
+/// Runs the bundled `llama-server --list-devices` and returns the largest GPU
+/// device's total memory in MiB (or `None` if execution/parsing fails or times out).
+pub fn detect_llama_max_gpu_vram_mib(llama_binary: &Path) -> Option<u64> {
+    match probe_llama_gpu_devices(llama_binary) {
+        LlamaDeviceProbe::HasGpu { max_vram_mib } => max_vram_mib,
+        LlamaDeviceProbe::NoGpu | LlamaDeviceProbe::Unknown => None,
+    }
 }
 
 /// Configuration for starting a managed `llama-server` sidecar.
@@ -187,6 +265,8 @@ pub struct SidecarStartConfig {
     /// (`None` uses 99; lower values reduce GPU/Metal contention with animating sketches).
     pub gpu_layers: Option<u32>,
     pub health_timeout: Duration,
+    /// Upper bound for waiting while `/health` reports HTTP 503 ("Loading model").
+    pub health_loading_ceiling: Duration,
 }
 
 impl SidecarStartConfig {
@@ -199,6 +279,7 @@ impl SidecarStartConfig {
             try_gpu_first: platform_prefers_gpu(),
             gpu_layers: None,
             health_timeout: DEFAULT_HEALTH_TIMEOUT,
+            health_loading_ceiling: DEFAULT_HEALTH_LOADING_CEILING,
         }
     }
 }
@@ -211,12 +292,48 @@ pub struct SidecarStartOutcome {
     pub gpu_fallback_note: Option<String>,
 }
 
+/// Diagnostic snapshot captured when a running sidecar exits unexpectedly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidecarExitReport {
+    pub status_summary: String,
+    pub stderr_tail: String,
+}
+
+/// Formats an [`ExitStatus`] including Unix signal names (e.g. `signal 9 (SIGKILL)`).
+pub fn format_exit_status(status: ExitStatus) -> String {
+    if let Some(code) = status.code() {
+        return format!("exit code {code}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            let name = match sig {
+                libc::SIGKILL => Some("SIGKILL"),
+                libc::SIGSEGV => Some("SIGSEGV"),
+                libc::SIGABRT => Some("SIGABRT"),
+                libc::SIGBUS => Some("SIGBUS"),
+                libc::SIGTERM => Some("SIGTERM"),
+                libc::SIGILL => Some("SIGILL"),
+                libc::SIGFPE => Some("SIGFPE"),
+                _ => None,
+            };
+            return match name {
+                Some(n) => format!("signal {sig} ({n})"),
+                None => format!("signal {sig}"),
+            };
+        }
+    }
+    status.to_string()
+}
+
 /// Active child `llama-server` process bound to `127.0.0.1:<port>`.
 ///
 /// Automatically stops the child process on [`Drop`].
 #[derive(Debug)]
 pub struct LlamaSidecar {
     child: Option<Child>,
+    last_exit_status: Option<ExitStatus>,
     pid: u32,
     port: u16,
     context_size: u32,
@@ -255,10 +372,77 @@ impl LlamaSidecar {
 
     /// Returns whether the child process is still running.
     pub fn is_running(&mut self) -> bool {
+        if self.last_exit_status.is_some() {
+            return false;
+        }
         match self.child.as_mut() {
-            Some(child) => matches!(child.try_wait(), Ok(None)),
+            Some(child) => match child.try_wait() {
+                Ok(None) => true,
+                Ok(Some(status)) => {
+                    self.last_exit_status = Some(status);
+                    unregister_active_pid(self.pid);
+                    false
+                }
+                Err(_) => false,
+            },
             None => false,
         }
+    }
+
+    /// Checks whether the sidecar process has exited unexpectedly.
+    /// Returns `Some(SidecarExitReport)` if it is no longer running, or `None` if still alive.
+    pub fn check_unexpected_exit(&mut self) -> Option<SidecarExitReport> {
+        if let Some(status) = self.last_exit_status {
+            return Some(SidecarExitReport {
+                status_summary: format_exit_status(status),
+                stderr_tail: self.recent_stderr(),
+            });
+        }
+        match self.child.as_mut() {
+            Some(child) => match child.try_wait() {
+                Ok(None) => None,
+                Ok(Some(status)) => {
+                    self.last_exit_status = Some(status);
+                    unregister_active_pid(self.pid);
+                    // Brief pause so the stderr reader thread can flush any final lines.
+                    thread::sleep(Duration::from_millis(40));
+                    Some(SidecarExitReport {
+                        status_summary: format_exit_status(status),
+                        stderr_tail: self.recent_stderr(),
+                    })
+                }
+                Err(e) => Some(SidecarExitReport {
+                    status_summary: format!("status check failed: {e}"),
+                    stderr_tail: self.recent_stderr(),
+                }),
+            },
+            None => Some(SidecarExitReport {
+                status_summary: "process not running".to_string(),
+                stderr_tail: self.recent_stderr(),
+            }),
+        }
+    }
+
+    /// Like [`Self::check_unexpected_exit`], but waits up to `grace` for an in-flight exit
+    /// (e.g. right after a socket reset when the child process is still being reaped).
+    pub fn check_unexpected_exit_with_grace(
+        &mut self,
+        grace: Duration,
+    ) -> Option<SidecarExitReport> {
+        if let Some(report) = self.check_unexpected_exit() {
+            return Some(report);
+        }
+        if grace.is_zero() {
+            return None;
+        }
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(15));
+            if let Some(report) = self.check_unexpected_exit() {
+                return Some(report);
+            }
+        }
+        None
     }
 
     /// Returns the most recent stderr lines captured from `llama-server`.
@@ -310,12 +494,16 @@ pub fn start_sidecar(
         ));
     }
 
-    if config.try_gpu_first {
+    let wants_gpu = config.try_gpu_first && config.gpu_layers != Some(0);
+    let try_gpu = wants_gpu && probe_llama_gpu_devices(&config.binary_path) != LlamaDeviceProbe::NoGpu;
+
+    if try_gpu {
         match spawn_and_wait_health(config, true, cancel_flag) {
             Ok(sidecar) => {
+                let used_gpu = sidecar.used_gpu();
                 return Ok(SidecarStartOutcome {
                     sidecar,
-                    used_gpu: true,
+                    used_gpu,
                     gpu_fallback_note: None,
                 });
             }
@@ -439,8 +627,10 @@ fn spawn_and_wait_health(
     };
 
     let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
+    let saw_cpu_only_stderr = Arc::new(AtomicBool::new(false));
     if let Some(stderr) = child.stderr.take() {
         let tail_clone = Arc::clone(&stderr_tail);
+        let cpu_only_clone = Arc::clone(&saw_cpu_only_stderr);
         let _ = thread::Builder::new()
             .name("hipparchia-llama-stderr".into())
             .spawn(move || {
@@ -449,6 +639,9 @@ fn spawn_and_wait_health(
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
                         continue;
+                    }
+                    if stderr_indicates_cpu_only(trimmed) {
+                        cpu_only_clone.store(true, Ordering::Relaxed);
                     }
                     let mut guard = tail_clone.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.len() >= MAX_STDERR_LINES {
@@ -459,21 +652,39 @@ fn spawn_and_wait_health(
             });
     }
 
+    let effective_gpu = use_gpu && config.gpu_layers != Some(0);
     let mut sidecar = LlamaSidecar {
         child: Some(child),
+        last_exit_status: None,
         pid,
         port,
         context_size: config.context_size,
         model_alias: config.model_alias.clone(),
-        used_gpu: use_gpu,
+        used_gpu: effective_gpu,
         stderr_tail,
         #[cfg(windows)]
         job_handle,
     };
 
-    if let Err(err) = wait_for_health(&mut sidecar, config.health_timeout, cancel_flag) {
+    if let Err(err) = wait_for_health(
+        &mut sidecar,
+        config.health_timeout,
+        config.health_loading_ceiling,
+        cancel_flag,
+    ) {
         sidecar.stop();
         return Err(err);
+    }
+
+    if sidecar.used_gpu && !saw_cpu_only_stderr.load(Ordering::Relaxed) {
+        // Brief pause so the stderr reader thread can drain early startup warnings.
+        thread::sleep(Duration::from_millis(20));
+    }
+    if sidecar.used_gpu
+        && (saw_cpu_only_stderr.load(Ordering::Relaxed)
+            || stderr_indicates_cpu_only(&sidecar.recent_stderr()))
+    {
+        sidecar.used_gpu = false;
     }
 
     Ok(sidecar)
@@ -490,9 +701,14 @@ fn pick_free_loopback_port() -> Result<u16, String> {
     Ok(port)
 }
 
+pub(crate) fn is_health_loading_response(status: u16, body: &str) -> bool {
+    status == 503 && (body.trim().is_empty() || body.to_ascii_lowercase().contains("loading"))
+}
+
 fn wait_for_health(
     sidecar: &mut LlamaSidecar,
     timeout: Duration,
+    loading_ceiling: Duration,
     cancel_flag: &AtomicBool,
 ) -> Result<(), String> {
     let health_url = format!("http://127.0.0.1:{}/health", sidecar.port);
@@ -503,7 +719,10 @@ fn wait_for_health(
         .build()
         .into();
 
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let base_deadline = started + timeout;
+    let loading_deadline = started + loading_ceiling.max(timeout);
+    let mut saw_loading_503 = false;
     loop {
         if cancel_flag.load(Ordering::Relaxed) {
             return Err("Startup cancelled.".to_string());
@@ -512,10 +731,15 @@ fn wait_for_health(
         if let Some(child) = sidecar.child.as_mut() {
             match child.try_wait() {
                 Ok(Some(status)) => {
+                    sidecar.last_exit_status = Some(status);
+                    unregister_active_pid(sidecar.pid);
                     // Brief pause so the stderr reader thread can flush the final lines.
                     thread::sleep(Duration::from_millis(40));
                     let tail = format_stderr_snippet(&sidecar.recent_stderr());
-                    return Err(format!("llama-server exited early ({status}){tail}"));
+                    return Err(format!(
+                        "llama-server exited early ({}){tail}",
+                        format_exit_status(status)
+                    ));
                 }
                 Ok(None) => {}
                 Err(e) => {
@@ -524,14 +748,32 @@ fn wait_for_health(
             }
         }
 
-        if let Ok(resp) = agent.get(&health_url).call() {
-            if resp.status().as_u16() == 200 {
+        if let Ok(mut resp) = agent.get(&health_url).call() {
+            let status = resp.status().as_u16();
+            if status == 200 {
                 return Ok(());
+            }
+            if status == 503 {
+                let body = resp.body_mut().read_to_string().unwrap_or_default();
+                if is_health_loading_response(status, &body) {
+                    saw_loading_503 = true;
+                }
             }
         }
 
-        if Instant::now() >= deadline {
+        let effective_deadline = if saw_loading_503 {
+            loading_deadline
+        } else {
+            base_deadline
+        };
+        if Instant::now() >= effective_deadline {
             let tail = format_stderr_snippet(&sidecar.recent_stderr());
+            if saw_loading_503 {
+                let waited = started.elapsed().as_secs().max(1);
+                return Err(format!(
+                    "Timed out while loading the model after {waited}s (llama-server was still loading). Try a smaller model{tail}"
+                ));
+            }
             return Err(format!(
                 "Timed out waiting for llama-server /health after {}s{tail}",
                 timeout.as_secs()
@@ -739,6 +981,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--list-devices") {
+        std::process::exit(1);
+    }
     let mut port: u16 = 0;
     let mut ngl: i32 = 0;
     let mut alias = String::from("fake-model");
@@ -781,6 +1026,21 @@ fn main() {
         eprintln!("simulated vulkan/metal init error");
         std::process::exit(3);
     }
+    if marker.contains("WARN_NO_GPU") && ngl > 0 {
+        eprintln!("warning: no usable GPU found, --gpu-layers option will be ignored");
+        eprintln!("warning: one possible reason is that llama.cpp was compiled without GPU support");
+        // Emit >45 subsequent lines so tests verify detection survives ring-buffer eviction.
+        for n in 0..50 {
+            eprintln!("0.00.{n:03}.000 I srv loading tensor layer {n}");
+        }
+    }
+    let loading_hits_needed: usize = if marker.contains("LOADING_FOREVER") {
+        usize::MAX
+    } else if marker.contains("SLOW_LOADING") {
+        9
+    } else {
+        1
+    };
 
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind fake server");
     let health_hits = AtomicUsize::new(0);
@@ -823,8 +1083,8 @@ fn main() {
         let req = String::from_utf8_lossy(&data);
         if req.starts_with("GET /health") {
             let hit = health_hits.fetch_add(1, Ordering::Relaxed);
-            if hit == 0 {
-                let body = r#"{"status":"loading model"}"#;
+            if hit < loading_hits_needed {
+                let body = r#"{"error":{"code":503,"message":"Loading model","type":"unavailable_error"}}"#;
                 let resp = format!(
                     "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -966,6 +1226,7 @@ fn main() {
             try_gpu_first: false,
             gpu_layers: None,
             health_timeout: Duration::from_secs(10),
+            health_loading_ceiling: Duration::from_secs(10),
         };
         let cancel = AtomicBool::new(false);
         let mut outcome = start_sidecar(&cfg, &cancel).expect("start fake sidecar");
@@ -1012,6 +1273,7 @@ fn main() {
             try_gpu_first: false,
             gpu_layers: None,
             health_timeout: Duration::from_secs(10),
+            health_loading_ceiling: Duration::from_secs(10),
         };
         let cancel = AtomicBool::new(false);
         let pid = {
@@ -1039,6 +1301,7 @@ fn main() {
             try_gpu_first: true,
             gpu_layers: None,
             health_timeout: Duration::from_secs(10),
+            health_loading_ceiling: Duration::from_secs(10),
         };
         let cancel = AtomicBool::new(false);
         let mut outcome = start_sidecar(&cfg, &cancel).expect("fallback to cpu");
@@ -1095,6 +1358,7 @@ fn main() {
             try_gpu_first: true,
             gpu_layers: None,
             health_timeout: Duration::from_secs(5),
+            health_loading_ceiling: Duration::from_secs(5),
         };
         let cancel = AtomicBool::new(false);
         let err = start_sidecar(&cfg, &cancel).expect_err("expected failure");
@@ -1271,5 +1535,221 @@ fn main() {
                 .iter()
                 .any(|m| m.id == "qwen4-35b-a3b"));
         }
+    }
+
+    #[test]
+    fn cpu_only_detection_from_sample_stderr_and_list_devices() {
+        let debian_stderr = "\
+warning: no usable GPU found, --gpu-layers option will be ignored
+warning: one possible reason is that llama.cpp was compiled without GPU support
+0.00.294.345 I srv  server_run_i: model loaded
+0.00.295.435 I srv  server_on_li: listening on http://127.0.0.1:18084
+";
+        assert!(stderr_indicates_cpu_only(debian_stderr));
+        assert!(stderr_indicates_cpu_only(
+            "ggml_vulkan: Found 0 Vulkan devices"
+        ));
+        assert!(!stderr_indicates_cpu_only(
+            "ggml_vulkan: Found 1 Vulkan devices:\n  Vulkan0: AMD Radeon RX 7800 XT"
+        ));
+
+        assert_eq!(
+            parse_llama_list_devices_probe(
+                "Available devices:\n  Vulkan0: Intel HD 620 (4096 MiB, 3800 MiB free)\n",
+                true
+            ),
+            LlamaDeviceProbe::HasGpu {
+                max_vram_mib: Some(4096)
+            }
+        );
+        assert_eq!(
+            parse_llama_list_devices_probe("Available devices:\n", true),
+            LlamaDeviceProbe::NoGpu
+        );
+        assert_eq!(
+            parse_llama_list_devices_probe(
+                "Available devices:\n  CPU0: Intel Core i5 (8192 MiB, 4096 MiB free)\n",
+                true
+            ),
+            LlamaDeviceProbe::NoGpu
+        );
+        assert_eq!(
+            parse_llama_list_devices_probe("Available devices:\n", false),
+            LlamaDeviceProbe::Unknown
+        );
+        assert_eq!(
+            parse_llama_list_devices_probe("error: unknown flag\n", true),
+            LlamaDeviceProbe::Unknown
+        );
+    }
+
+    #[test]
+    fn sidecar_marks_cpu_when_gpu_start_logs_no_usable_gpu_warning() {
+        let fake_bin = build_fake_server_binary();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_model = temp.path().join("warn_no_gpu.gguf");
+        fs::write(&fake_model, "WARN_NO_GPU").unwrap();
+
+        let cfg = SidecarStartConfig {
+            binary_path: fake_bin,
+            model_path: fake_model,
+            model_alias: "cpu-honest-test".to_string(),
+            context_size: 4096,
+            try_gpu_first: true,
+            gpu_layers: None,
+            health_timeout: Duration::from_secs(10),
+            health_loading_ceiling: Duration::from_secs(10),
+        };
+        let cancel = AtomicBool::new(false);
+        let mut outcome = start_sidecar(&cfg, &cancel).expect("start sidecar");
+        assert!(
+            !outcome.used_gpu && !outcome.sidecar.used_gpu(),
+            "sidecar must report CPU when stderr says no usable GPU found"
+        );
+        outcome.sidecar.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_uses_cpu_args_directly_when_list_devices_reports_no_gpu() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fake_bin = build_fake_server_binary();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_model = temp.path().join("ok.gguf");
+        fs::write(&fake_model, "OK").unwrap();
+
+        let args_log = temp.path().join("invoked_args.txt");
+        let wrapper = temp.path().join("llama-server");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--list-devices\" ]; then\n  printf 'Available devices:\\n'\n  exit 0\nfi\nprintf '%s\\n' \"$@\" > \"{}\"\nexec \"{}\" \"$@\"\n",
+            args_log.display(),
+            fake_bin.display()
+        );
+        fs::write(&wrapper, script).unwrap();
+        let mut perms = fs::metadata(&wrapper).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&wrapper, perms).unwrap();
+
+        let cfg = SidecarStartConfig {
+            binary_path: wrapper,
+            model_path: fake_model,
+            model_alias: "no-gpu-list-test".to_string(),
+            context_size: 4096,
+            try_gpu_first: true,
+            gpu_layers: None,
+            health_timeout: Duration::from_secs(10),
+            health_loading_ceiling: Duration::from_secs(10),
+        };
+        let cancel = AtomicBool::new(false);
+        let mut outcome = start_sidecar(&cfg, &cancel).expect("start cpu sidecar");
+        assert!(!outcome.used_gpu);
+        let recorded = fs::read_to_string(&args_log).expect("read recorded args");
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert!(lines.windows(2).any(|w| w == ["-ngl", "0"]), "args: {lines:?}");
+        assert!(
+            lines.windows(2).any(|w| w == ["--device", "none"]),
+            "args: {lines:?}"
+        );
+        outcome.sidecar.stop();
+    }
+
+    #[test]
+    fn sidecar_health_waits_through_503_loading_up_to_ceiling() {
+        assert!(DEFAULT_HEALTH_TIMEOUT >= Duration::from_secs(90));
+        assert!(DEFAULT_HEALTH_LOADING_CEILING >= DEFAULT_HEALTH_TIMEOUT);
+        assert!(is_health_loading_response(
+            503,
+            r#"{"error":{"code":503,"message":"Loading model"}}"#
+        ));
+        assert!(!is_health_loading_response(500, "internal error"));
+
+        let fake_bin = build_fake_server_binary();
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        // 1. Slow 503 Loading model that finishes after base health_timeout but before loading ceiling.
+        let slow_model = temp.path().join("slow.gguf");
+        fs::write(&slow_model, "SLOW_LOADING").unwrap();
+        let slow_cfg = SidecarStartConfig {
+            binary_path: fake_bin.clone(),
+            model_path: slow_model,
+            model_alias: "slow-loading".to_string(),
+            context_size: 2048,
+            try_gpu_first: false,
+            gpu_layers: None,
+            health_timeout: Duration::from_millis(600),
+            health_loading_ceiling: Duration::from_secs(6),
+        };
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let mut outcome =
+            start_sidecar(&slow_cfg, &cancel).expect("should wait through 503 loading");
+        assert!(
+            started.elapsed() >= slow_cfg.health_timeout,
+            "expected startup to wait past base health_timeout via 503 loading"
+        );
+        outcome.sidecar.stop();
+
+        // 2. Permanent 503 Loading model hits ceiling and returns a clear message.
+        let forever_model = temp.path().join("forever.gguf");
+        fs::write(&forever_model, "LOADING_FOREVER").unwrap();
+        let forever_cfg = SidecarStartConfig {
+            binary_path: fake_bin,
+            model_path: forever_model,
+            model_alias: "loading-forever".to_string(),
+            context_size: 2048,
+            try_gpu_first: false,
+            gpu_layers: None,
+            health_timeout: Duration::from_millis(500),
+            health_loading_ceiling: Duration::from_millis(1200),
+        };
+        let err = start_sidecar(&forever_cfg, &cancel).expect_err("expected loading timeout");
+        assert!(
+            err.contains("still loading") && err.contains("smaller model"),
+            "got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_check_unexpected_exit_reports_signal_and_stderr() {
+        let fake_bin = build_fake_server_binary();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_model = temp.path().join("warn_no_gpu.gguf");
+        fs::write(&fake_model, "WARN_NO_GPU").unwrap();
+
+        let cfg = SidecarStartConfig {
+            binary_path: fake_bin,
+            model_path: fake_model,
+            model_alias: "crash-signal-test".to_string(),
+            context_size: 2048,
+            try_gpu_first: true,
+            gpu_layers: None,
+            health_timeout: Duration::from_secs(10),
+            health_loading_ceiling: Duration::from_secs(10),
+        };
+        let cancel = AtomicBool::new(false);
+        let mut outcome = start_sidecar(&cfg, &cancel).expect("start sidecar");
+        assert!(outcome.sidecar.check_unexpected_exit().is_none());
+
+        // Simulate Linux OOM killer (SIGKILL).
+        let pid = outcome.sidecar.pid() as libc::pid_t;
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+        let report = outcome
+            .sidecar
+            .check_unexpected_exit_with_grace(Duration::from_secs(2))
+            .expect("expected crash report after SIGKILL");
+        assert!(
+            report.status_summary.contains("SIGKILL"),
+            "got: {}",
+            report.status_summary
+        );
+        assert!(
+            !report.stderr_tail.is_empty(),
+            "expected captured stderr tail"
+        );
+        assert!(!outcome.sidecar.is_running());
     }
 }
