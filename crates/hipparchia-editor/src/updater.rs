@@ -2615,8 +2615,10 @@ mod tests {
             ));
         }
 
-        let mut settings = EditorSettings::default();
-        settings.update_skipped_version = Some("0.2.0".to_string());
+        let settings = EditorSettings {
+            update_skipped_version: Some("0.2.0".to_string()),
+            ..EditorSettings::default()
+        };
         assert!(is_version_skipped(&settings, "0.2.0"));
         assert!(is_version_skipped(&settings, "v0.2.0"));
         assert!(!is_version_skipped(&settings, "0.2.1"));
