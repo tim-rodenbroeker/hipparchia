@@ -109,6 +109,7 @@ pub fn show_output_pane(
     diagnostics: &[CompilerDiagnostic],
     missing_main_fix: Option<&str>,
     compiler_output: &str,
+    io_error: Option<&str>,
     runtime_error: Option<&str>,
     gif_export_error: Option<&str>,
     sketch_logs: &VecDeque<String>,
@@ -217,6 +218,9 @@ pub fn show_output_pane(
                             .id_salt("hipparchia_problems_scroll")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
+                                if let Some(err) = io_error {
+                                    ui.label(RichText::new(format!("[IO] {err}")).color(palette.fg));
+                                }
                                 if let Some(err) = runtime_error {
                                     ui.label(
                                         RichText::new(format!("[RUNTIME] {err}"))
@@ -342,6 +346,9 @@ pub fn show_output_pane(
                             .stick_to_bottom(true)
                             .show(ui, |ui| {
                                 let mut full = String::new();
+                                if let Some(err) = io_error {
+                                    full.push_str(&format!("[IO ERROR]\n{err}\n\n"));
+                                }
                                 if let Some(err) = runtime_error {
                                     full.push_str(&format!("[RUNTIME ERROR]\n{err}\n\n"));
                                 }

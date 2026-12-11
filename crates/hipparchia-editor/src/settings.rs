@@ -37,6 +37,8 @@ impl CoachEngine {
 pub struct EditorSettings {
     /// User-chosen "My sketches" folder, remembered across sessions.
     pub my_sketches_dir: Option<PathBuf>,
+    /// Last opened or saved user sketch file, remembered across sessions.
+    pub last_open_file: Option<PathBuf>,
     /// Optional explicit theme override (`Some(true)` = dark, `Some(false)` = light,
     /// `None` = follow system preference).
     pub dark_mode: Option<bool>,
@@ -86,6 +88,7 @@ impl fmt::Debug for EditorSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EditorSettings")
             .field("my_sketches_dir", &self.my_sketches_dir)
+            .field("last_open_file", &self.last_open_file)
             .field("dark_mode", &self.dark_mode)
             .field("ai_disabled", &self.ai_disabled)
             .field("ai_opted_in", &self.ai_opted_in)
@@ -208,6 +211,9 @@ impl EditorSettings {
                 "my_sketches_dir" if !value.is_empty() => {
                     settings.my_sketches_dir = Some(PathBuf::from(value));
                 }
+                "last_open_file" if !value.is_empty() => {
+                    settings.last_open_file = Some(PathBuf::from(value));
+                }
                 "theme" => match value {
                     "dark" => settings.dark_mode = Some(true),
                     "light" => settings.dark_mode = Some(false),
@@ -293,6 +299,9 @@ impl EditorSettings {
         let mut out = String::from("# hipparchia-editor settings\n");
         if let Some(dir) = &self.my_sketches_dir {
             out.push_str(&format!("my_sketches_dir={}\n", dir.display()));
+        }
+        if let Some(path) = &self.last_open_file {
+            out.push_str(&format!("last_open_file={}\n", path.display()));
         }
         if let Some(dark) = self.dark_mode {
             out.push_str(&format!("theme={}\n", if dark { "dark" } else { "light" }));
@@ -393,6 +402,7 @@ mod tests {
 
         let original = EditorSettings {
             my_sketches_dir: Some(temp.path().join("my-sketches")),
+            last_open_file: Some(temp.path().join("my-sketches").join("waves.rs")),
             dark_mode: Some(false),
             ai_disabled: true,
             ai_opted_in: true,
@@ -419,6 +429,7 @@ mod tests {
 
         let raw = fs::read_to_string(&file).expect("read plain text");
         assert!(raw.contains("my_sketches_dir="));
+        assert!(raw.contains("last_open_file="));
         assert!(raw.contains("theme=light"));
         assert!(raw.contains("ai=off"));
         assert!(raw.contains("ai_engine=builtin"));
