@@ -3958,4 +3958,237 @@ mod tests {
             "user must not be blocked from choosing a larger model: {opt_text}"
         );
     }
+
+    #[test]
+    fn coach_model_dropdowns_render_readable_selected_and_hovered_rows_in_both_themes() {
+        use crate::theme::{
+            apply_theme, find_row_fill_and_text_color, install_embedded_font, wcag_contrast_ratio,
+        };
+
+        let verify_dropdown = |dark_mode: bool,
+                               engine: CoachEngine,
+                               selected_label: &str,
+                               unselected_label: &str,
+                               expected_rows: &[&str]| {
+            let ctx = egui::Context::default();
+            install_embedded_font(&ctx);
+            let palette = apply_theme(&ctx, dark_mode);
+            let expected_sel_fill = ctx.global_style().visuals.selection.bg_fill;
+
+            let mut state = match engine {
+                CoachEngine::BuiltIn => CoachPaneState {
+                    open: true,
+                    opted_in: true,
+                    engine: CoachEngine::BuiltIn,
+                    bundled_llama_path: Some(PathBuf::from("/fake/llama-server")),
+                    builtin_model_id: "qwen3.5-4b".to_string(),
+                    downloaded_model_ids: ["gemma-4-e4b".to_string(), "qwen3.5-4b".to_string()]
+                        .into_iter()
+                        .collect(),
+                    ..CoachPaneState::default()
+                },
+                CoachEngine::External => CoachPaneState {
+                    open: true,
+                    opted_in: true,
+                    engine: CoachEngine::External,
+                    model: "qwen3.5:4b".to_string(),
+                    available_models: vec![
+                        "gemma4:e4b".to_string(),
+                        "qwen3.5:4b".to_string(),
+                        "ministral-3:3b".to_string(),
+                    ],
+                    ..CoachPaneState::default()
+                },
+            };
+
+            let make_input = |events: Vec<egui::Event>| egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1200.0, 900.0),
+                )),
+                events,
+                // Simulate opposite OS theme to ensure dropdown popup stays themed
+                system_theme: Some(if dark_mode {
+                    egui::Theme::Light
+                } else {
+                    egui::Theme::Dark
+                }),
+                ..Default::default()
+            };
+
+            // Frame 1: locate the collapsed ComboBox button
+            let mut out = ctx.run_ui(make_input(vec![]), |ui| {
+                let _ = show_coach_panel(ui, &mut state, false, true, palette);
+            });
+            let (combo_rect, _) = find_rendered_text_entry(&out.shapes, selected_label)
+                .unwrap_or_else(|| panic!("collapsed ComboBox '{selected_label}' must render"));
+            out.textures_delta.clear();
+
+            // Click the ComboBox button to open its popup
+            let click_pos = combo_rect.center();
+            for pressed in [true, false] {
+                let mut out = ctx.run_ui(
+                    make_input(vec![
+                        egui::Event::PointerMoved(click_pos),
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]),
+                    |ui| {
+                        let _ = show_coach_panel(ui, &mut state, false, true, palette);
+                    },
+                );
+                out.textures_delta.clear();
+            }
+
+            // Settle popup sizing pass with pointer outside popup (selected + inactive)
+            let mut out = ctx.run_ui(
+                make_input(vec![egui::Event::PointerMoved(egui::pos2(10.0, 10.0))]),
+                |ui| {
+                    let _ = show_coach_panel(ui, &mut state, false, true, palette);
+                },
+            );
+            let rendered = collect_rendered_text(&out.shapes);
+            for row in expected_rows {
+                assert!(
+                    rendered.contains(row),
+                    "expected popup row '{row}' in {engine:?} dropdown (dark={dark_mode}), got:\n{rendered}"
+                );
+            }
+
+            let (sel_row_rect, sel_fill, sel_fg) =
+                find_row_fill_and_text_color(&out.shapes, selected_label, palette.bg)
+                    .expect("selected popup row must render");
+            assert_eq!(
+                sel_fill, expected_sel_fill,
+                "selected row must use theme selection fill in {engine:?} (dark={dark_mode})"
+            );
+            assert_ne!(sel_fill, palette.bg);
+            assert_ne!(sel_fg, sel_fill);
+            assert!(
+                wcag_contrast_ratio(sel_fg, sel_fill) >= 7.0,
+                "selected row contrast too low in {engine:?} (dark={dark_mode}): fg={sel_fg:?} on fill={sel_fill:?}"
+            );
+
+            // Also verify tessellated mesh glyph vertices on the topmost popup mesh
+            // containing the selected row fill have >=7:1 contrast against the fill.
+            let prims = ctx.tessellate(out.shapes, 1.0);
+            let row_band = sel_row_rect.expand(4.0);
+            let popup_mesh = prims
+                .iter()
+                .rev()
+                .find_map(|cp| match &cp.primitive {
+                    egui::epaint::Primitive::Mesh(mesh)
+                        if mesh.vertices.iter().any(|v| {
+                            row_band.y_range().contains(v.pos.y)
+                                && v.uv == egui::pos2(0.0, 0.0)
+                                && v.color == sel_fill
+                        }) =>
+                    {
+                        Some(mesh)
+                    }
+                    _ => None,
+                })
+                .expect("expected popup mesh with selected row fill");
+            let mut saw_tessellated_glyphs = false;
+            for v in &popup_mesh.vertices {
+                if row_band.contains(v.pos) && v.uv != egui::pos2(0.0, 0.0) {
+                    saw_tessellated_glyphs = true;
+                    assert_ne!(
+                        v.color, sel_fill,
+                        "tessellated selected-row glyph color must differ from row fill"
+                    );
+                    assert!(
+                        wcag_contrast_ratio(v.color, sel_fill) >= 7.0,
+                        "tessellated selected-row glyph contrast too low: {:?} on {:?}",
+                        v.color,
+                        sel_fill
+                    );
+                }
+            }
+            assert!(
+                saw_tessellated_glyphs,
+                "expected tessellated glyphs in selected row of {engine:?} (dark={dark_mode})"
+            );
+            out.textures_delta.clear();
+
+            // Hover the selected row (2 frames so previous-frame hover state takes effect)
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(
+                    make_input(vec![egui::Event::PointerMoved(sel_row_rect.center())]),
+                    |ui| {
+                        let _ = show_coach_panel(ui, &mut state, false, true, palette);
+                    },
+                );
+                let (_, fill, fg) =
+                    find_row_fill_and_text_color(&out.shapes, selected_label, palette.bg)
+                        .expect("hovered selected row must render");
+                assert_eq!(fill, expected_sel_fill);
+                assert!(
+                    wcag_contrast_ratio(fg, fill) >= 7.0,
+                    "hovered selected row contrast too low in {engine:?} (dark={dark_mode}): fg={fg:?} on fill={fill:?}"
+                );
+                out.textures_delta.clear();
+            }
+
+            // Locate and hover an unselected row
+            let mut out = ctx.run_ui(
+                make_input(vec![egui::Event::PointerMoved(egui::pos2(10.0, 10.0))]),
+                |ui| {
+                    let _ = show_coach_panel(ui, &mut state, false, true, palette);
+                },
+            );
+            let (unsel_row_rect, _, _) =
+                find_row_fill_and_text_color(&out.shapes, unselected_label, palette.bg)
+                    .expect("unselected popup row must render");
+            out.textures_delta.clear();
+
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(
+                    make_input(vec![egui::Event::PointerMoved(unsel_row_rect.center())]),
+                    |ui| {
+                        let _ = show_coach_panel(ui, &mut state, false, true, palette);
+                    },
+                );
+                let (_, fill, fg) =
+                    find_row_fill_and_text_color(&out.shapes, unselected_label, palette.bg)
+                        .expect("hovered unselected row must render");
+                assert_eq!(
+                    fill, palette.surface,
+                    "hovered unselected row should paint surface fill in {engine:?} (dark={dark_mode})"
+                );
+                assert!(
+                    wcag_contrast_ratio(fg, fill) >= 7.0,
+                    "hovered unselected row contrast too low in {engine:?} (dark={dark_mode}): fg={fg:?} on fill={fill:?}"
+                );
+                out.textures_delta.clear();
+            }
+        };
+
+        for dark_mode in [true, false] {
+            verify_dropdown(
+                dark_mode,
+                CoachEngine::BuiltIn,
+                "Qwen3.5 4B",
+                "Gemma 4 E2B [download]",
+                &[
+                    "Gemma 4 E4B",
+                    "Gemma 4 E2B [download]",
+                    "Qwen3.5 4B",
+                    "Qwen3 4B [download]",
+                    "Ministral 3 3B [download]",
+                ],
+            );
+            verify_dropdown(
+                dark_mode,
+                CoachEngine::External,
+                "qwen3.5:4b",
+                "gemma4:e4b",
+                &["gemma4:e4b", "qwen3.5:4b", "ministral-3:3b"],
+            );
+        }
+    }
 }
