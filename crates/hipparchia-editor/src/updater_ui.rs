@@ -5,7 +5,7 @@
 //! chips).
 
 use crate::coach_models::format_bytes_compact;
-use crate::theme::{thin_hrule, MonoPalette};
+use crate::theme::{mono_progress_bar, thin_hrule, MonoPalette};
 use crate::updater::{AvailableUpdate, InstallStage, InstallTarget, UpdateError};
 use eframe::egui::{self, Margin, RichText, ScrollArea, Vec2};
 use std::sync::atomic::AtomicBool;
@@ -231,7 +231,7 @@ pub fn show_update_dialog(
                 if stage == InstallStage::Downloading && state.total_bytes > 0 {
                     let frac = (state.downloaded_bytes as f32 / state.total_bytes as f32)
                         .clamp(0.0, 1.0);
-                    render_mono_progress_bar(ui, frac, palette);
+                    mono_progress_bar(ui, frac, palette);
                 }
 
                 ui.add_space(6.0);
@@ -327,20 +327,6 @@ pub fn show_update_dialog(
     }
 
     action
-}
-
-fn render_mono_progress_bar(ui: &mut egui::Ui, fraction: f32, palette: MonoPalette) {
-    let width = ui.available_width().max(80.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 10.0), egui::Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 0.0, palette.bg);
-    painter.rect_stroke(rect, 0.0, palette.rule(), egui::StrokeKind::Inside);
-    let inner = rect.shrink(2.0);
-    let fill_w = (inner.width() * fraction).max(0.0);
-    if fill_w > 0.0 {
-        let fill_rect = egui::Rect::from_min_size(inner.min, Vec2::new(fill_w, inner.height()));
-        painter.rect_filled(fill_rect, 0.0, palette.fg);
-    }
 }
 
 #[cfg(test)]

@@ -29,7 +29,10 @@ use crate::coach_models::{
 use crate::plugin::{CommandSpec, EditorPlugin, KeybindingSpec, PaneSlot, PaneSpec, PluginRegistry};
 use crate::settings::CoachEngine;
 use crate::syntax::build_code_block_layout_job;
-use crate::theme::{pane_toolbar, thin_hrule, MonoPalette, FONT_SIZE, SMALL_FONT_SIZE};
+use crate::theme::{
+    clamp_progress_fraction, mono_progress_bar, pane_toolbar, thin_hrule, MonoPalette, FONT_SIZE,
+    SMALL_FONT_SIZE,
+};
 use eframe::egui::{
     self,
     text::{LayoutJob, TextFormat},
@@ -716,6 +719,38 @@ impl CoachPaneState {
 
 const COACH_MODES_LEGEND: &str = "HINT nudges · EXPLAIN explains · CODE fixes";
 
+/// Returns the primary action button label for the Built-in engine opt-in dialog.
+pub(crate) fn builtin_opt_in_action_label(
+    already_downloaded: bool,
+    awaiting_confirm: bool,
+) -> &'static str {
+    if already_downloaded {
+        "[ENABLE LOCAL COACH]"
+    } else if awaiting_confirm {
+        "[CONFIRM & DOWNLOAD]"
+    } else {
+        "[DOWNLOAD & ENABLE]"
+    }
+}
+
+/// Returns the primary action button label for the External server opt-in dialog.
+pub(crate) fn external_opt_in_action_label(has_pending_remote: bool) -> &'static str {
+    if has_pending_remote {
+        "[CONFIRM & ENABLE]"
+    } else {
+        "[ENABLE COACH]"
+    }
+}
+
+/// Computes the clamped `[0.0, 1.0]` download progress fraction from byte counters.
+pub(crate) fn download_progress_fraction(downloaded: u64, total: u64) -> f32 {
+    if total == 0 {
+        0.0
+    } else {
+        clamp_progress_fraction((downloaded as f64 / total as f64) as f32)
+    }
+}
+
 fn coach_intro_copy(engine: CoachEngine, has_bundled: bool, endpoint: &str) -> String {
     if engine == CoachEngine::BuiltIn && has_bundled {
         return "Runs on this device. Your code stays here.".to_string();
@@ -864,41 +899,43 @@ pub fn show_coach_opt_in_dialog(
             ui.add_space(6.0);
 
             if state.draft_engine == CoachEngine::BuiltIn && has_bundled {
-                ui.horizontal(|ui| {
-                    ui.label(
+                ui.add(
+                    egui::Label::new(
                         RichText::new(
                             "Pick a local model to download (Q4_K_M GGUF, SHA-256 verified):",
                         )
                         .color(palette.muted)
                         .small(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let mut exp = state.experimental_models;
-                        if ui
-                            .checkbox(
-                                &mut exp,
-                                RichText::new("Experimental models")
-                                    .color(palette.muted)
-                                    .small(),
-                            )
-                            .changed()
+                    )
+                    .wrap(),
+                );
+                ui.add_space(2.0);
+                {
+                    let mut exp = state.experimental_models;
+                    if ui
+                        .checkbox(
+                            &mut exp,
+                            RichText::new("Experimental models")
+                                .color(palette.muted)
+                                .small(),
+                        )
+                        .changed()
+                    {
+                        state.experimental_models = exp;
+                        state.pending_download_confirm_model_id = None;
+                        if !exp
+                            && resolve_builtin_model(Some(&state.draft_builtin_model_id))
+                                .experimental
+                            && !state.is_builtin_downloaded(&state.draft_builtin_model_id)
                         {
-                            state.experimental_models = exp;
-                            state.pending_download_confirm_model_id = None;
-                            if !exp
-                                && resolve_builtin_model(Some(&state.draft_builtin_model_id))
-                                    .experimental
-                                && !state.is_builtin_downloaded(&state.draft_builtin_model_id)
-                            {
-                                state.draft_builtin_model_id =
-                                    default_builtin_model().id.to_string();
-                                state.refresh_disk_space_check(
-                                    &state.draft_builtin_model_id.clone(),
-                                );
-                            }
+                            state.draft_builtin_model_id =
+                                default_builtin_model().id.to_string();
+                            state.refresh_disk_space_check(
+                                &state.draft_builtin_model_id.clone(),
+                            );
                         }
-                    });
-                });
+                    }
+                }
                 ui.add_space(4.0);
 
                 for model in state.visible_models() {
@@ -919,31 +956,45 @@ pub fn show_coach_opt_in_dialog(
                         desc.push_str(" [INSTALLED]");
                     }
                     let text_color = if selected { palette.fg } else { palette.muted };
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new(desc).color(text_color).small())
-                                    .frame(false),
-                            )
-                            .clicked()
-                        {
-                            state.draft_builtin_model_id = model.id.to_string();
-                            state.pending_download_confirm_model_id = None;
-                            state.refresh_disk_space_check(model.id);
-                        }
-                        if model.retired && installed {
+                    if model.retired && installed {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("[REMOVE]").clicked() {
+                                action = Some(CoachAction::RemoveBuiltinModel(
+                                    model.id.to_string(),
+                                ));
+                            }
                             ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
+                                egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
-                                    if ui.small_button("[REMOVE]").clicked() {
-                                        action = Some(CoachAction::RemoveBuiltinModel(
-                                            model.id.to_string(),
-                                        ));
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(desc).color(text_color).small(),
+                                            )
+                                            .frame(false)
+                                            .wrap(),
+                                        )
+                                        .clicked()
+                                    {
+                                        state.draft_builtin_model_id = model.id.to_string();
+                                        state.pending_download_confirm_model_id = None;
+                                        state.refresh_disk_space_check(model.id);
                                     }
                                 },
                             );
-                        }
-                    });
+                        });
+                    } else if ui
+                        .add(
+                            egui::Button::new(RichText::new(desc).color(text_color).small())
+                                .frame(false)
+                                .wrap(),
+                        )
+                        .clicked()
+                    {
+                        state.draft_builtin_model_id = model.id.to_string();
+                        state.pending_download_confirm_model_id = None;
+                        state.refresh_disk_space_check(model.id);
+                    }
                 }
 
                 ui.add_space(6.0);
@@ -955,15 +1006,23 @@ pub fn show_coach_opt_in_dialog(
                     } else {
                         palette.fg
                     };
-                    ui.label(RichText::new(&space.summary_text).color(space_color).small());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&space.summary_text).color(space_color).small(),
+                        )
+                        .wrap(),
+                    );
                 }
-                ui.label(
-                    RichText::new(format!(
-                        "Stored in {} -- delete anytime with [REMOVE].",
-                        state.models_dir.display()
-                    ))
-                    .color(palette.muted)
-                    .small(),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "Stored in {} -- delete anytime with [REMOVE].",
+                            state.models_dir.display()
+                        ))
+                        .color(palette.muted)
+                        .small(),
+                    )
+                    .wrap(),
                 );
 
                 // Explicit confirmation box for experimental / non-production models before download
@@ -1014,13 +1073,8 @@ pub fn show_coach_opt_in_dialog(
                         .disk_space_check
                         .as_ref()
                         .is_some_and(|s| !s.sufficient);
-                let confirm_label = if already_downloaded {
-                    "[ENABLE LOCAL COACH]"
-                } else if awaiting_confirm {
-                    "[CONFIRM & DOWNLOAD]"
-                } else {
-                    "[DOWNLOAD & ENABLE]"
-                };
+                let confirm_label =
+                    builtin_opt_in_action_label(already_downloaded, awaiting_confirm);
 
                 ui.horizontal(|ui| {
                     if ui.button("[CANCEL]").clicked() {
@@ -1030,7 +1084,8 @@ pub fn show_coach_opt_in_dialog(
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let btn = ui.add_enabled(
                             !insufficient_space,
-                            egui::Button::new(RichText::new(confirm_label).strong()),
+                            egui::Button::new(RichText::new(confirm_label).strong())
+                                .stroke(palette.strong_rule()),
                         );
                         if btn.clicked() {
                             if !already_downloaded
@@ -1158,11 +1213,7 @@ pub fn show_coach_opt_in_dialog(
                 thin_hrule(ui, palette);
                 ui.add_space(6.0);
 
-                let primary_lbl = if pending_optin.is_some() {
-                    "[CONFIRM & ENABLE]"
-                } else {
-                    "[ENABLE COACH]"
-                };
+                let primary_lbl = external_opt_in_action_label(pending_optin.is_some());
 
                 ui.horizontal(|ui| {
                     if ui.button("[CANCEL]").clicked() {
@@ -1172,7 +1223,10 @@ pub fn show_coach_opt_in_dialog(
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .button(RichText::new(primary_lbl).strong())
+                            .add(
+                                egui::Button::new(RichText::new(primary_lbl).strong())
+                                    .stroke(palette.strong_rule()),
+                            )
                             .clicked()
                         {
                             if let Some(pending) = pending_optin {
@@ -1253,6 +1307,7 @@ pub fn show_coach_panel(
             // Toolbar: [COACH] + mode tabs + clear + config + close
             let has_history = !state.current_turns().is_empty();
             pane_toolbar(ui, palette, "[COACH]", true, |ui, fg| {
+                ui.spacing_mut().item_spacing.x = 3.0;
                 if ui
                     .add(egui::Button::new(RichText::new("[X]").color(fg).small()).frame(false))
                     .on_hover_text("Turn off Coach panel (stops built-in engine)")
@@ -1327,9 +1382,10 @@ pub fn show_coach_panel(
                                 } else {
                                     current.label.to_string()
                                 };
+                                let combo_w = (ui.available_width() - 105.0).clamp(90.0, 155.0);
                                 egui::ComboBox::from_id_salt("coach_builtin_model_combo")
                                     .selected_text(RichText::new(selected_label).small())
-                                    .width(155.0)
+                                    .width(combo_w)
                                     .show_ui(ui, |ui| {
                                         for m in state.visible_models() {
                                             let suffix = if m.retired {
@@ -1394,9 +1450,11 @@ pub fn show_coach_panel(
                             CoachEngine::External => {
                                 if !state.available_models.is_empty() {
                                     let mut selected = state.model.clone();
+                                    let combo_w =
+                                        (ui.available_width() - 125.0).clamp(80.0, 145.0);
                                     egui::ComboBox::from_id_salt("coach_model_combo")
                                         .selected_text(RichText::new(&selected).small())
-                                        .width(145.0)
+                                        .width(combo_w)
                                         .show_ui(ui, |ui| {
                                             for m in &state.available_models {
                                                 if ui
@@ -1543,63 +1601,77 @@ pub fn show_coach_panel(
                                     let is_downloaded = state.is_builtin_downloaded(model.id);
                                     let is_downloading =
                                         downloading_id.as_deref() == Some(model.id);
-                                    ui.horizontal(|ui| {
-                                        let name_color =
-                                            if is_selected { palette.fg } else { palette.muted };
-                                        let mut label = format!(
-                                            "{} ({}, {})",
-                                            model.label,
-                                            format_bytes_compact(model.size_bytes),
-                                            model.license
-                                        );
-                                        if model.retired {
-                                            label.push_str(" [no longer offered]");
-                                        }
-                                        ui.label(RichText::new(label).color(name_color).small());
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if is_downloading {
-                                                    if ui.small_button("[CANCEL]").clicked() {
-                                                        action = Some(CoachAction::CancelDownload);
-                                                    }
-                                                } else if is_downloaded {
-                                                    if ui.small_button("[REMOVE]").clicked() {
-                                                        action = Some(
-                                                            CoachAction::RemoveBuiltinModel(
-                                                                model.id.to_string(),
-                                                            ),
-                                                        );
-                                                    }
-                                                    if !is_selected && ui.small_button("[USE]").clicked()
-                                                    {
-                                                        action = Some(
-                                                            CoachAction::SelectBuiltinModel(
-                                                                model.id.to_string(),
-                                                            ),
-                                                        );
-                                                    }
-                                                } else if !model.retired
-                                                    && downloading_id.is_none()
-                                                    && ui.small_button("[DOWNLOAD]").clicked()
-                                                {
-                                                    if let Some(dl_act) =
-                                                        state.request_model_download(model.id)
-                                                    {
-                                                        action = Some(dl_act);
-                                                    }
+                                    let name_color =
+                                        if is_selected { palette.fg } else { palette.muted };
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if is_downloading {
+                                                if ui.small_button("[CANCEL]").clicked() {
+                                                    action = Some(CoachAction::CancelDownload);
                                                 }
-                                            },
-                                        );
-                                    });
+                                            } else if is_downloaded {
+                                                if ui.small_button("[REMOVE]").clicked() {
+                                                    action = Some(CoachAction::RemoveBuiltinModel(
+                                                        model.id.to_string(),
+                                                    ));
+                                                }
+                                                if !is_selected && ui.small_button("[USE]").clicked()
+                                                {
+                                                    action = Some(CoachAction::SelectBuiltinModel(
+                                                        model.id.to_string(),
+                                                    ));
+                                                }
+                                            } else if !model.retired
+                                                && downloading_id.is_none()
+                                                && ui.small_button("[DOWNLOAD]").clicked()
+                                            {
+                                                if let Some(dl_act) =
+                                                    state.request_model_download(model.id)
+                                                {
+                                                    action = Some(dl_act);
+                                                }
+                                            }
+                                            ui.with_layout(
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(model.label)
+                                                                .color(name_color)
+                                                                .small(),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                },
+                                            );
+                                        },
+                                    );
+                                    let mut meta = format!(
+                                        "  {}, {}",
+                                        format_bytes_compact(model.size_bytes),
+                                        model.license
+                                    );
+                                    if model.retired {
+                                        meta.push_str(" [no longer offered]");
+                                    }
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(meta).color(palette.muted).small(),
+                                        )
+                                        .wrap(),
+                                    );
                                     if (model.experimental || model.requires_download_confirm)
                                         && !model.retired
                                     {
                                         if let Some(note) = model.note {
-                                            ui.label(
-                                                RichText::new(format!("  {note}"))
-                                                    .color(palette.muted)
-                                                    .small(),
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!("  {note}"))
+                                                        .color(palette.muted)
+                                                        .small(),
+                                                )
+                                                .wrap(),
                                             );
                                         }
                                     }
@@ -1608,7 +1680,7 @@ pub fn show_coach_panel(
                                         && state.pending_download_confirm_model_id.as_deref()
                                             == Some(model.id)
                                     {
-                                        ui.horizontal(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
                                             ui.label(
                                                 RichText::new(format!(
                                                     "  Confirm {} download?",
@@ -1712,7 +1784,7 @@ pub fn show_coach_panel(
                                     );
                                 });
                                 ui.add_space(3.0);
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     if ui.small_button("[SAVE & CONNECT]").clicked() {
                                         let ep = state.draft_endpoint.clone();
                                         let md = state.draft_model.clone();
@@ -1770,27 +1842,33 @@ pub fn show_coach_panel(
                                         .stroke(palette.strong_rule())
                                         .inner_margin(Margin::same(6))
                                         .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "Confirm download: {} ({})",
-                                                    model.label,
-                                                    format_bytes_compact(model.size_bytes)
-                                                ))
-                                                .color(palette.fg)
-                                                .strong()
-                                                .small(),
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "Confirm download: {} ({})",
+                                                        model.label,
+                                                        format_bytes_compact(model.size_bytes)
+                                                    ))
+                                                    .color(palette.fg)
+                                                    .strong()
+                                                    .small(),
+                                                )
+                                                .wrap(),
                                             );
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "Licence: {}. {}.",
-                                                    model.license,
-                                                    model.note.unwrap_or("Experimental model")
-                                                ))
-                                                .color(palette.muted)
-                                                .small(),
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "Licence: {}. {}.",
+                                                        model.license,
+                                                        model.note.unwrap_or("Experimental model")
+                                                    ))
+                                                    .color(palette.muted)
+                                                    .small(),
+                                                )
+                                                .wrap(),
                                             );
                                             ui.add_space(4.0);
-                                            ui.horizontal(|ui| {
+                                            ui.horizontal_wrapped(|ui| {
                                                 if ui.small_button("[CONFIRM DOWNLOAD]").clicked() {
                                                     state.pending_download_confirm_model_id = None;
                                                     action = Some(
@@ -1808,30 +1886,32 @@ pub fn show_coach_panel(
                                 }
                                 if let Some(dl_id) = state.downloading_model_id.clone() {
                                     let model = resolve_builtin_model(Some(&dl_id));
-                                    let frac = if state.download_total > 0 {
-                                        (state.download_bytes as f32 / state.download_total as f32)
-                                            .clamp(0.0, 1.0)
-                                    } else {
-                                        0.0
-                                    };
+                                    let frac = download_progress_fraction(
+                                        state.download_bytes,
+                                        state.download_total,
+                                    );
                                     egui::Frame::NONE
                                         .fill(palette.surface)
                                         .stroke(palette.strong_rule())
                                         .inner_margin(Margin::same(6))
                                         .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "Downloading {} ({} / {}, {:.0}%)...",
-                                                    model.label,
-                                                    format_bytes_compact(state.download_bytes),
-                                                    format_bytes_compact(state.download_total),
-                                                    frac * 100.0
-                                                ))
-                                                .color(palette.fg)
-                                                .small(),
+                                            ui.set_min_width(ui.available_width());
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "Downloading {} ({} / {}, {:.0}%)...",
+                                                        model.label,
+                                                        format_bytes_compact(state.download_bytes),
+                                                        format_bytes_compact(state.download_total),
+                                                        frac * 100.0
+                                                    ))
+                                                    .color(palette.fg)
+                                                    .small(),
+                                                )
+                                                .wrap(),
                                             );
                                             ui.add_space(4.0);
-                                            ui.add(egui::ProgressBar::new(frac));
+                                            mono_progress_bar(ui, frac, palette);
                                             ui.add_space(4.0);
                                             if ui.small_button("[CANCEL DOWNLOAD]").clicked() {
                                                 action = Some(CoachAction::CancelDownload);
@@ -1844,9 +1924,14 @@ pub fn show_coach_panel(
                                         .stroke(palette.strong_rule())
                                         .inner_margin(Margin::same(6))
                                         .show(ui, |ui| {
-                                            ui.label(RichText::new(err).color(palette.fg).small());
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(err).color(palette.fg).small(),
+                                                )
+                                                .wrap(),
+                                            );
                                             ui.add_space(4.0);
-                                            ui.horizontal(|ui| {
+                                            ui.horizontal_wrapped(|ui| {
                                                 if ui.small_button("[RETRY DOWNLOAD]").clicked() {
                                                     action = Some(
                                                         CoachAction::DownloadBuiltinModel(
@@ -1870,13 +1955,16 @@ pub fn show_coach_panel(
                                         .stroke(palette.rule())
                                         .inner_margin(Margin::same(6))
                                         .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "Starting built-in engine ({})...",
-                                                    model.label
-                                                ))
-                                                .color(palette.fg)
-                                                .small(),
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "Starting built-in engine ({})...",
+                                                        model.label
+                                                    ))
+                                                    .color(palette.fg)
+                                                    .small(),
+                                                )
+                                                .wrap(),
                                             );
                                         });
                                     ui.add_space(6.0);
@@ -1886,9 +1974,14 @@ pub fn show_coach_panel(
                                         .stroke(palette.strong_rule())
                                         .inner_margin(Margin::same(6))
                                         .show(ui, |ui| {
-                                            ui.label(RichText::new(err).color(palette.fg).small());
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(err).color(palette.fg).small(),
+                                                )
+                                                .wrap(),
+                                            );
                                             ui.add_space(4.0);
-                                            ui.horizontal(|ui| {
+                                            ui.horizontal_wrapped(|ui| {
                                                 if ui.small_button("[RETRY]").clicked() {
                                                     action =
                                                         Some(CoachAction::RetryBuiltInSidecar);
@@ -1909,25 +2002,31 @@ pub fn show_coach_panel(
                                         .stroke(palette.rule())
                                         .inner_margin(Margin::same(6))
                                         .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} ({}, {}) is not downloaded yet.",
-                                                    model.label,
-                                                    format_bytes_compact(model.size_bytes),
-                                                    model.license
-                                                ))
-                                                .color(palette.fg)
-                                                .small(),
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "{} ({}, {}) is not downloaded yet.",
+                                                        model.label,
+                                                        format_bytes_compact(model.size_bytes),
+                                                        model.license
+                                                    ))
+                                                    .color(palette.fg)
+                                                    .small(),
+                                                )
+                                                .wrap(),
                                             );
                                             if let Some(space) = &state.disk_space_check {
-                                                ui.label(
-                                                    RichText::new(&space.summary_text)
-                                                        .color(palette.muted)
-                                                        .small(),
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&space.summary_text)
+                                                            .color(palette.muted)
+                                                            .small(),
+                                                    )
+                                                    .wrap(),
                                                 );
                                             }
                                             ui.add_space(4.0);
-                                            ui.horizontal(|ui| {
+                                            ui.horizontal_wrapped(|ui| {
                                                 if ui.small_button("[DOWNLOAD MODEL]").clicked() {
                                                     if let Some(dl_act) =
                                                         state.request_model_download(model.id)
@@ -1944,10 +2043,13 @@ pub fn show_coach_panel(
                                 }
 
                                 if let Some(notice) = &state.sidecar_notice {
-                                    ui.label(
-                                        RichText::new(format!("Note: {notice}"))
-                                            .color(palette.muted)
-                                            .small(),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("Note: {notice}"))
+                                                .color(palette.muted)
+                                                .small(),
+                                        )
+                                        .wrap(),
                                     );
                                     ui.add_space(4.0);
                                 }
@@ -1977,7 +2079,7 @@ pub fn show_coach_panel(
                                                 .wrap(),
                                             );
                                             ui.add_space(4.0);
-                                            ui.horizontal(|ui| {
+                                            ui.horizontal_wrapped(|ui| {
                                                 if ui.small_button("[CONFIRM & CONNECT]").clicked() {
                                                     state.pending_remote_confirm = None;
                                                     state.config_open = false;
@@ -2037,7 +2139,7 @@ pub fn show_coach_panel(
                                             });
                                         }
                                         ui.add_space(4.0);
-                                        ui.horizontal(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
                                             if state.engine == CoachEngine::External {
                                                 if ui.small_button("[RETRY]").clicked() {
                                                     action =
@@ -2107,9 +2209,20 @@ pub fn show_coach_panel(
             egui::Frame::NONE
                 .inner_margin(Margin::symmetric(6, 5))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let avail = (ui.available_width() - 62.0).max(100.0);
+                    // Place the action button ([STOP] / [ASK]) first on the right so the
+                    // single-line TextEdit takes only the exact remaining width and can never
+                    // push the resizable right Panel wider while streaming.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let ready = state.is_chat_ready();
+                        let mut submit_clicked = false;
+                        if state.streaming {
+                            if ui.button("[STOP]").clicked() {
+                                action = Some(CoachAction::CancelRequest);
+                            }
+                        } else if ui.add_enabled(ready, egui::Button::new("[ASK]")).clicked() {
+                            submit_clicked = true;
+                        }
+
                         let hint = if ready {
                             "Ask about your sketch..."
                         } else if state.engine == CoachEngine::External {
@@ -2117,25 +2230,17 @@ pub fn show_coach_panel(
                         } else {
                             "Waiting for local engine..."
                         };
+                        let avail = ui.available_width().max(24.0);
                         let resp = ui.add_enabled(
                             ready || state.streaming,
                             TextEdit::singleline(&mut state.question_input)
                                 .hint_text(hint)
                                 .desired_width(avail),
                         );
-                        let enter_pressed = ready
-                            && resp.lost_focus()
-                            && ui.input(|i| i.key_pressed(Key::Enter));
+                        let enter_pressed =
+                            ready && resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
 
-                        if state.streaming {
-                            if ui.button("[STOP]").clicked() {
-                                action = Some(CoachAction::CancelRequest);
-                            }
-                        } else if ui
-                            .add_enabled(ready, egui::Button::new("[ASK]"))
-                            .clicked()
-                            || enter_pressed
-                        {
+                        if !state.streaming && (submit_clicked || enter_pressed) {
                             let q = std::mem::take(&mut state.question_input);
                             action = Some(CoachAction::SubmitQuestion(q));
                         }
@@ -2266,6 +2371,7 @@ fn render_coach_turn(
                                         .monospace()
                                         .small(),
                                 )
+                                .wrap()
                                 .selectable(true),
                             );
                             for line in &hunk.lines {
@@ -3143,5 +3249,381 @@ mod tests {
             "got: {remote_text}"
         );
         assert!(!remote_text.contains("Runs on this device. Your code stays here."));
+    }
+
+    fn find_rendered_text_entry(
+        shapes: &[egui::epaint::ClippedShape],
+        needle: &str,
+    ) -> Option<(egui::Rect, egui::Color32)> {
+        fn visit(
+            shape: &egui::epaint::Shape,
+            needle: &str,
+        ) -> Option<(egui::Rect, egui::Color32)> {
+            match shape {
+                egui::epaint::Shape::Text(ts) => {
+                    if ts.galley.text().contains(needle) {
+                        let color = ts
+                            .override_text_color
+                            .or_else(|| {
+                                ts.galley
+                                    .job
+                                    .sections
+                                    .first()
+                                    .map(|s| s.format.color)
+                                    .filter(|c| *c != egui::Color32::PLACEHOLDER)
+                            })
+                            .unwrap_or(ts.fallback_color);
+                        return Some((ts.galley.rect.translate(ts.pos.to_vec2()), color));
+                    }
+                    None
+                }
+                egui::epaint::Shape::Vec(children) => {
+                    for ch in children {
+                        if let Some(found) = visit(ch, needle) {
+                            return Some(found);
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            }
+        }
+        for cs in shapes {
+            if let Some(found) = visit(&cs.shape, needle) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn opt_in_primary_action_labels_and_download_fraction_cover_all_states() {
+        assert_eq!(builtin_opt_in_action_label(false, false), "[DOWNLOAD & ENABLE]");
+        assert_eq!(builtin_opt_in_action_label(false, true), "[CONFIRM & DOWNLOAD]");
+        assert_eq!(builtin_opt_in_action_label(true, false), "[ENABLE LOCAL COACH]");
+        assert_eq!(builtin_opt_in_action_label(true, true), "[ENABLE LOCAL COACH]");
+
+        assert_eq!(external_opt_in_action_label(false), "[ENABLE COACH]");
+        assert_eq!(external_opt_in_action_label(true), "[CONFIRM & ENABLE]");
+
+        assert_eq!(download_progress_fraction(0, 0), 0.0);
+        assert_eq!(download_progress_fraction(500, 0), 0.0);
+        assert_eq!(download_progress_fraction(0, 1000), 0.0);
+        assert!((download_progress_fraction(250, 1000) - 0.25).abs() < 1e-6);
+        assert_eq!(download_progress_fraction(1500, 1000), 1.0);
+    }
+
+    #[test]
+    fn opt_in_dialog_renders_visible_primary_button_and_non_overlapping_checkbox_in_both_themes() {
+        use crate::theme::{apply_theme, install_embedded_font};
+
+        for dark_mode in [true, false] {
+            let ctx = egui::Context::default();
+            install_embedded_font(&ctx);
+            let palette = apply_theme(&ctx, dark_mode);
+
+            let mut state = CoachPaneState {
+                opt_in_dialog_open: true,
+                bundled_llama_path: Some(PathBuf::from("/fake/llama-server")),
+                draft_engine: CoachEngine::BuiltIn,
+                ..CoachPaneState::default()
+            };
+
+            let render_shapes = |state: &mut CoachPaneState| -> Vec<egui::epaint::ClippedShape> {
+                let mut shapes = Vec::new();
+                for _ in 0..3 {
+                    let raw_input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::pos2(0.0, 0.0),
+                            egui::vec2(1200.0, 900.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(raw_input, |ui| {
+                        let _ = show_coach_opt_in_dialog(ui.ctx(), state, palette);
+                    });
+                    shapes = out.shapes;
+                    out.textures_delta.clear();
+                }
+                shapes
+            };
+
+            // 1. Default built-in state: [DOWNLOAD & ENABLE] must be visible (not palette.bg),
+            //    and the Experimental models checkbox must not overlap the heading text.
+            let shapes = render_shapes(&mut state);
+            let (_, dl_color) = find_rendered_text_entry(&shapes, "[DOWNLOAD & ENABLE]")
+                .expect("primary download button must render");
+            assert_eq!(
+                dl_color, palette.fg,
+                "[DOWNLOAD & ENABLE] text must use foreground color, never background (dark={dark_mode})"
+            );
+            assert_ne!(dl_color, palette.bg);
+
+            let (heading_rect, _) = find_rendered_text_entry(&shapes, "Pick a local model")
+                .expect("model picker heading must render");
+            let (exp_rect, _) = find_rendered_text_entry(&shapes, "Experimental models")
+                .expect("Experimental models checkbox must render");
+            assert!(
+                !heading_rect.intersects(exp_rect),
+                "heading {heading_rect:?} and checkbox {exp_rect:?} must not overlap (dark={dark_mode})"
+            );
+            assert!(
+                exp_rect.min.y >= heading_rect.max.y,
+                "checkbox should sit cleanly below the heading line (dark={dark_mode})"
+            );
+
+            // 2. Enabling experimental models (including long Codestral 22B description) keeps
+            //    the dialog width bounded rather than stretching across the viewport.
+            state.experimental_models = true;
+            let exp_shapes = render_shapes(&mut state);
+            let max_text_width = exp_shapes
+                .iter()
+                .map(|cs| cs.shape.visual_bounding_rect().width())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_text_width < 620.0,
+                "opt-in dialog with experimental models should wrap within ~560px, got {max_text_width} (dark={dark_mode})"
+            );
+
+            // 3. External engine primary button [ENABLE COACH] must also be high contrast.
+            state.draft_engine = CoachEngine::External;
+            let ext_shapes = render_shapes(&mut state);
+            let (_, ext_color) = find_rendered_text_entry(&ext_shapes, "[ENABLE COACH]")
+                .expect("[ENABLE COACH] button must render");
+            assert_eq!(ext_color, palette.fg);
+            assert_ne!(ext_color, palette.bg);
+        }
+    }
+
+    #[test]
+    fn coach_download_banner_uses_slim_square_progress_bar_and_keeps_percentage() {
+        use crate::theme::{apply_theme, install_embedded_font, MONO_PROGRESS_BAR_HEIGHT};
+
+        for dark_mode in [true, false] {
+            let ctx = egui::Context::default();
+            install_embedded_font(&ctx);
+            let palette = apply_theme(&ctx, dark_mode);
+
+            let mut state = CoachPaneState {
+                open: true,
+                opted_in: true,
+                engine: CoachEngine::BuiltIn,
+                bundled_llama_path: Some(PathBuf::from("/fake/llama-server")),
+                downloading_model_id: Some("gemma-4-e4b".to_string()),
+                download_bytes: 602_931_200, // ~575 MB (~12%)
+                download_total: 4_977_171_584,
+                ..CoachPaneState::default()
+            };
+
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1200.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw_input, |ui| {
+                let _ = show_coach_panel(ui, &mut state, false, true, palette);
+            });
+
+            let rendered = collect_rendered_text(&out.shapes);
+            assert!(rendered.contains("Downloading Gemma 4 E4B"));
+            assert!(rendered.contains("12%"));
+            assert!(rendered.contains("[CANCEL DOWNLOAD]"));
+
+            // Every rect inside the Coach panel must have zero rounding (no pill progress bar)
+            // and we must see the slim progress bar track (height == MONO_PROGRESS_BAR_HEIGHT).
+            let mut saw_slim_track = false;
+            let mut saw_slim_fill = false;
+            fn inspect_rects(
+                shape: &egui::epaint::Shape,
+                palette: MonoPalette,
+                saw_slim_track: &mut bool,
+                saw_slim_fill: &mut bool,
+            ) {
+                match shape {
+                    egui::epaint::Shape::Rect(rs) => {
+                        assert_eq!(
+                            rs.corner_radius,
+                            egui::CornerRadius::ZERO,
+                            "Coach panel rects must stay square-cornered, got {:?} for {:?}",
+                            rs.corner_radius,
+                            rs.rect
+                        );
+                        if (rs.rect.height() - MONO_PROGRESS_BAR_HEIGHT).abs() < 0.1
+                            && rs.rect.width() > 100.0
+                            && rs.fill == palette.bg
+                        {
+                            *saw_slim_track = true;
+                        }
+                        if rs.rect.height() > 1.0
+                            && rs.rect.height() < MONO_PROGRESS_BAR_HEIGHT
+                            && rs.fill == palette.fg
+                            && rs.rect.width() > 10.0
+                        {
+                            *saw_slim_fill = true;
+                        }
+                    }
+                    egui::epaint::Shape::Vec(children) => {
+                        for ch in children {
+                            inspect_rects(ch, palette, saw_slim_track, saw_slim_fill);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for cs in &out.shapes {
+                inspect_rects(&cs.shape, palette, &mut saw_slim_track, &mut saw_slim_fill);
+            }
+            out.textures_delta.clear();
+            assert!(saw_slim_track, "expected slim monochrome progress track (dark={dark_mode})");
+            assert!(saw_slim_fill, "expected slim monochrome progress fill (dark={dark_mode})");
+        }
+    }
+
+    #[test]
+    fn coach_panel_width_stays_stable_during_streaming_long_turns_and_cfg_drawer() {
+        use crate::coach::{format_code_diff_summary, CodeVerifyResult};
+        use crate::theme::{apply_theme, install_embedded_font};
+
+        let assert_stable_width = |label: &str,
+                                   ppp: f32,
+                                   setup: &dyn Fn(&mut CoachPaneState),
+                                   frames: usize| {
+            let ctx = egui::Context::default();
+            install_embedded_font(&ctx);
+            let palette = apply_theme(&ctx, true);
+
+            let mut state = CoachPaneState {
+                open: true,
+                opted_in: true,
+                engine: CoachEngine::BuiltIn,
+                bundled_llama_path: Some(PathBuf::from("/fake/llama-server")),
+                sidecar_endpoint: Some("http://127.0.0.1:12345/v1".to_string()),
+                downloaded_model_ids: ["gemma-4-e4b".to_string()].into_iter().collect(),
+                ..CoachPaneState::default()
+            };
+            setup(&mut state);
+
+            let mut widths = Vec::with_capacity(frames);
+            let mut last_shapes = Vec::new();
+            for _ in 0..frames {
+                let mut raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    ..Default::default()
+                };
+                if let Some(vp) = raw_input.viewports.get_mut(&egui::ViewportId::ROOT) {
+                    vp.native_pixels_per_point = Some(ppp);
+                }
+                let mut panel_w = 0.0;
+                let mut out = ctx.run_ui(raw_input, |ui| {
+                    let before = ui.available_rect_before_wrap().width();
+                    let _ = show_coach_panel(ui, &mut state, false, true, palette);
+                    let after = ui.available_rect_before_wrap().width();
+                    panel_w = before - after;
+                });
+                widths.push(panel_w);
+                last_shapes = out.shapes;
+                out.textures_delta.clear();
+            }
+            let first = widths[0];
+            let last = *widths.last().unwrap();
+            assert!(
+                (last - first).abs() <= 0.5 && last <= 350.5,
+                "Coach panel width drifted for '{label}' (ppp={ppp}): frame0={first}, frame{frames}={last}"
+            );
+            last_shapes
+        };
+
+        for ppp in [1.0_f32, 2.0_f32] {
+            assert_stable_width("empty", ppp, &|_| {}, 30);
+            assert_stable_width("streaming with [STOP] button", ppp, &|s| {
+                s.streaming = true;
+            }, 40);
+            assert_stable_width("long user message with spaces", ppp, &|s| {
+                s.push_turn(
+                    CoachMode::Ask,
+                    "[ASK] can you teel me whats going on wiuth this sketch? ".repeat(5),
+                    "can you teel me whats going on wiuth this sketch?".into(),
+                    vec![],
+                );
+            }, 25);
+            assert_stable_width("long unbreakable user token", ppp, &|s| {
+                s.push_turn(
+                    CoachMode::Ask,
+                    format!("[ASK] {}", "x".repeat(120)),
+                    "q".into(),
+                    vec![],
+                );
+            }, 25);
+            let answer_shapes = assert_stable_width("markdown + link + code block + REF", ppp, &|s| {
+                let docs: Vec<_> = crate::coach_catalogue::COACH_REFERENCE_DOCS
+                    .iter()
+                    .take(3)
+                    .collect();
+                s.push_turn(
+                    CoachMode::Ask,
+                    "[ASK] can you teel me whats going on wiuth this sketch?".into(),
+                    "can you teel me whats going on wiuth this sketch?".into(),
+                    docs,
+                );
+                if let Some(t) = s.active_turn_mut() {
+                    t.raw_response = concat!(
+                        "This sketch draws a monochrome pattern using `fill(255)` and `circle(64.0, 64.0, 30.0)`.\n\n",
+                        "- Bullet with `very_long_inline_code_identifier_that_must_wrap_cleanly()`.\n\n",
+                        "Reference: [Hipparchia Reference](https://timrodenbroeker.github.io/hipparchia/reference/)\n\n",
+                        "```rust\nfn super_long_function_name_exceeding_350_pixels_easily(a: f32, b: f32, c: f32) -> f32 { a + b + c }\n```"
+                    ).into();
+                    t.streaming = false;
+                    t.sync_derived();
+                }
+            }, 25);
+            // Toolbar [COACH] and [HINT*] must not overlap when [CLEAR] is shown.
+            if let (Some((coach_rect, _)), Some((hint_rect, _))) = (
+                find_rendered_text_entry(&answer_shapes, "[COACH]"),
+                find_rendered_text_entry(&answer_shapes, "[HINT"),
+            ) {
+                assert!(
+                    !coach_rect.intersects(hint_rect),
+                    "toolbar [COACH] {coach_rect:?} and [HINT] {hint_rect:?} must not overlap (ppp={ppp})"
+                );
+            }
+
+            let diff_shapes = assert_stable_width("CODE diff + verified [APPLY]", ppp, &|s| {
+                s.push_turn(CoachMode::Code, "[CODE] fix".into(), "fix".into(), vec![]);
+                if let Some(t) = s.active_turn_mut() {
+                    let orig = "fn draw() {\n    let a_very_long_variable_name = circle(64, 64, 30);\n}\n";
+                    let fixed = "fn draw() {\n    let a_very_long_variable_name = circle(64.0, 64.0, 30.0);\n}\n";
+                    t.raw_response = "Fixed".into();
+                    t.streaming = false;
+                    t.code_verify = Some(CodeVerifyResult::Verified { code: fixed.into() });
+                    t.code_diff = Some(format_code_diff_summary(&t.raw_response, orig, fixed, 1));
+                    t.sync_derived();
+                }
+            }, 25);
+            let (_, apply_color) = find_rendered_text_entry(&diff_shapes, "[APPLY]")
+                .expect("[APPLY] button must render");
+            assert_eq!(
+                apply_color,
+                MonoPalette::for_mode(true).fg,
+                "[APPLY] button text must be high-contrast foreground color"
+            );
+
+            assert_stable_width("CFG drawer open with experimental + confirm", ppp, &|s| {
+                s.config_open = true;
+                s.experimental_models = true;
+                s.pending_download_confirm_model_id = Some("codestral-22b".to_string());
+            }, 25);
+            assert_stable_width("long server error + question_input", ppp, &|s| {
+                s.server_error = Some(
+                    "Connection refused to http://very-long-hostname.internal.example.com:11434/v1/chat/completions"
+                        .into(),
+                );
+                s.question_input = "a".repeat(200);
+            }, 25);
+        }
     }
 }
