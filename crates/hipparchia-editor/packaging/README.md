@@ -92,7 +92,7 @@ In `.github/workflows/release.yml`, `draft-release` runs `generate_update_manife
 
 | Secret | Required for | Description |
 | --- | --- | --- |
-| `HIPPARCHIA_UPDATE_SIGNING_KEY` | Update signing | Raw or base64-encoded minisign secret key file (`minisign.key`) |
+| `HIPPARCHIA_UPDATE_SIGNING_KEY` | Update signing | Raw or base64-encoded Ed25519 minisign secret key file (`hipparchia-update.key`) |
 | `HIPPARCHIA_UPDATE_SIGNING_PASSWORD` | Update signing (optional) | Passphrase protecting `HIPPARCHIA_UPDATE_SIGNING_KEY` (omit if unencrypted) |
 
-The matching public key is embedded as `UPDATE_PUBLIC_KEY` in `crates/hipparchia-editor/src/updater.rs`. When `HIPPARCHIA_UPDATE_SIGNING_KEY` is not set, all platform installers still build and upload, signing is skipped with a warning, and those releases are not installable by the in-app updater. See [`UPDATE_SIGNING.md`](UPDATE_SIGNING.md) for key generation, `gh secret set` commands, and key rotation.
+The matching Ed25519 public key is embedded as `UPDATE_PUBLIC_KEY` in `crates/hipparchia-editor/src/updater.rs`. Because current Homebrew and other `minisign` 2.x releases generate post-quantum SLH-DSA keys by default — which the updater (`minisign_verify`, Ed25519) cannot verify — generate keys with the `-E` flag (`minisign -G -E -p hipparchia-update.pub -s hipparchia-update.key`) and verify that the second line of `hipparchia-update.pub` starts with `RW` (a key whose second line does not start with `RW` is the wrong kind). When `HIPPARCHIA_UPDATE_SIGNING_KEY` is not set, all platform installers still build and upload, signing is skipped with a warning, and those releases are not installable by the in-app updater. See [`UPDATE_SIGNING.md`](UPDATE_SIGNING.md) for key generation, `gh secret set` commands, and key rotation.

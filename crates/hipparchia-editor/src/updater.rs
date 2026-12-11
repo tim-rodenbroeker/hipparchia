@@ -31,16 +31,14 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Embedded minisign public key used to verify `latest.json` and release assets.
+/// Embedded production Ed25519 minisign public key (key ID `B3E05F5858B27799`)
+/// used to verify `latest.json` and release assets.
 ///
-/// Replace this constant with the production public key string (`RW...`) generated
-/// by `minisign -G` / `rsign generate` before publishing signed releases.
+/// Signature verification fails closed if the configured key is empty or
+/// unparsable, and no unsigned fallback is permitted.
 /// See `crates/hipparchia-editor/packaging/UPDATE_SIGNING.md` for key generation
 /// and rotation instructions.
-///
-/// While set to the placeholder value, signature verification fails closed and no
-/// unsigned fallback is permitted.
-pub const UPDATE_PUBLIC_KEY: &str = "REPLACE_WITH_PRODUCTION_MINISIGN_PUBLIC_KEY";
+pub const UPDATE_PUBLIC_KEY: &str = "RWSZd7JYWF/gs+shZYfB3NGAsXP0muVUpnviSa5Vqu/us+jZCshTIwKz";
 
 /// GitHub repository slug queried for published desktop releases.
 pub const GITHUB_REPO: &str = "timrodenbroeker/hipparchia";
@@ -2493,10 +2491,32 @@ mod tests {
     }
 
     #[test]
-    fn placeholder_public_key_fails_closed() {
-        assert!(parse_public_key(UPDATE_PUBLIC_KEY).is_err());
+    fn embedded_public_key_parses_with_minisign_verify() {
+        assert!(UPDATE_PUBLIC_KEY.starts_with("RW"));
+        let decoded = B64
+            .decode(UPDATE_PUBLIC_KEY)
+            .expect("embedded UPDATE_PUBLIC_KEY must be valid base64");
+        assert_eq!(decoded.len(), 42);
+        assert_eq!(&decoded[..2], b"Ed");
+        assert_eq!(
+            u64::from_le_bytes(decoded[2..10].try_into().unwrap()),
+            0xB3E0_5F58_58B2_7799
+        );
+        let _direct = PublicKey::from_base64(UPDATE_PUBLIC_KEY)
+            .expect("embedded UPDATE_PUBLIC_KEY must parse with minisign_verify");
+        let _parsed =
+            parse_public_key(UPDATE_PUBLIC_KEY).expect("parse_public_key must accept embedded key");
+    }
+
+    #[test]
+    fn invalid_and_placeholder_public_keys_fail_closed() {
+        assert!(parse_public_key("REPLACE_WITH_PRODUCTION_MINISIGN_PUBLIC_KEY").is_err());
         assert!(parse_public_key("").is_err());
         assert!(parse_public_key("not-base64!!!").is_err());
+        // Non-Ed25519 (e.g. SLH-DSA `U0...`) public keys must also fail closed.
+        assert!(
+            parse_public_key("U0zgWbrHB8O7z1IKcvv9llCpuf4RaiWsloPIDvcUQSF4ADHy2Y/mN47o").is_err()
+        );
     }
 
     #[test]
