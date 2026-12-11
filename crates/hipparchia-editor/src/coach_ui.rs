@@ -795,6 +795,25 @@ pub(crate) fn external_opt_in_action_label(has_pending_remote: bool) -> &'static
     }
 }
 
+/// Returns the status suffix appended to a built-in model entry in the model dropdown.
+pub(crate) fn builtin_model_combo_suffix(
+    retired: bool,
+    experimental: bool,
+    downloaded: bool,
+) -> &'static str {
+    if retired {
+        " [no longer offered]"
+    } else if experimental && !downloaded {
+        " [experimental, download]"
+    } else if experimental {
+        " [experimental]"
+    } else if !downloaded {
+        " [download]"
+    } else {
+        ""
+    }
+}
+
 /// Computes the clamped `[0.0, 1.0]` download progress fraction from byte counters.
 pub(crate) fn download_progress_fraction(downloaded: u64, total: u64) -> f32 {
     if total == 0 {
@@ -1449,18 +1468,18 @@ pub fn show_coach_panel(
                                     .width(combo_w)
                                     .show_ui(ui, |ui| {
                                         for m in state.visible_models() {
-                                            let suffix = if m.retired {
-                                                " [no longer offered]"
-                                            } else if state.is_builtin_downloaded(m.id) {
-                                                ""
-                                            } else if m.experimental {
-                                                " [experimental]"
-                                            } else {
-                                                " [download]"
-                                            };
+                                            let suffix = builtin_model_combo_suffix(
+                                                m.retired,
+                                                m.experimental,
+                                                state.is_builtin_downloaded(m.id),
+                                            );
                                             let lbl = format!("{}{}", m.label, suffix);
                                             if ui
-                                                .selectable_value(&mut selected, m.id.to_string(), lbl)
+                                                .selectable_value(
+                                                    &mut selected,
+                                                    m.id.to_string(),
+                                                    RichText::new(lbl).small(),
+                                                )
                                                 .changed()
                                             {
                                                 action = Some(CoachAction::SelectBuiltinModel(
@@ -1521,7 +1540,11 @@ pub fn show_coach_panel(
                                         .show_ui(ui, |ui| {
                                             for m in &state.available_models {
                                                 if ui
-                                                    .selectable_value(&mut selected, m.clone(), m)
+                                                    .selectable_value(
+                                                        &mut selected,
+                                                        m.clone(),
+                                                        RichText::new(m).small(),
+                                                    )
                                                     .changed()
                                                 {
                                                     action = Some(
@@ -3007,6 +3030,31 @@ mod tests {
         assert_eq!(
             state.pending_download_confirm_model_id.as_deref(),
             Some("codestral-22b")
+        );
+    }
+
+    #[test]
+    fn builtin_model_combo_suffix_covers_all_states() {
+        assert_eq!(builtin_model_combo_suffix(false, false, true), "");
+        assert_eq!(
+            builtin_model_combo_suffix(false, false, false),
+            " [download]"
+        );
+        assert_eq!(
+            builtin_model_combo_suffix(false, true, true),
+            " [experimental]"
+        );
+        assert_eq!(
+            builtin_model_combo_suffix(false, true, false),
+            " [experimental, download]"
+        );
+        assert_eq!(
+            builtin_model_combo_suffix(true, false, true),
+            " [no longer offered]"
+        );
+        assert_eq!(
+            builtin_model_combo_suffix(true, true, false),
+            " [no longer offered]"
         );
     }
 
