@@ -83,11 +83,29 @@ APP_DIR="$OUT_DIR/$APP_NAME"
 DMG_NAME="Hipparchia-Editor-${VERSION}-macos-${ARCH_LABEL}.dmg"
 DMG_PATH="$OUT_DIR/$DMG_NAME"
 
+run_with_timeout() {
+    local label="$1"
+    local secs="$2"
+    shift 2
+    python3 -c '
+import subprocess, sys
+timeout = int(sys.argv[1])
+label = sys.argv[2]
+cmd = sys.argv[3:]
+try:
+    p = subprocess.run(cmd, timeout=timeout)
+    sys.exit(p.returncode)
+except subprocess.TimeoutExpired:
+    print(f"ERROR: timed out after {timeout}s during: {label}", file=sys.stderr, flush=True)
+    sys.exit(124)
+' "$secs" "$label" "$@"
+}
+
 WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/hipparchia-macos-pkg.XXXXXX")"
 KEYCHAIN_PATH=""
 cleanup() {
     if [[ -n "$KEYCHAIN_PATH" && -f "$KEYCHAIN_PATH" ]]; then
-        security delete-keychain "$KEYCHAIN_PATH" >/dev/null 2>&1 || true
+        run_with_timeout "security delete-keychain" 30 security delete-keychain "$KEYCHAIN_PATH" >/dev/null 2>&1 || true
     fi
     rm -rf "$WORK_TMP"
 }
@@ -139,6 +157,9 @@ sign_macho_inside_out() {
     local base_flags=(--force --sign "$identity")
     if [[ "$hardened" == "1" ]]; then
         base_flags+=(--options runtime --timestamp)
+        if [[ -n "$KEYCHAIN_PATH" ]]; then
+            base_flags+=(--keychain "$KEYCHAIN_PATH")
+        fi
     fi
 
     # Collect all Mach-O files under Contents/Resources/toolchain and Contents/Resources/llama
@@ -155,36 +176,42 @@ sign_macho_inside_out() {
     done < <(find "$APP_DIR/Contents/Resources/toolchain" "$APP_DIR/Contents/Resources/llama" -type f ! -type l -print0)
 
     echo "[codesign] signing ${#dylibs[@]} dylib(s) and ${#bins[@]} executable(s) inside toolchain & llama..."
-    for f in "${dylibs[@]}"; do
-        codesign "${base_flags[@]}" "$f"
-    done
-    for f in "${bins[@]}"; do
-        codesign "${base_flags[@]}" "$f"
-    done
+    if [[ ${#dylibs[@]} -gt 0 ]]; then
+        for f in "${dylibs[@]}"; do
+            run_with_timeout "codesign $(basename "$f")" 120 codesign "${base_flags[@]}" "$f"
+        done
+    fi
+    if [[ ${#bins[@]} -gt 0 ]]; then
+        for f in "${bins[@]}"; do
+            run_with_timeout "codesign $(basename "$f")" 120 codesign "${base_flags[@]}" "$f"
+        done
+    fi
 
     echo "[codesign] signing main executable and app bundle..."
     if [[ "$hardened" == "1" ]]; then
-        codesign "${base_flags[@]}" --entitlements "$SCRIPT_DIR/entitlements.plist" "$APP_DIR/Contents/MacOS/hipparchia-editor"
-        codesign "${base_flags[@]}" --entitlements "$SCRIPT_DIR/entitlements.plist" "$APP_DIR"
+        run_with_timeout "codesign main executable" 120 codesign "${base_flags[@]}" --entitlements "$SCRIPT_DIR/entitlements.plist" "$APP_DIR/Contents/MacOS/hipparchia-editor"
+        run_with_timeout "codesign app bundle" 120 codesign "${base_flags[@]}" --entitlements "$SCRIPT_DIR/entitlements.plist" "$APP_DIR"
     else
         codesign "${base_flags[@]}" "$APP_DIR/Contents/MacOS/hipparchia-editor"
         codesign "${base_flags[@]}" "$APP_DIR"
     fi
 
-    codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+    run_with_timeout "codesign verify app bundle" 120 codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 }
 
 SIGNING_IDENTITY=""
 if [[ "$HAS_SIGNING_SECRETS" == "1" ]]; then
     echo "[codesign] importing Developer ID certificate into temporary keychain..."
     KEYCHAIN_PATH="$WORK_TMP/hipparchia-signing.keychain-db"
-    KEYCHAIN_PASS="$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32 || echo "hipparchia-ephemeral-keychain")"
+    # Avoid piping /dev/urandom into tr|head: under CI runners with SIGPIPE ignored,
+    # macOS BSD tr never exits when head closes the pipe.
+    KEYCHAIN_PASS="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
     CERT_P12="$WORK_TMP/certificate.p12"
     printf '%s' "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT_P12"
 
-    security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-    security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-    security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+    run_with_timeout "security create-keychain" 60 security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+    run_with_timeout "security set-keychain-settings" 60 security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+    run_with_timeout "security unlock-keychain" 60 security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
 
     # Prepend temp keychain while preserving existing search list.
     EXISTING_KEYCHAINS=()
@@ -193,16 +220,16 @@ if [[ "$HAS_SIGNING_SECRETS" == "1" ]]; then
         kc="${kc%\"}"
         kc="${kc#\"}"
         [[ -n "$kc" ]] && EXISTING_KEYCHAINS+=("$kc")
-    done < <(security list-keychains -d user)
-    security list-keychains -d user -s "$KEYCHAIN_PATH" "${EXISTING_KEYCHAINS[@]}"
+    done < <(run_with_timeout "security list-keychains" 60 security list-keychains -d user)
+    run_with_timeout "security list-keychains -s" 60 security list-keychains -d user -s "$KEYCHAIN_PATH" ${EXISTING_KEYCHAINS[@]+"${EXISTING_KEYCHAINS[@]}"}
 
-    security import "$CERT_P12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-    security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH" >/dev/null
+    run_with_timeout "security import" 120 security import "$CERT_P12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+    run_with_timeout "security set-key-partition-list" 120 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH" >/dev/null
 
     if [[ -n "${MACOS_SIGNING_IDENTITY:-}" ]]; then
         SIGNING_IDENTITY="$MACOS_SIGNING_IDENTITY"
     else
-        SIGNING_IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
+        SIGNING_IDENTITY="$(run_with_timeout "security find-identity" 60 security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
     fi
 
     if [[ -z "$SIGNING_IDENTITY" ]]; then
@@ -262,31 +289,48 @@ if [[ "$SKIP_DMG" == "0" ]]; then
 
     if [[ "$HAS_SIGNING_SECRETS" == "1" ]]; then
         echo "[codesign] signing DMG..."
-        codesign --force --sign "$SIGNING_IDENTITY" --timestamp --verbose=2 "$DMG_PATH"
-        codesign --verify --verbose=2 "$DMG_PATH"
+        run_with_timeout "codesign DMG" 120 codesign --force --sign "$SIGNING_IDENTITY" --keychain "$KEYCHAIN_PATH" --timestamp --verbose=2 "$DMG_PATH"
+        run_with_timeout "codesign verify DMG" 120 codesign --verify --verbose=2 "$DMG_PATH"
+
+        notarize_dmg() {
+            local mode_label="$1"
+            shift
+            local notary_json="$WORK_TMP/notary-result.json"
+            echo "[notarize] submitting DMG via ${mode_label}..."
+            if ! run_with_timeout "notarytool submit (${mode_label})" 600 xcrun notarytool submit "$DMG_PATH" "$@" --wait --output-format json > "$notary_json"; then
+                echo "[notarize] notarytool submit failed:" >&2
+                cat "$notary_json" >&2 || true
+                exit 1
+            fi
+            cat "$notary_json"
+            local status sub_id
+            status="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("status", ""))' "$notary_json")"
+            sub_id="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("id", ""))' "$notary_json")"
+            if [[ "$status" != "Accepted" ]]; then
+                echo "[notarize] submission $sub_id status was '$status' (expected Accepted); fetching notarization log..." >&2
+                if [[ -n "$sub_id" ]]; then
+                    run_with_timeout "notarytool log" 120 xcrun notarytool log "$sub_id" "$@" >&2 || true
+                fi
+                exit 1
+            fi
+            run_with_timeout "stapler staple DMG" 120 xcrun stapler staple "$DMG_PATH"
+            run_with_timeout "stapler validate DMG" 120 xcrun stapler validate "$DMG_PATH"
+        }
 
         # Notarize if API key or Apple ID credentials are available
         if [[ -n "${APPLE_API_KEY_P8_BASE64:-}" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER_ID:-}" ]]; then
-            echo "[notarize] submitting DMG via App Store Connect API key..."
             API_KEY_FILE="$WORK_TMP/AuthKey.p8"
             printf '%s' "$APPLE_API_KEY_P8_BASE64" | base64 --decode > "$API_KEY_FILE"
-            xcrun notarytool submit "$DMG_PATH" \
+            notarize_dmg "App Store Connect API key" \
                 --key "$API_KEY_FILE" \
                 --key-id "$APPLE_API_KEY_ID" \
-                --issuer "$APPLE_API_ISSUER_ID" \
-                --wait
-            xcrun stapler staple "$DMG_PATH"
-            xcrun stapler validate "$DMG_PATH"
+                --issuer "$APPLE_API_ISSUER_ID"
             NOTARIZATION_STATUS="notarized and stapled (API key)"
         elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
-            echo "[notarize] submitting DMG via Apple ID..."
-            xcrun notarytool submit "$DMG_PATH" \
+            notarize_dmg "Apple ID" \
                 --apple-id "$APPLE_ID" \
                 --password "$APPLE_APP_SPECIFIC_PASSWORD" \
-                --team-id "$APPLE_TEAM_ID" \
-                --wait
-            xcrun stapler staple "$DMG_PATH"
-            xcrun stapler validate "$DMG_PATH"
+                --team-id "$APPLE_TEAM_ID"
             NOTARIZATION_STATUS="notarized and stapled (Apple ID)"
         else
             echo "[notarize] Apple notarization secrets not set; skipping notarization"
