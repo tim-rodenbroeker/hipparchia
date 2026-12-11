@@ -132,6 +132,7 @@ const btnCoachRemove = document.getElementById("btn-coach-remove");
 const coachProgressWrap = document.getElementById("coach-progress-wrap");
 const coachProgressText = document.getElementById("coach-progress-text");
 const coachProgressFill = document.getElementById("coach-progress-fill");
+const coachPreviewNoticeEl = document.getElementById("coach-preview-notice");
 const coachBodyEl = document.getElementById("coach-body");
 const coachRemoteConfirmBanner = document.getElementById("coach-remote-confirm-banner");
 const coachRemoteConfirmBannerText = document.getElementById("coach-remote-confirm-banner-text");
@@ -226,6 +227,7 @@ let gifExportError = null;
 let sketchLogs = [];
 let preloadedImages = [];
 const COACH_STREAM_RENDER_INTERVAL_MS = 45;
+const COACH_PREFILL_SKETCH_INTERVAL_MS = 67;
 let aiPolicy = "allowed";
 let webGpuAvailable = false;
 let coachSelfHostedBaseUrl = "";
@@ -252,6 +254,8 @@ let coachPendingModalConfirm = null;
 let coachModalRemoteError = null;
 let coachPendingBannerConfirm = null;
 let coachLoadingModel = false;
+let coachPrefilling = false;
+let coachPausedSketch = false;
 let coachStreaming = false;
 let coachVerifying = false;
 let coachRequestSeq = 0;
@@ -624,8 +628,27 @@ function cancelActiveCoachRequest() {
         syncTurnDerivedFields(t);
         coachActiveStreamingTurn = null;
     }
+    coachPrefilling = false;
     coachStreaming = false;
     coachVerifying = false;
+}
+async function pauseSketchForCoachLoad() {
+    if (!playing || !runner || coachPausedSketch)
+        return;
+    coachPausedSketch = true;
+    stopLoop();
+    frameTimestamps = [];
+    updatePlaybackHud();
+    await waitForSketchStepDone(120);
+}
+function resumeSketchAfterCoachLoad() {
+    if (!coachPausedSketch)
+        return;
+    coachPausedSketch = false;
+    if (playing && runner && !document.hidden) {
+        startLoop();
+    }
+    updatePlaybackHud();
 }
 function waitForSketchStepDone(timeoutMs) {
     if (!stepInFlight)
@@ -1046,6 +1069,9 @@ async function ensureCoachModelLoaded() {
     coachProgressWrap.hidden = false;
     coachProgressText.textContent = `Loading ${model.label}...`;
     coachProgressFill.style.width = "4%";
+    if (backend.kind === "webllm") {
+        await pauseSketchForCoachLoad();
+    }
     renderCoachPane();
     try {
         await backend.loadModel(model.id, (p) => {
@@ -1055,12 +1081,14 @@ async function ensureCoachModelLoaded() {
         });
         coachLoadingModel = false;
         coachProgressWrap.hidden = true;
+        resumeSketchAfterCoachLoad();
         renderCoachPane();
         return true;
     }
     catch (err) {
         coachLoadingModel = false;
         coachProgressWrap.hidden = true;
+        resumeSketchAfterCoachLoad();
         coachGlobalError = formatCoachError(err);
         renderCoachPane();
         return false;
@@ -1086,6 +1114,7 @@ async function removeCoachModel() {
     const modelId = coachSelectedModelId;
     coachLoadingModel = false;
     coachProgressWrap.hidden = true;
+    resumeSketchAfterCoachLoad();
     await activeCoachBackend().removeModel(modelId);
     const removed = findCoachModel(modelId, coachSelfHostedBaseUrl);
     if (removed.retired) {
@@ -1319,15 +1348,28 @@ async function runCoachRequest(mode, question, focusedDiagnostic) {
         turn.retrievedDocs = assembled.retrievedDocs;
     }
     coachStreaming = true;
+    coachPrefilling = backend.kind === "webllm";
     renderCoachPane();
     try {
         const full = await backend.streamChat({
             modelId,
             prompt: assembled,
             signal: abort.signal,
+            onPrefillDone: () => {
+                if (mySeq !== coachRequestSeq || abort.signal.aborted)
+                    return;
+                if (coachPrefilling) {
+                    coachPrefilling = false;
+                    renderCoachPane();
+                }
+            },
             onDelta: (chunk) => {
                 if (mySeq !== coachRequestSeq || abort.signal.aborted)
                     return;
+                if (coachPrefilling) {
+                    coachPrefilling = false;
+                    renderCoachPane();
+                }
                 turn.rawResponse += chunk;
                 scheduleCoachStreamRender();
             },
@@ -1337,6 +1379,7 @@ async function runCoachRequest(mode, question, focusedDiagnostic) {
             return;
         }
         clearCoachStreamSchedule();
+        coachPrefilling = false;
         coachStreaming = false;
         turn.streaming = false;
         if (full) {
@@ -1379,6 +1422,7 @@ async function runCoachRequest(mode, question, focusedDiagnostic) {
             return;
         }
         clearCoachStreamSchedule();
+        coachPrefilling = false;
         coachStreaming = false;
         coachVerifying = false;
         turn.streaming = false;
@@ -1427,6 +1471,10 @@ function createMdBlockElement(block) {
  * stay untouched in the DOM while only the active trailing block updates.
  */
 function patchTurnMarkdownDom(dom, markdownText) {
+    if (dom.lastMarkdownText === markdownText) {
+        return;
+    }
+    dom.lastMarkdownText = markdownText;
     const blocks = parseCoachMarkdown(markdownText);
     if (blocks.length === 0) {
         if (dom.mdBlockKeys.length > 0) {
@@ -1514,6 +1562,7 @@ function createCoachTurnDom(turn) {
         thinkingEl,
         mdEl,
         mdBlockKeys: [],
+        lastMarkdownText: "",
         diffEl,
         errorEl,
         refsEl,
@@ -1551,8 +1600,20 @@ function updateCoachTurnDom(turn) {
         details.append(summary, pre);
         dom.thoughtsWrapEl.replaceChildren(details);
     }
-    // 2. Thinking indicator when streaming inside an open <think> with no answer text yet
-    dom.thinkingEl.hidden = !(turn.streaming && turn.isThinking && turn.answerText.length === 0);
+    // 2. Thinking / reading indicator while waiting for first visible answer text
+    const showThinking = turn.streaming && turn.isThinking && turn.answerText.length === 0;
+    const showReading = !showThinking &&
+        turn.streaming &&
+        coachPrefilling &&
+        turn.rawResponse.length === 0 &&
+        turn.answerText.length === 0;
+    dom.thinkingEl.hidden = !(showThinking || showReading);
+    if (showThinking) {
+        dom.thinkingEl.textContent = "Thinking...";
+    }
+    else if (showReading) {
+        dom.thinkingEl.textContent = "Reading sketch...";
+    }
     // 3. Markdown prose / answer body (incremental block diffing)
     patchTurnMarkdownDom(dom, turn.answerText);
     // 4. CODE mode verified diff hunks
@@ -1741,13 +1802,27 @@ function renderCoachPane() {
         const model = findCoachModel(coachSelectedModelId, coachSelfHostedBaseUrl);
         coachStatusLabelEl.textContent = coachLoadingModel
             ? "LOADING..."
-            : coachStreaming
-                ? "STREAMING..."
-                : coachVerifying
-                    ? "VERIFYING..."
-                    : backend.isModelLoaded(model.id)
-                        ? "READY"
-                        : "LOCAL";
+            : coachPrefilling
+                ? "READING..."
+                : coachStreaming
+                    ? "STREAMING..."
+                    : coachVerifying
+                        ? "VERIFYING..."
+                        : backend.isModelLoaded(model.id)
+                            ? "READY"
+                            : "LOCAL";
+    }
+    if (!isRemote && coachLoadingModel && coachPausedSketch) {
+        coachPreviewNoticeEl.hidden = false;
+        coachPreviewNoticeEl.textContent = "Preview paused while local model loads.";
+    }
+    else if (!isRemote && coachPrefilling && playing && runner?.backendName === "webgpu") {
+        coachPreviewNoticeEl.hidden = false;
+        coachPreviewNoticeEl.textContent = "Reading prompt (preview throttled on shared GPU)...";
+    }
+    else {
+        coachPreviewNoticeEl.hidden = true;
+        coachPreviewNoticeEl.textContent = "";
     }
     if (isRemote && coachPendingBannerConfirm) {
         coachRemoteConfirmBanner.hidden = false;
@@ -1856,8 +1931,14 @@ function updateStatusBar() {
         const fc = runner.frameCount;
         const tfps = runner.targetFps;
         const framePart = runner.duration !== undefined ? `F:${fc}/${runner.duration}` : `F:${fc}`;
-        const active = playing && !document.hidden;
-        const stateTag = !playing ? "PAUSED" : document.hidden ? "IDLE" : "PLAY";
+        const active = playing && !document.hidden && !coachPausedSketch;
+        const stateTag = !playing
+            ? "PAUSED"
+            : coachPausedSketch
+                ? "PAUSED (AI)"
+                : document.hidden
+                    ? "IDLE"
+                    : "PLAY";
         const fpsPart = active
             ? `${measuredFps().toFixed(1)}/${tfps}fps`
             : `0.0/${tfps}fps`;
@@ -2515,11 +2596,14 @@ async function stepOnce() {
     }
 }
 function tick(nowMs) {
-    if (!playing || !runner || document.hidden) {
+    if (!playing || !runner || document.hidden || coachPausedSketch) {
         rafId = null;
         return;
     }
-    const intervalMs = 1000 / Math.max(1, runner.targetFps);
+    const baseIntervalMs = 1000 / Math.max(1, runner.targetFps);
+    const intervalMs = coachPrefilling && runner.backendName === "webgpu"
+        ? Math.max(baseIntervalMs, COACH_PREFILL_SKETCH_INTERVAL_MS)
+        : baseIntervalMs;
     if (lastTickMs === 0) {
         lastTickMs = nowMs;
     }
@@ -2536,7 +2620,7 @@ function startLoop() {
     stopLoop();
     lastTickMs = 0;
     accumulatorMs = 0;
-    if (playing && runner && !document.hidden) {
+    if (playing && runner && !document.hidden && !coachPausedSketch) {
         rafId = requestAnimationFrame(tick);
     }
 }
@@ -3410,12 +3494,13 @@ async function togglePlayAction() {
     }
     else {
         playing = !playing;
-        if (playing) {
-            startLoop();
-        }
-        else {
+        if (!playing) {
+            coachPausedSketch = false;
             stopLoop();
             frameTimestamps = [];
+        }
+        else if (!coachPausedSketch) {
+            startLoop();
         }
     }
     updatePlaybackHud();
@@ -4241,6 +4326,9 @@ window.__hipparchiaEditor = {
             coachMode,
             coachModelId: activeCoachModelId(),
             coachWebLlmLoaded: isWebLlmRuntimeLoaded(),
+            coachLoadingModel,
+            coachPrefilling,
+            coachPausedSketch,
             coachStreaming,
             coachVerifying,
             coachApplyVisible: getCoachTurns(coachActiveSketchKey).some((t) => Boolean(t.codeVerify?.ok)),

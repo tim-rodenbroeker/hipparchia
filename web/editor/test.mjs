@@ -44,6 +44,7 @@ import {
   formatHistoryUserText,
   formatUserTurnLabel,
   getAvailableCoachModels,
+  getRustOnlyApiCard,
   isLocalhostHostname,
   isLoopbackHostname,
   isThinkingCapableModel,
@@ -73,6 +74,11 @@ import {
   verifyCodeFixWith,
   WebLlmCoachBackend,
 } from "./dist/coach.js";
+import {
+  COACH_WORKER_PREFILL_CHUNK_CAP,
+  createAsyncSemaphore,
+  patchLoadedPipelinesForResponsivePrefill,
+} from "./dist/coach_worker.js";
 import { COACH_API_CARD, COACH_REFERENCE_DOCS } from "./dist/coach_catalogue.js";
 import {
   applyCompletionInsert,
@@ -3122,4 +3128,261 @@ test("web canvas and GIF preview CSS prioritize pixelated nearest rendering and 
 
   const demoTs = fs.readFileSync(path.join(REPO_ROOT, "web", "demo", "src", "demo.ts"), "utf8");
   assert.match(demoTs, /ctx2d\.imageSmoothingEnabled\s*=\s*false/);
+});
+
+test("coach_worker createAsyncSemaphore bounds concurrency and propagates errors", async () => {
+  const sem = createAsyncSemaphore(2, 0);
+  let active = 0;
+  let peak = 0;
+  const order = [];
+
+  const tasks = [0, 1, 2, 3, 4].map((idx) =>
+    sem.run(async () => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise((r) => setTimeout(r, 8));
+      order.push(idx);
+      active -= 1;
+      return idx * 10;
+    }),
+  );
+
+  const results = await Promise.all(tasks);
+  assert.deepEqual(results, [0, 10, 20, 30, 40]);
+  assert.equal(peak, 2, "semaphore must enforce max concurrency of 2");
+  assert.equal(active, 0);
+
+  await assert.rejects(
+    sem.run(async () => {
+      throw new Error("boom");
+    }),
+    /boom/,
+  );
+  // Slot must be released after failure.
+  const afterErr = await sem.run(async () => "ok");
+  assert.equal(afterErr, "ok");
+});
+
+test("patchLoadedPipelinesForResponsivePrefill caps chunks and paces prefill without touching decode", async () => {
+  // 1. Standard LLM pipeline (Qwen/Ministral/SmolLM2 path)
+  const stdEvents = [];
+  const stdPipe = {
+    prefillChunkSize: 1024,
+    device: {
+      async sync() {
+        stdEvents.push("sync");
+      },
+    },
+    async embedAndForward(_tokens, seqLen) {
+      stdEvents.push(`embed:${seqLen}`);
+      return `logits:${seqLen}`;
+    },
+  };
+
+  // 2. Artifact LLM pipeline (Gemma 4 path)
+  const artEvents = [];
+  let scopeDepth = 0;
+  const artPipe = {
+    prefillChunkSize: 512,
+    artifact: { generation: { inputs: "embeds" } },
+    device: {
+      async sync() {
+        artEvents.push("sync");
+      },
+    },
+    tvm: {
+      beginScope() {
+        scopeDepth += 1;
+        artEvents.push(`begin:${scopeDepth}`);
+      },
+      endScope() {
+        artEvents.push(`end:${scopeDepth}`);
+        scopeDepth -= 1;
+      },
+    },
+    async getArtifactPrefillChunks() {
+      return [
+        [
+          { tokenIds: [1, 2], modalityIds: [0, 0] },
+          { tokenIds: [3, 4], modalityIds: [0, 0] },
+          { tokenIds: [5, 6], modalityIds: [0, 0] },
+        ],
+        6,
+      ];
+    },
+    getArtifactTextEmbeddings(ids) {
+      return { ids };
+    },
+    artifactPrefillAndForward(_emb, ids) {
+      artEvents.push(`artPrefill:${ids.join(",")}`);
+      return { ok: true };
+    },
+  };
+
+  const engine = {
+    loadedModelIdToPipeline: new Map([
+      ["std", stdPipe],
+      ["art", artPipe],
+    ]),
+  };
+
+  const yields = [];
+  const patched = patchLoadedPipelinesForResponsivePrefill(engine, {
+    chunkCap: COACH_WORKER_PREFILL_CHUNK_CAP,
+    yieldMs: 8,
+    sleep: async (ms) => {
+      yields.push(ms);
+    },
+  });
+  assert.equal(patched, 2);
+  assert.equal(stdPipe.prefillChunkSize, COACH_WORKER_PREFILL_CHUNK_CAP);
+  assert.equal(artPipe.prefillChunkSize, COACH_WORKER_PREFILL_CHUNK_CAP);
+
+  // Calling again is a no-op (idempotent).
+  assert.equal(patchLoadedPipelinesForResponsivePrefill(engine), 0);
+
+  // Prefill (seqLen > 1) syncs and yields; single-token decode (seqLen === 1) does NOT.
+  assert.equal(await stdPipe.embedAndForward([[1, 2, 3]], 128), "logits:128");
+  assert.deepEqual(stdEvents, ["embed:128", "sync"]);
+  assert.deepEqual(yields, [8]);
+
+  stdEvents.length = 0;
+  yields.length = 0;
+  assert.equal(await stdPipe.embedAndForward([[42]], 1), "logits:1");
+  assert.deepEqual(stdEvents, ["embed:1"], "decode step must not add sync overhead");
+  assert.deepEqual(yields, [], "decode step must not add yield overhead");
+
+  // Artifact prefill pre-runs chunks 0..N-2 with balanced scopes + sync + yield and returns [lastChunk].
+  const [remaining, totalLen] = await artPipe.getArtifactPrefillChunks();
+  assert.equal(totalLen, 6);
+  assert.equal(remaining.length, 1);
+  assert.deepEqual(remaining[0].tokenIds, [5, 6]);
+  assert.equal(scopeDepth, 0, "TVM scopes must stay balanced");
+  assert.deepEqual(artEvents, [
+    "begin:1",
+    "artPrefill:1,2",
+    "end:1",
+    "sync",
+    "begin:1",
+    "artPrefill:3,4",
+    "end:1",
+    "sync",
+  ]);
+  assert.deepEqual(yields, [8, 8]);
+});
+
+test("defaultCoachModel prefers lighter model on <=8 GB RAM devices and keeps E4B on >=12 GB", () => {
+  assert.equal(defaultCoachModel(undefined, 8).id, "gemma-4-E2B-it-q4f16_1-8k-MLC");
+  assert.equal(defaultCoachModel(undefined, 4).id, "gemma-4-E2B-it-q4f16_1-8k-MLC");
+  assert.equal(defaultCoachModel(undefined, 16).id, "gemma-4-E4B-it-q4f16_1-MLC");
+  assert.equal(defaultCoachModel("", 8).id, "Ministral-3-3B-Instruct-2512-BF16-q4f16_1-MLC");
+  assert.equal(defaultCoachModel("", 16).id, "Qwen3.5-4B-q4f16_1-MLC");
+
+  // Saved explicit model choice is still preserved on low-RAM devices.
+  assert.equal(
+    resolveInitialCoachModel("gemma-4-E4B-it-q4f16_1-MLC", true, undefined, 8).id,
+    "gemma-4-E4B-it-q4f16_1-MLC",
+  );
+  assert.equal(
+    resolveInitialCoachModel(null, false, undefined, 8).id,
+    "gemma-4-E2B-it-q4f16_1-8k-MLC",
+  );
+});
+
+test("assembleCoachPrompt omits unused WGSL API card sections on non-shader 8K prompts", () => {
+  const rustOnly = getRustOnlyApiCard();
+  assert.ok(rustOnly.includes("fn circle(x: f32, y: f32, d: f32)"));
+  assert.ok(!rustOnly.includes("WGSL helpers"));
+  assert.ok(!rustOnly.includes("sdf_smooth_union_exp"));
+  assert.ok(
+    COACH_API_CARD.length - rustOnly.length > 2500,
+    "omitting WGSL sections should trim >2.5 KB from non-shader prompts",
+  );
+
+  const plainSketch =
+    "use hipparchia::prelude::*;\nstruct S;\nimpl Sketch for S { fn draw(&mut self, h: &mut Context) { h.background(120); h.circle(64.0, 64.0, 20.0); } }\nsketch!(S);";
+  const plain8k = assembleCoachPrompt({
+    mode: "explain",
+    question: "",
+    sketchSource: plainSketch,
+    diagnostics: [],
+    focusedDiagnostic: null,
+    contextWindow: 8192,
+  });
+  assert.equal(plain8k.apiCardTrimmed, true);
+  assert.ok(plain8k.systemPrompt.includes("fn circle(x: f32, y: f32, d: f32)"));
+  assert.ok(plain8k.systemPrompt.includes("fn rotate(angle: f32)"));
+  assert.ok(!plain8k.systemPrompt.includes("sdf_smooth_union_exp"));
+
+  const shader8k = assembleCoachPrompt({
+    mode: "explain",
+    question: "how do I write a PixelShader?",
+    sketchSource: plainSketch,
+    diagnostics: [],
+    focusedDiagnostic: null,
+    contextWindow: 8192,
+  });
+  assert.equal(shader8k.apiCardTrimmed, false);
+  assert.ok(shader8k.systemPrompt.includes("u.resolution: vec2f"));
+  assert.ok(shader8k.systemPrompt.includes("sdf_smooth_union_exp"));
+});
+
+test("WebLlmCoachBackend invokes onPrefillDone once on the first streamed chunk", async () => {
+  resetWebLlmRuntimeStateForTest();
+  setCoachWorkerFactoryForTest(() => ({ postMessage() {}, terminate() {} }));
+  setWebLlmImporterForTest(async () => ({
+    async CreateMLCEngine() {
+      throw new Error("should use worker");
+    },
+    async CreateWebWorkerMLCEngine() {
+      return {
+        chat: {
+          completions: {
+            async create() {
+              return (async function* () {
+                yield { choices: [{ delta: { reasoning_content: "thinking" } }] };
+                yield { choices: [{ delta: { content: "Hello " } }] };
+                yield { choices: [{ delta: { content: "world" } }] };
+              })();
+            },
+          },
+        },
+        interruptGenerate() {},
+        async unload() {},
+      };
+    },
+    async hasModelInCache() {
+      return false;
+    },
+    async deleteModelAllInfoInCache() {},
+  }));
+
+  try {
+    const backend = new WebLlmCoachBackend();
+    const modelId = defaultCoachModel().id;
+    await backend.loadModel(modelId, () => {});
+    let prefillDoneCalls = 0;
+    const chunks = [];
+    const prompt = assembleCoachPrompt({
+      mode: "ask",
+      question: "hi",
+      sketchSource: "fn main() {}",
+      diagnostics: [],
+      focusedDiagnostic: null,
+    });
+    const out = await backend.streamChat({
+      modelId,
+      prompt,
+      signal: new AbortController().signal,
+      onPrefillDone: () => {
+        prefillDoneCalls += 1;
+      },
+      onDelta: (c) => chunks.push(c),
+    });
+    assert.equal(prefillDoneCalls, 1, "onPrefillDone must fire exactly once on first chunk");
+    assert.equal(out, "Hello world");
+    assert.deepEqual(chunks, ["Hello ", "world"]);
+  } finally {
+    resetWebLlmRuntimeStateForTest();
+  }
 });
