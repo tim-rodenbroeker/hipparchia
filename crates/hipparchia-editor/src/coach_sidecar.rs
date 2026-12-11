@@ -1209,8 +1209,10 @@ mod tests {
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 fn main() {
+    let server_started = Instant::now();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--list-devices") {
         std::process::exit(1);
@@ -1265,8 +1267,15 @@ fn main() {
             eprintln!("0.00.{n:03}.000 I srv loading tensor layer {n}");
         }
     }
+    let loading_duration = marker
+        .lines()
+        .find_map(|line| line.strip_prefix("SLOW_LOADING_MS:"))
+        .and_then(|ms| ms.trim().parse::<u64>().ok())
+        .map(Duration::from_millis);
     let loading_hits_needed: usize = if marker.contains("LOADING_FOREVER") {
         usize::MAX
+    } else if loading_duration.is_some() {
+        2
     } else if marker.contains("SLOW_LOADING") {
         9
     } else {
@@ -1277,7 +1286,7 @@ fn main() {
     let health_hits = AtomicUsize::new(0);
     for stream in listener.incoming().flatten() {
         let mut s = stream;
-        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
         let mut data = Vec::new();
         let mut buf = [0u8; 4096];
         let mut header_end: Option<usize> = None;
@@ -1314,7 +1323,9 @@ fn main() {
         let req = String::from_utf8_lossy(&data);
         if req.starts_with("GET /health") {
             let hit = health_hits.fetch_add(1, Ordering::Relaxed);
-            if hit < loading_hits_needed {
+            let still_loading = hit < loading_hits_needed
+                || loading_duration.is_some_and(|d| server_started.elapsed() < d);
+            if still_loading {
                 let body = r#"{"error":{"code":503,"message":"Loading model","type":"unavailable_error"}}"#;
                 let resp = format!(
                     "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1372,6 +1383,14 @@ fn main() {
                 .status()
                 .expect("run rustc for fake server");
             assert!(status.success(), "fake llama-server failed to compile");
+            // Warm up the freshly compiled binary once so first-launch OS/AV scanning
+            // does not consume a test's health-check timeout budget.
+            let _ = Command::new(&exe)
+                .arg("--list-devices")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
             exe
         })
         .clone()
@@ -1456,8 +1475,8 @@ fn main() {
             context_size: 4096,
             try_gpu_first: false,
             gpu_layers: None,
-            health_timeout: Duration::from_secs(10),
-            health_loading_ceiling: Duration::from_secs(10),
+            health_timeout: Duration::from_secs(15),
+            health_loading_ceiling: Duration::from_secs(15),
         };
         let cancel = AtomicBool::new(false);
         let mut outcome = start_sidecar(&cfg, &cancel).expect("start fake sidecar");
@@ -1503,8 +1522,8 @@ fn main() {
             context_size: 2048,
             try_gpu_first: false,
             gpu_layers: None,
-            health_timeout: Duration::from_secs(10),
-            health_loading_ceiling: Duration::from_secs(10),
+            health_timeout: Duration::from_secs(15),
+            health_loading_ceiling: Duration::from_secs(15),
         };
         let cancel = AtomicBool::new(false);
         let pid = {
@@ -1531,8 +1550,8 @@ fn main() {
             context_size: 4096,
             try_gpu_first: true,
             gpu_layers: None,
-            health_timeout: Duration::from_secs(10),
-            health_loading_ceiling: Duration::from_secs(10),
+            health_timeout: Duration::from_secs(15),
+            health_loading_ceiling: Duration::from_secs(15),
         };
         let cancel = AtomicBool::new(false);
         let mut outcome = start_sidecar(&cfg, &cancel).expect("fallback to cpu");
@@ -1588,8 +1607,8 @@ fn main() {
             context_size: 4096,
             try_gpu_first: true,
             gpu_layers: None,
-            health_timeout: Duration::from_secs(5),
-            health_loading_ceiling: Duration::from_secs(5),
+            health_timeout: Duration::from_secs(15),
+            health_loading_ceiling: Duration::from_secs(15),
         };
         let cancel = AtomicBool::new(false);
         let err = start_sidecar(&cfg, &cancel).expect_err("expected failure");
@@ -1828,8 +1847,8 @@ warning: one possible reason is that llama.cpp was compiled without GPU support
             context_size: 4096,
             try_gpu_first: true,
             gpu_layers: None,
-            health_timeout: Duration::from_secs(10),
-            health_loading_ceiling: Duration::from_secs(10),
+            health_timeout: Duration::from_secs(15),
+            health_loading_ceiling: Duration::from_secs(15),
         };
         let cancel = AtomicBool::new(false);
         let mut outcome = start_sidecar(&cfg, &cancel).expect("start sidecar");
@@ -1869,8 +1888,8 @@ warning: one possible reason is that llama.cpp was compiled without GPU support
             context_size: 4096,
             try_gpu_first: true,
             gpu_layers: None,
-            health_timeout: Duration::from_secs(10),
-            health_loading_ceiling: Duration::from_secs(10),
+            health_timeout: Duration::from_secs(15),
+            health_loading_ceiling: Duration::from_secs(15),
         };
         let cancel = AtomicBool::new(false);
         let mut outcome = start_sidecar(&cfg, &cancel).expect("start cpu sidecar");
@@ -1899,8 +1918,10 @@ warning: one possible reason is that llama.cpp was compiled without GPU support
         let temp = tempfile::tempdir().expect("tempdir");
 
         // 1. Slow 503 Loading model that finishes after base health_timeout but before loading ceiling.
+        // Keep health_timeout well above Windows process-spawn + loopback connect-retry latency
+        // (500ms connect timeout) so the first 503 always arrives before the base deadline.
         let slow_model = temp.path().join("slow.gguf");
-        fs::write(&slow_model, "SLOW_LOADING").unwrap();
+        fs::write(&slow_model, "SLOW_LOADING_MS:3600").unwrap();
         let slow_cfg = SidecarStartConfig {
             binary_path: fake_bin.clone(),
             model_path: slow_model,
@@ -1908,8 +1929,8 @@ warning: one possible reason is that llama.cpp was compiled without GPU support
             context_size: 2048,
             try_gpu_first: false,
             gpu_layers: None,
-            health_timeout: Duration::from_millis(600),
-            health_loading_ceiling: Duration::from_secs(6),
+            health_timeout: Duration::from_secs(3),
+            health_loading_ceiling: Duration::from_secs(12),
         };
         let cancel = AtomicBool::new(false);
         let started = Instant::now();
@@ -1931,8 +1952,8 @@ warning: one possible reason is that llama.cpp was compiled without GPU support
             context_size: 2048,
             try_gpu_first: false,
             gpu_layers: None,
-            health_timeout: Duration::from_millis(500),
-            health_loading_ceiling: Duration::from_millis(1200),
+            health_timeout: Duration::from_secs(3),
+            health_loading_ceiling: Duration::from_secs(4),
         };
         let err = start_sidecar(&forever_cfg, &cancel).expect_err("expected loading timeout");
         assert!(
@@ -1956,8 +1977,8 @@ warning: one possible reason is that llama.cpp was compiled without GPU support
             context_size: 2048,
             try_gpu_first: true,
             gpu_layers: None,
-            health_timeout: Duration::from_secs(10),
-            health_loading_ceiling: Duration::from_secs(10),
+            health_timeout: Duration::from_secs(15),
+            health_loading_ceiling: Duration::from_secs(15),
         };
         let cancel = AtomicBool::new(false);
         let mut outcome = start_sidecar(&cfg, &cancel).expect("start sidecar");
