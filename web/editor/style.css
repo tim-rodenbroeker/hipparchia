@@ -1373,6 +1373,17 @@ body {
   background: var(--fg);
 }
 
+.coach-preview-notice {
+  padding: 3px 6px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--muted);
+  flex-shrink: 0;
+}
+
+.coach-preview-notice[hidden] {
+  display: none;
+}
+
 .coach-body {
   flex: 1 1 0;
   min-height: 0;

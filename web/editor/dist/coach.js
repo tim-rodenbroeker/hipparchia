@@ -312,8 +312,21 @@ export function getAvailableCoachModels(baseUrl) {
     const effectiveBase = baseUrl !== undefined ? baseUrl : resolveSelfHostedWebLlmBaseUrl();
     return COACH_WEB_MODELS.filter((m) => isCoachModelAvailable(m, effectiveBase));
 }
-export function defaultCoachModel(baseUrl) {
+function getBrowserDeviceMemoryGB() {
+    if (typeof navigator !== "undefined" &&
+        typeof navigator.deviceMemory === "number") {
+        return navigator.deviceMemory;
+    }
+    return undefined;
+}
+export function defaultCoachModel(baseUrl, deviceMemoryGB) {
     const available = getAvailableCoachModels(baseUrl);
+    const reportedRam = deviceMemoryGB !== undefined ? deviceMemoryGB : getBrowserDeviceMemoryGB();
+    if (reportedRam !== undefined && reportedRam > 0 && reportedRam <= 8) {
+        const lighter = available.find((m) => m.note === "lighter");
+        if (lighter)
+            return lighter;
+    }
     return available.find((m) => m.isDefault) ?? available[0] ?? COACH_WEB_MODELS[0];
 }
 export function findCoachModel(id, baseUrl) {
@@ -329,9 +342,10 @@ export function findCoachModel(id, baseUrl) {
  * - Offered models are preserved.
  * - Previously downloaded retired models are preserved when the user already
  *   opted in so existing setups keep working until they switch or click [REMOVE].
- * - Fresh setups (not opted in, or no saved model) use the active default.
+ * - Fresh setups (not opted in, or no saved model) use the active default
+ *   (preferring the lighter model on <=8 GB RAM devices).
  */
-export function resolveInitialCoachModel(savedId, optedIn, baseUrl) {
+export function resolveInitialCoachModel(savedId, optedIn, baseUrl, deviceMemoryGB) {
     if (savedId) {
         const offered = getAvailableCoachModels(baseUrl).find((m) => m.id === savedId);
         if (offered)
@@ -342,19 +356,14 @@ export function resolveInitialCoachModel(savedId, optedIn, baseUrl) {
                 return retired;
         }
     }
-    return defaultCoachModel(baseUrl);
+    return defaultCoachModel(baseUrl, deviceMemoryGB);
 }
 /**
  * Picks the context window to request from WebLLM for `model` on the current
  * device, falling back to `fallbackContextWindow` on low-RAM devices.
  */
 export function resolveTargetContextWindow(model, deviceMemoryGB) {
-    const reportedRam = deviceMemoryGB !== undefined
-        ? deviceMemoryGB
-        : typeof navigator !== "undefined" &&
-            typeof navigator.deviceMemory === "number"
-            ? navigator.deviceMemory
-            : undefined;
+    const reportedRam = deviceMemoryGB !== undefined ? deviceMemoryGB : getBrowserDeviceMemoryGB();
     const clampedTarget = Math.min(model.contextWindow, model.maxContextWindow);
     if (reportedRam !== undefined &&
         reportedRam > 0 &&
@@ -1078,6 +1087,28 @@ function extractEntryIdentifiers(entry) {
     }
     return out;
 }
+let cachedRustOnlyApiCard = null;
+/**
+ * Returns `COACH_API_CARD` with its `WGSL ...` sections omitted (keeping 100%
+ * of the Rust prelude, enums, and methods). Used when neither the sketch,
+ * diagnostics, question, nor history mentions shaders so non-shader 8K prompts
+ * avoid prefilling ~3.1 KB of unused WGSL helpers.
+ */
+export function getRustOnlyApiCard() {
+    if (cachedRustOnlyApiCard !== null)
+        return cachedRustOnlyApiCard;
+    const sections = COACH_API_CARD.split("\n\n").filter((sec) => !sec.trimStart().startsWith("WGSL "));
+    cachedRustOnlyApiCard = sections.join("\n\n");
+    return cachedRustOnlyApiCard;
+}
+function hasShaderHintIdentifier(idents) {
+    for (const h of SHADER_HINT_IDENTIFIERS) {
+        if (idents.has(h)) {
+            return true;
+        }
+    }
+    return false;
+}
 function buildTrimmedApiCard(relevantIdents, budgetTokens) {
     if (budgetTokens <= 20)
         return "";
@@ -1091,13 +1122,7 @@ function buildTrimmedApiCard(relevantIdents, budgetTokens) {
     if (headerLines.length > 0) {
         headerLines[0] = "Hipparchia API Card (trimmed to relevant APIs):";
     }
-    let mentionsShader = false;
-    for (const h of SHADER_HINT_IDENTIFIERS) {
-        if (relevantIdents.has(h)) {
-            mentionsShader = true;
-            break;
-        }
-    }
+    const mentionsShader = hasShaderHintIdentifier(relevantIdents);
     const outLines = [];
     let usedTokens = 0;
     const tryPush = (line) => {
@@ -1460,24 +1485,29 @@ export function assembleCoachPrompt(ctx) {
     const apiCardBudget = Math.max(0, remaining - minDocReserve);
     let apiCardText = "";
     let apiCardTrimmed = false;
-    const fullApiCardCost = estimateTokens(`\n\n${COACH_API_CARD}`);
+    const idents = new Set();
+    collectIdentifiers(ctx.sketchSource, idents);
+    collectIdentifiers(ctx.question, idents);
+    for (const msg of historyMessages) {
+        collectIdentifiers(msg.content, idents);
+    }
+    if (ctx.focusedDiagnostic) {
+        collectIdentifiers(formatDiagnosticLine(ctx.focusedDiagnostic), idents);
+    }
+    for (const d of ctx.diagnostics.slice(0, 8)) {
+        collectIdentifiers(formatDiagnosticLine(d), idents);
+    }
+    const mentionsShader = hasShaderHintIdentifier(idents);
+    // Omit the ~3.1 KB WGSL sections on non-shader requests to avoid unnecessary
+    // prompt prefill on 8K models while keeping 100% of the Rust Hipparchia API.
+    const fullCandidateCard = mentionsShader ? COACH_API_CARD : getRustOnlyApiCard();
+    const fullApiCardCost = estimateTokens(`\n\n${fullCandidateCard}`);
     if (fullApiCardCost <= apiCardBudget) {
-        apiCardText = COACH_API_CARD;
+        apiCardText = fullCandidateCard;
+        apiCardTrimmed = !mentionsShader;
         remaining -= fullApiCardCost;
     }
     else if (apiCardBudget > 24) {
-        const idents = new Set();
-        collectIdentifiers(ctx.sketchSource, idents);
-        collectIdentifiers(ctx.question, idents);
-        for (const msg of historyMessages) {
-            collectIdentifiers(msg.content, idents);
-        }
-        if (ctx.focusedDiagnostic) {
-            collectIdentifiers(formatDiagnosticLine(ctx.focusedDiagnostic), idents);
-        }
-        for (const d of ctx.diagnostics.slice(0, 8)) {
-            collectIdentifiers(formatDiagnosticLine(d), idents);
-        }
         const trimmedCard = buildTrimmedApiCard(idents, Math.max(0, apiCardBudget - 2));
         if (trimmedCard) {
             const cost = estimateTokens(`\n\n${trimmedCard}`);
@@ -3139,7 +3169,12 @@ export class WebLlmCoachBackend {
         const stream = await this.engine.chat.completions.create(req);
         let accumulated = "";
         let sawReasoningContent = false;
+        let notifiedPrefillDone = false;
         for await (const chunk of stream) {
+            if (!notifiedPrefillDone) {
+                notifiedPrefillDone = true;
+                opts.onPrefillDone?.();
+            }
             if (opts.signal.aborted) {
                 this.interrupt();
                 break;

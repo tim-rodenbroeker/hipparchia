@@ -395,8 +395,27 @@ export function getAvailableCoachModels(baseUrl?: string): ReadonlyArray<CoachWe
   return COACH_WEB_MODELS.filter((m) => isCoachModelAvailable(m, effectiveBase));
 }
 
-export function defaultCoachModel(baseUrl?: string): CoachWebModel {
+function getBrowserDeviceMemoryGB(): number | undefined {
+  if (
+    typeof navigator !== "undefined" &&
+    typeof (navigator as Navigator & { deviceMemory?: number }).deviceMemory === "number"
+  ) {
+    return (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+  }
+  return undefined;
+}
+
+export function defaultCoachModel(
+  baseUrl?: string,
+  deviceMemoryGB?: number,
+): CoachWebModel {
   const available = getAvailableCoachModels(baseUrl);
+  const reportedRam =
+    deviceMemoryGB !== undefined ? deviceMemoryGB : getBrowserDeviceMemoryGB();
+  if (reportedRam !== undefined && reportedRam > 0 && reportedRam <= 8) {
+    const lighter = available.find((m) => m.note === "lighter");
+    if (lighter) return lighter;
+  }
   return available.find((m) => m.isDefault) ?? available[0] ?? COACH_WEB_MODELS[0];
 }
 
@@ -418,12 +437,14 @@ export function findCoachModel(
  * - Offered models are preserved.
  * - Previously downloaded retired models are preserved when the user already
  *   opted in so existing setups keep working until they switch or click [REMOVE].
- * - Fresh setups (not opted in, or no saved model) use the active default.
+ * - Fresh setups (not opted in, or no saved model) use the active default
+ *   (preferring the lighter model on <=8 GB RAM devices).
  */
 export function resolveInitialCoachModel(
   savedId: string | null | undefined,
   optedIn: boolean,
   baseUrl?: string,
+  deviceMemoryGB?: number,
 ): CoachWebModel {
   if (savedId) {
     const offered = getAvailableCoachModels(baseUrl).find((m) => m.id === savedId);
@@ -433,7 +454,7 @@ export function resolveInitialCoachModel(
       if (retired) return retired;
     }
   }
-  return defaultCoachModel(baseUrl);
+  return defaultCoachModel(baseUrl, deviceMemoryGB);
 }
 
 /**
@@ -445,12 +466,7 @@ export function resolveTargetContextWindow(
   deviceMemoryGB?: number,
 ): number {
   const reportedRam =
-    deviceMemoryGB !== undefined
-      ? deviceMemoryGB
-      : typeof navigator !== "undefined" &&
-          typeof (navigator as Navigator & { deviceMemory?: number }).deviceMemory === "number"
-        ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory
-        : undefined;
+    deviceMemoryGB !== undefined ? deviceMemoryGB : getBrowserDeviceMemoryGB();
   const clampedTarget = Math.min(model.contextWindow, model.maxContextWindow);
   if (
     reportedRam !== undefined &&
@@ -1278,6 +1294,32 @@ function extractEntryIdentifiers(entry: string): string[] {
   return out;
 }
 
+let cachedRustOnlyApiCard: string | null = null;
+
+/**
+ * Returns `COACH_API_CARD` with its `WGSL ...` sections omitted (keeping 100%
+ * of the Rust prelude, enums, and methods). Used when neither the sketch,
+ * diagnostics, question, nor history mentions shaders so non-shader 8K prompts
+ * avoid prefilling ~3.1 KB of unused WGSL helpers.
+ */
+export function getRustOnlyApiCard(): string {
+  if (cachedRustOnlyApiCard !== null) return cachedRustOnlyApiCard;
+  const sections = COACH_API_CARD.split("\n\n").filter(
+    (sec) => !sec.trimStart().startsWith("WGSL "),
+  );
+  cachedRustOnlyApiCard = sections.join("\n\n");
+  return cachedRustOnlyApiCard;
+}
+
+function hasShaderHintIdentifier(idents: ReadonlySet<string>): boolean {
+  for (const h of SHADER_HINT_IDENTIFIERS) {
+    if (idents.has(h)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function buildTrimmedApiCard(
   relevantIdents: Set<string>,
   budgetTokens: number,
@@ -1294,13 +1336,7 @@ function buildTrimmedApiCard(
     headerLines[0] = "Hipparchia API Card (trimmed to relevant APIs):";
   }
 
-  let mentionsShader = false;
-  for (const h of SHADER_HINT_IDENTIFIERS) {
-    if (relevantIdents.has(h)) {
-      mentionsShader = true;
-      break;
-    }
-  }
+  const mentionsShader = hasShaderHintIdentifier(relevantIdents);
 
   const outLines: string[] = [];
   let usedTokens = 0;
@@ -1705,23 +1741,29 @@ export function assembleCoachPrompt(ctx: CoachPromptContext): AssembledPrompt {
 
   let apiCardText = "";
   let apiCardTrimmed = false;
-  const fullApiCardCost = estimateTokens(`\n\n${COACH_API_CARD}`);
+  const idents = new Set<string>();
+  collectIdentifiers(ctx.sketchSource, idents);
+  collectIdentifiers(ctx.question, idents);
+  for (const msg of historyMessages) {
+    collectIdentifiers(msg.content, idents);
+  }
+  if (ctx.focusedDiagnostic) {
+    collectIdentifiers(formatDiagnosticLine(ctx.focusedDiagnostic), idents);
+  }
+  for (const d of ctx.diagnostics.slice(0, 8)) {
+    collectIdentifiers(formatDiagnosticLine(d), idents);
+  }
+
+  const mentionsShader = hasShaderHintIdentifier(idents);
+  // Omit the ~3.1 KB WGSL sections on non-shader requests to avoid unnecessary
+  // prompt prefill on 8K models while keeping 100% of the Rust Hipparchia API.
+  const fullCandidateCard = mentionsShader ? COACH_API_CARD : getRustOnlyApiCard();
+  const fullApiCardCost = estimateTokens(`\n\n${fullCandidateCard}`);
   if (fullApiCardCost <= apiCardBudget) {
-    apiCardText = COACH_API_CARD;
+    apiCardText = fullCandidateCard;
+    apiCardTrimmed = !mentionsShader;
     remaining -= fullApiCardCost;
   } else if (apiCardBudget > 24) {
-    const idents = new Set<string>();
-    collectIdentifiers(ctx.sketchSource, idents);
-    collectIdentifiers(ctx.question, idents);
-    for (const msg of historyMessages) {
-      collectIdentifiers(msg.content, idents);
-    }
-    if (ctx.focusedDiagnostic) {
-      collectIdentifiers(formatDiagnosticLine(ctx.focusedDiagnostic), idents);
-    }
-    for (const d of ctx.diagnostics.slice(0, 8)) {
-      collectIdentifiers(formatDiagnosticLine(d), idents);
-    }
     const trimmedCard = buildTrimmedApiCard(idents, Math.max(0, apiCardBudget - 2));
     if (trimmedCard) {
       const cost = estimateTokens(`\n\n${trimmedCard}`);
@@ -3290,6 +3332,8 @@ export interface CoachStreamOptions {
   prompt: AssembledPrompt;
   signal: AbortSignal;
   onDelta: (chunk: string) => void;
+  /** Optional hook invoked once when prompt prefill finishes and the first stream chunk arrives. */
+  onPrefillDone?: () => void;
   /** Optional pacing hook called between decode chunks so an animating WebGPU canvas can render smoothly. */
   paceDecode?: () => Promise<void>;
 }
@@ -3693,7 +3737,12 @@ export class WebLlmCoachBackend implements CoachBackend {
 
     let accumulated = "";
     let sawReasoningContent = false;
+    let notifiedPrefillDone = false;
     for await (const chunk of stream) {
+      if (!notifiedPrefillDone) {
+        notifiedPrefillDone = true;
+        opts.onPrefillDone?.();
+      }
       if (opts.signal.aborted) {
         this.interrupt();
         break;
