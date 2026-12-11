@@ -484,6 +484,27 @@ fn backup_sketch(sketches_dir: &Path, contents: &[u8]) -> io::Result<PathBuf> {
     }
 }
 
+/// Returns `<data_dir>/hipparchia-editor/sketches`.
+pub fn default_sketches_dir_in(data_dir: &Path) -> PathBuf {
+    data_dir.join("hipparchia-editor").join("sketches")
+}
+
+/// Returns the default sketches directory in the user's local app data folder.
+pub fn default_sketches_dir() -> PathBuf {
+    let data_dir = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir);
+    default_sketches_dir_in(&data_dir)
+}
+
+/// Returns `<data_dir>/hipparchia-editor/sketches/untitled.rs`.
+pub fn default_sketch_path_in(data_dir: &Path) -> PathBuf {
+    default_sketches_dir_in(data_dir).join("untitled.rs")
+}
+
+/// Returns the default starter sketch path (`.../hipparchia-editor/sketches/untitled.rs`).
+pub fn default_sketch_path() -> PathBuf {
+    default_sketches_dir().join("untitled.rs")
+}
+
 /// Creates (if needed) and returns a writable default sketch path when the
 /// editor is opened without a file argument.
 pub fn ensure_default_sketch_file() -> io::Result<PathBuf> {
@@ -499,9 +520,9 @@ pub fn ensure_default_sketch_file() -> io::Result<PathBuf> {
 /// next to `untitled.rs` and replaces it with `DEFAULT_SKETCH_SOURCE`.
 /// Files written for the current API (edited or unmodified) are left untouched.
 pub fn ensure_default_sketch_file_in(data_dir: &Path) -> io::Result<PathBuf> {
-    let base = data_dir.join("hipparchia-editor").join("sketches");
+    let base = default_sketches_dir_in(data_dir);
     fs::create_dir_all(&base)?;
-    let path = base.join("untitled.rs");
+    let path = default_sketch_path_in(data_dir);
     if path.exists() {
         let existing = match fs::read_to_string(&path) {
             Ok(text) => text,

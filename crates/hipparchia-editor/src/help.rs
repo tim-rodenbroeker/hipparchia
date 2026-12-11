@@ -20,6 +20,7 @@ const MIN_DESC_WIDTH: f32 = 80.0;
 /// Core shortcuts always provided by the editor host (supplemented by registered plugins).
 const CORE_SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl/Cmd+S", "Save & live-reload sketch"),
+    ("Ctrl/Cmd+Shift+S", "Save sketch as..."),
     ("Ctrl/Cmd+O", "Open sketch file (.rs)"),
     ("Ctrl/Cmd+N", "New sketch from template"),
     ("Ctrl/Cmd+2", "Focus Code editor pane"),

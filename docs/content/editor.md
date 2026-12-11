@@ -51,10 +51,11 @@ You can also pass a sketch path directly: `cargo run -p hipparchia-editor -- exa
 
 ## Opening and creating sketches
 
-Launching the editor without a file argument opens a writable starter sketch (`untitled.rs` in the app's local data directory).
+Launching the editor without a file argument reopens your last sketch, or opens the default starter sketch (`untitled.rs` in the `hipparchia-editor/sketches` folder inside your app local data directory). The status bar and window title show the active file's path (hover for the full path, or click `[SHOW]` to reveal it in Finder / File Explorer / your file manager).
 
 - Click `[OPEN]` or press `Ctrl/Cmd+O` to open any `.rs` sketch file.
 - Click `[NEW]` or press `Ctrl/Cmd+N` to create a new sketch (from the Minimal template in your My Sketches folder once one is configured, or via a save dialog).
+- Click `[SAVE AS]` or press `Ctrl/Cmd+Shift+S` to save a copy under a new `.rs` name and switch to it. The first `[SAVE]` (`Ctrl/Cmd+S`) on the default `untitled.rs` also prompts for a name so the starter file is not silently overwritten.
 - Press `Ctrl/Cmd+B` to show or hide the Explorer sidebar (hidden by default; `Ctrl/Cmd+1` opens and focuses it).
 
 The Explorer sidebar has three sections:
@@ -203,6 +204,7 @@ Press `F1` or `Ctrl/Cmd+/` at any time to open the built-in Help overlay.
 | Shortcut | Context | Action |
 |---|---|---|
 | `Ctrl/Cmd+S` | Global | Save & compile / live-reload sketch |
+| `Ctrl/Cmd+Shift+S` | Global | Save sketch as... |
 | `Ctrl/Cmd+O` | Global | Open sketch file (`.rs`) |
 | `Ctrl/Cmd+N` | Global | New sketch |
 | `Ctrl/Cmd+D` | Global | Duplicate active read-only example into My Sketches |

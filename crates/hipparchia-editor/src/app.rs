@@ -44,7 +44,9 @@ use crate::settings::{CoachEngine, EditorSettings};
 use crate::sidebar::{
     show_explorer, ActiveSidebarItem, ExplorerPlugin, ExplorerState, SidebarAction,
 };
-use crate::starter::{ensure_default_sketch_file, DEFAULT_SKETCH_SOURCE};
+use crate::starter::{
+    default_sketch_path, default_sketches_dir, ensure_default_sketch_file, DEFAULT_SKETCH_SOURCE,
+};
 use crate::syntax::{RustSyntaxHighlighter, SyntaxPlugin};
 use crate::theme::{
     apply_theme, install_embedded_font, thin_hrule, MonoPalette,
@@ -64,6 +66,7 @@ use eframe::egui::{
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -71,6 +74,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const SAVE_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
+const SAVE_AS_SHORTCUT: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S);
 const OPEN_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
 const NEW_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
 const EXPLORER_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
@@ -243,6 +248,9 @@ pub struct EditorApp {
 
     // Document & library state
     document: Option<DocumentSource>,
+    default_untitled_path: PathBuf,
+    default_untitled_confirmed: bool,
+    last_window_title: String,
     code: String,
     last_disk_contents: String,
     dirty: bool,
@@ -448,6 +456,8 @@ impl EditorApp {
             })
         });
 
+        let default_untitled_path = default_sketch_path();
+
         let mut app = Self {
             dark_mode,
             palette,
@@ -456,6 +466,9 @@ impl EditorApp {
             request_code_focus: false,
             help_open: false,
             document: None,
+            default_untitled_path,
+            default_untitled_confirmed: false,
+            last_window_title: String::new(),
             code: DEFAULT_SKETCH_SOURCE.to_string(),
             last_disk_contents: DEFAULT_SKETCH_SOURCE.to_string(),
             dirty: false,
@@ -524,12 +537,16 @@ impl EditorApp {
 
         app.maybe_trigger_update_check(UpdateCheckTrigger::Start, &cc.egui_ctx);
 
-        let target_path = options
-            .initial_path
-            .or_else(|| ensure_default_sketch_file().ok());
+        let target_path = resolve_startup_file(
+            options.initial_path,
+            app.settings.last_open_file.as_deref(),
+            &app.default_untitled_path,
+        )
+        .or_else(|| ensure_default_sketch_file().ok());
         if let Some(path) = target_path {
-            app.open_file(path, &cc.egui_ctx);
+            app.open_file_inner(path, &cc.egui_ctx, false);
         }
+        app.sync_window_title(&cc.egui_ctx);
 
         app
     }
@@ -610,6 +627,10 @@ impl EditorApp {
     }
 
     fn open_file(&mut self, path: PathBuf, ctx: &egui::Context) {
+        self.open_file_inner(path, ctx, true);
+    }
+
+    fn open_file_inner(&mut self, path: PathBuf, ctx: &egui::Context, persist_last_open: bool) {
         match fs::read_to_string(&path) {
             Ok(raw_contents) => {
                 let contents = raw_contents.replace("\r\n", "\n");
@@ -618,6 +639,7 @@ impl EditorApp {
                 self.last_disk_contents = contents;
                 self.dirty = false;
                 self.pending_external_contents = None;
+                self.default_untitled_confirmed = false;
                 self.autocomplete.close();
                 self.autocomplete.close_doc_popup();
                 self.compiler_diagnostics.clear();
@@ -631,12 +653,36 @@ impl EditorApp {
                 self.cancel_active_coach_request();
                 self.coach
                     .set_active_sketch(format!("file:{}", path.display()));
+                if persist_last_open {
+                    self.record_last_open_file(&path);
+                }
                 self.install_watcher(path, ctx);
                 self.trigger_current_build();
             }
             Err(e) => {
                 self.io_error = Some(format!("Could not open {}: {e}", path.display()));
+                self.output_state.open = true;
             }
+        }
+    }
+
+    fn record_last_open_file(&mut self, path: &Path) {
+        let next = if paths_match(path, &self.default_untitled_path) {
+            None
+        } else {
+            Some(path.to_path_buf())
+        };
+        if self.settings.last_open_file != next {
+            self.settings.last_open_file = next;
+            let _ = self.settings.save();
+        }
+    }
+
+    fn sync_window_title(&mut self, ctx: &egui::Context) {
+        let title = format_window_title(self.document.as_ref(), self.dirty);
+        if title != self.last_window_title {
+            self.last_window_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
     }
 
@@ -760,20 +806,16 @@ impl EditorApp {
         if self.is_read_only() {
             return;
         }
-        let path = match self.active_user_path() {
-            Some(p) => p.to_path_buf(),
-            None => match rfd::FileDialog::new()
-                .add_filter("Rust sketch", &["rs"])
-                .set_file_name("sketch.rs")
-                .save_file()
-            {
-                Some(p) => {
-                    self.document = Some(DocumentSource::UserFile(p.clone()));
-                    self.install_watcher(p.clone(), ctx);
-                    p
-                }
-                None => return,
-            },
+        if should_save_prompt_for_path(
+            self.active_user_path(),
+            Some(&self.default_untitled_path),
+            self.default_untitled_confirmed,
+        ) {
+            self.save_as_current_file(ctx);
+            return;
+        }
+        let Some(path) = self.active_user_path().map(Path::to_path_buf) else {
+            return;
         };
 
         match fs::write(&path, &self.code) {
@@ -787,8 +829,57 @@ impl EditorApp {
             }
             Err(e) => {
                 self.io_error = Some(format!("Failed to save {}: {e}", path.display()));
+                self.output_state.open = true;
             }
         }
+    }
+
+    fn save_as_current_file(&mut self, ctx: &egui::Context) {
+        let default_dir = default_sketches_dir();
+        let _ = fs::create_dir_all(&default_dir);
+
+        let suggested_name = suggested_save_as_file_name(self.document.as_ref());
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Save Sketch As")
+            .add_filter("Rust sketch", &["rs"])
+            .set_file_name(&suggested_name);
+
+        if let Some(dir) = default_save_as_directory(
+            self.active_user_path(),
+            &self.default_untitled_path,
+            self.settings.my_sketches_dir.as_deref(),
+            &default_dir,
+        ) {
+            dialog = dialog.set_directory(dir);
+        }
+
+        let Some(raw_path) = dialog.save_file() else {
+            return;
+        };
+        let dest_path = ensure_rs_extension(raw_path);
+        self.write_and_switch_to_path(dest_path, ctx);
+    }
+
+    fn write_and_switch_to_path(&mut self, dest_path: PathBuf, ctx: &egui::Context) {
+        if let Err(e) = fs::write(&dest_path, &self.code) {
+            self.io_error = Some(format!("Failed to save {}: {e}", dest_path.display()));
+            self.output_state.open = true;
+            return;
+        }
+
+        let saved_over_default = paths_match(&dest_path, &self.default_untitled_path);
+        self.io_error = None;
+        self.last_disk_contents = self.code.clone();
+        self.dirty = false;
+        self.pending_external_contents = None;
+        self.default_untitled_confirmed = saved_over_default;
+        self.document = Some(DocumentSource::UserFile(dest_path.clone()));
+        self.coach
+            .set_active_sketch(format!("file:{}", dest_path.display()));
+        self.record_last_open_file(&dest_path);
+        self.install_watcher(dest_path, ctx);
+        self.refresh_user_sketches();
+        self.trigger_current_build();
     }
 
     fn open_file_dialog(&mut self, ctx: &egui::Context) {
@@ -796,6 +887,17 @@ impl EditorApp {
         if let Some(dir) = &self.settings.my_sketches_dir {
             if dir.is_dir() {
                 dialog = dialog.set_directory(dir);
+            }
+        } else if let Some(parent) = self
+            .active_user_path()
+            .and_then(Path::parent)
+            .filter(|p| p.is_dir())
+        {
+            dialog = dialog.set_directory(parent);
+        } else {
+            let default_dir = default_sketches_dir();
+            if default_dir.is_dir() {
+                dialog = dialog.set_directory(default_dir);
             }
         }
         if let Some(path) = dialog.pick_file() {
@@ -805,22 +907,34 @@ impl EditorApp {
 
     fn new_sketch_action(&mut self, ctx: &egui::Context) {
         if let Some(minimal) = BUNDLED_TEMPLATES.first() {
-            if self.settings.my_sketches_dir.as_ref().is_some_and(|d| d.is_dir()) {
+            if self
+                .settings
+                .my_sketches_dir
+                .as_ref()
+                .is_some_and(|d| d.is_dir())
+            {
                 self.create_from_template(minimal, ctx);
                 return;
             }
         }
+        let default_dir = default_sketches_dir();
+        let _ = fs::create_dir_all(&default_dir);
         let mut dialog = rfd::FileDialog::new()
+            .set_title("New Sketch")
             .add_filter("Rust sketch", &["rs"])
             .set_file_name("my_sketch.rs");
         if let Some(dir) = &self.settings.my_sketches_dir {
             if dir.is_dir() {
                 dialog = dialog.set_directory(dir);
             }
+        } else if default_dir.is_dir() {
+            dialog = dialog.set_directory(&default_dir);
         }
-        if let Some(path) = dialog.save_file() {
+        if let Some(raw_path) = dialog.save_file() {
+            let path = ensure_rs_extension(raw_path);
             if let Err(e) = fs::write(&path, DEFAULT_SKETCH_SOURCE) {
                 self.io_error = Some(format!("Failed to create {}: {e}", path.display()));
+                self.output_state.open = true;
                 return;
             }
             self.refresh_user_sketches();
@@ -2444,7 +2558,9 @@ impl EditorApp {
         {
             self.help_open = !self.help_open;
         }
-        if ctx.input_mut(|i| i.consume_shortcut(&SAVE_SHORTCUT)) {
+        if ctx.input_mut(|i| i.consume_shortcut(&SAVE_AS_SHORTCUT)) {
+            self.save_as_current_file(ctx);
+        } else if ctx.input_mut(|i| i.consume_shortcut(&SAVE_SHORTCUT)) {
             self.save_current_file(ctx);
         }
         if ctx.input_mut(|i| i.consume_shortcut(&OPEN_SHORTCUT)) {
@@ -2524,18 +2640,34 @@ impl EditorApp {
             .frame(bar_frame)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new("[OPEN]").frame(false)).clicked() {
+                    if ui
+                        .add(egui::Button::new("[OPEN]").frame(false))
+                        .on_hover_text("Open sketch (Ctrl/Cmd+O)")
+                        .clicked()
+                    {
                         self.open_file_dialog(&ctx);
                     }
-                    if ui.add(egui::Button::new("[NEW]").frame(false)).clicked() {
+                    if ui
+                        .add(egui::Button::new("[NEW]").frame(false))
+                        .on_hover_text("New sketch (Ctrl/Cmd+N)")
+                        .clicked()
+                    {
                         self.new_sketch_action(&ctx);
                     }
                     let save_lbl = if self.dirty { "[SAVE*]" } else { "[SAVE]" };
                     if ui
                         .add_enabled(!self.is_read_only(), egui::Button::new(save_lbl).frame(false))
+                        .on_hover_text("Save & compile sketch (Ctrl/Cmd+S)")
                         .clicked()
                     {
                         self.save_current_file(&ctx);
+                    }
+                    if ui
+                        .add(egui::Button::new("[SAVE AS]").frame(false))
+                        .on_hover_text("Save sketch as... (Ctrl/Cmd+Shift+S)")
+                        .clicked()
+                    {
+                        self.save_as_current_file(&ctx);
                     }
                     if let Some(ex) = self.active_example() {
                         if ui.add(egui::Button::new("[DUP]").frame(false)).clicked() {
@@ -2648,29 +2780,13 @@ impl EditorApp {
             .fill(p.fg)
             .inner_margin(Margin::symmetric(8, 2));
 
+        let mut reveal_path: Option<PathBuf> = None;
+
         egui::Panel::bottom("vim_status_line")
             .frame(frame)
             .show(ui, |ui| {
                 ui.visuals_mut().override_text_color = Some(p.bg);
                 ui.horizontal(|ui| {
-                    let doc_label = match &self.document {
-                        Some(DocumentSource::UserFile(path)) => {
-                            let name = path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| "untitled.rs".to_string());
-                            if self.dirty {
-                                format!("{name} [+]")
-                            } else {
-                                name
-                            }
-                        }
-                        Some(DocumentSource::ReadOnlyExample(ex)) => {
-                            format!("{}.rs [RO]", ex.id)
-                        }
-                        None => "untitled.rs".to_string(),
-                    };
-
                     let build_text = if self.toolchain_status.toolchain().is_none() {
                         "NO TOOLCHAIN".to_string()
                     } else if self.runtime_error.is_some() {
@@ -2729,16 +2845,84 @@ impl EditorApp {
                         "LOOP:OFF"
                     };
 
-                    let left = format!("HIPPARCHIA | {doc_label} | {build_text}");
-                    ui.label(RichText::new(left).color(p.bg));
+                    let (ln, col) = self.cursor_line_col;
+                    let right =
+                        format!("{playback_text} | {loop_text} | Ln {ln}, Col {col} | F1:HELP");
+
+                    let has_user_file = self.active_user_path().is_some();
+                    let font_id = egui::TextStyle::Body.resolve(ui.style());
+                    let (char_w, right_w, fixed_left_w) = ui.fonts_mut(|fonts| {
+                        let cw = fonts.glyph_width(&font_id, 'M').max(6.0);
+                        let rw = fonts
+                            .layout_no_wrap(right.clone(), font_id.clone(), p.bg)
+                            .size()
+                            .x;
+                        let dirty_str = if self.dirty && has_user_file {
+                            " [+]"
+                        } else {
+                            ""
+                        };
+                        let show_str = if has_user_file { " [SHOW]" } else { "" };
+                        let fixed = format!("HIPPARCHIA | {dirty_str}{show_str} | {build_text}");
+                        let flw = fonts
+                            .layout_no_wrap(fixed, font_id.clone(), p.bg)
+                            .size()
+                            .x;
+                        (cw, rw, flw)
+                    });
+
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let budget_px =
+                        (ui.available_width() - right_w - fixed_left_w - 40.0).max(char_w * 12.0);
+                    let max_path_chars = ((budget_px / char_w).floor() as usize).max(12);
+
+                    ui.label(RichText::new("HIPPARCHIA |").color(p.bg));
+
+                    match &self.document {
+                        Some(DocumentSource::UserFile(path)) => {
+                            let full_display = path.display().to_string();
+                            let short = shorten_path_for_display(path);
+                            let shown = truncate_path_left(&short, max_path_chars);
+                            let path_text = if self.dirty {
+                                format!("{shown} [+]")
+                            } else {
+                                shown
+                            };
+                            ui.label(RichText::new(path_text).color(p.bg))
+                                .on_hover_text(full_display);
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("[SHOW]").color(p.bg))
+                                        .frame(false),
+                                )
+                                .on_hover_text(reveal_button_tooltip())
+                                .clicked()
+                            {
+                                reveal_path = Some(path.clone());
+                            }
+                        }
+                        Some(DocumentSource::ReadOnlyExample(ex)) => {
+                            ui.label(RichText::new(format!("{}.rs [RO]", ex.id)).color(p.bg));
+                        }
+                        None => {
+                            ui.label(RichText::new("untitled.rs").color(p.bg));
+                        }
+                    }
+
+                    ui.label(RichText::new(format!("| {build_text}")).color(p.bg));
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (ln, col) = self.cursor_line_col;
-                        let right = format!("{playback_text} | {loop_text} | Ln {ln}, Col {col} | F1:HELP");
                         ui.label(RichText::new(right).color(p.bg));
                     });
                 });
             });
+
+        if let Some(path) = reveal_path {
+            if let Err(err) = reveal_in_file_manager(&path) {
+                self.io_error = Some(err);
+                self.output_state.open = true;
+            }
+        }
     }
 
     fn render_sidebar(&mut self, ui: &mut egui::Ui) {
@@ -2813,6 +2997,7 @@ impl EditorApp {
             &self.diagnostics,
             missing_main_fix.as_deref(),
             &self.compiler_output,
+            self.io_error.as_deref(),
             self.runtime_error.as_deref(),
             self.gif_export_error.as_deref(),
             &self.sketch_logs,
@@ -3158,6 +3343,7 @@ impl eframe::App for EditorApp {
         self.check_update_triggers(&ctx, window_focused, window_visible);
         self.poll_wgsl_validation(&ctx);
         self.tick_playback(&ctx, window_active);
+        self.sync_window_title(&ctx);
 
         // Fixed terminal-grid layout: top bar, bottom status line, output pane,
         // left explorer tree, center code pane, optional right Coach pane, live pixel render pane.
@@ -3228,6 +3414,261 @@ impl Drop for EditorApp {
     fn drop(&mut self) {
         self.cancel_active_update_download();
         self.close_coach();
+    }
+}
+
+/// Enforces a lowercase `.rs` extension on a sketch save path.
+///
+/// Leaves `.rs` unchanged, normalizes `.RS` to `.rs`, and appends `.rs` when
+/// no `.rs` extension is present (preserving dots inside stems like `sketch.v2`).
+pub fn ensure_rs_extension(path: PathBuf) -> PathBuf {
+    let Some(file_name) = path.file_name() else {
+        return path;
+    };
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if ext == "rs" {
+            return path;
+        }
+        if ext.eq_ignore_ascii_case("rs") {
+            return path.with_extension("rs");
+        }
+    }
+    let trailing_dot = {
+        let name_lossy = file_name.to_string_lossy();
+        name_lossy.ends_with('.') && name_lossy != "." && name_lossy != ".."
+    };
+    let mut os = path.into_os_string();
+    if trailing_dot {
+        os.push("rs");
+    } else {
+        os.push(".rs");
+    }
+    PathBuf::from(os)
+}
+
+/// Formats `path` for display, shortening a leading `home_dir` prefix to `~`.
+pub fn shorten_path_with_home(path: &Path, home_dir: Option<&Path>) -> String {
+    if let Some(home) = home_dir {
+        if !home.as_os_str().is_empty() {
+            if path == home {
+                return "~".to_string();
+            }
+            if let Ok(rel) = path.strip_prefix(home) {
+                return format!("~{}{}", std::path::MAIN_SEPARATOR, rel.display());
+            }
+        }
+    }
+    path.display().to_string()
+}
+
+fn shorten_path_for_display(path: &Path) -> String {
+    shorten_path_with_home(path, dirs::home_dir().as_deref())
+}
+
+/// Truncates `display_path` from the left to at most `max_chars` characters,
+/// prefixing with `...` and snapping forward to a path separator when possible
+/// so trailing folder/file names remain readable.
+pub fn truncate_path_left(display_path: &str, max_chars: usize) -> String {
+    let total = display_path.chars().count();
+    if total <= max_chars {
+        return display_path.to_string();
+    }
+    if max_chars <= 3 {
+        return ".".repeat(max_chars);
+    }
+    let keep = max_chars - 3;
+    let skip = total - keep;
+    let tail_start = display_path
+        .char_indices()
+        .nth(skip)
+        .map(|(idx, _)| idx)
+        .unwrap_or(display_path.len());
+    let tail = &display_path[tail_start..];
+    if let Some(sep_pos) = tail.find(['/', '\\']) {
+        let after_sep = &tail[sep_pos..];
+        if after_sep.len() > 1 {
+            return format!("...{after_sep}");
+        }
+    }
+    format!("...{tail}")
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Returns `true` when plain `[SAVE]` (`Ctrl/Cmd+S`) should prompt with a Save As
+/// dialog instead of silently writing in place.
+///
+/// The first save of the default starter (`untitled.rs`) prompts for a name so
+/// users do not unknowingly overwrite the app-data starter file; sketches opened
+/// from any other path keep saving in place.
+pub fn should_save_prompt_for_path(
+    active_path: Option<&Path>,
+    default_untitled_path: Option<&Path>,
+    default_untitled_confirmed: bool,
+) -> bool {
+    let Some(active) = active_path else {
+        return true;
+    };
+    if default_untitled_confirmed {
+        return false;
+    }
+    default_untitled_path.is_some_and(|default_path| paths_match(active, default_path))
+}
+
+fn suggested_save_as_file_name(document: Option<&DocumentSource>) -> String {
+    match document {
+        Some(DocumentSource::UserFile(path)) => path
+            .file_name()
+            .map(|n| ensure_rs_extension(PathBuf::from(n)))
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "untitled.rs".to_string()),
+        Some(DocumentSource::ReadOnlyExample(ex)) => format!("{}.rs", ex.id),
+        None => "untitled.rs".to_string(),
+    }
+}
+
+fn default_save_as_directory(
+    active_path: Option<&Path>,
+    default_untitled_path: &Path,
+    my_sketches_dir: Option<&Path>,
+    default_sketches_dir: &Path,
+) -> Option<PathBuf> {
+    if let Some(path) = active_path {
+        if !paths_match(path, default_untitled_path) {
+            if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
+                return Some(parent.to_path_buf());
+            }
+        }
+    }
+    if let Some(dir) = my_sketches_dir.filter(|d| d.is_dir()) {
+        return Some(dir.to_path_buf());
+    }
+    if default_sketches_dir.is_dir() {
+        return Some(default_sketches_dir.to_path_buf());
+    }
+    active_path
+        .and_then(Path::parent)
+        .filter(|p| p.is_dir())
+        .map(Path::to_path_buf)
+}
+
+fn resolve_startup_file(
+    initial_path: Option<PathBuf>,
+    last_open_file: Option<&Path>,
+    default_untitled_path: &Path,
+) -> Option<PathBuf> {
+    if let Some(path) = initial_path {
+        return Some(path);
+    }
+    if let Some(last) = last_open_file {
+        if last.is_file() && !paths_match(last, default_untitled_path) {
+            return Some(last.to_path_buf());
+        }
+    }
+    None
+}
+
+fn format_window_title(document: Option<&DocumentSource>, dirty: bool) -> String {
+    format_window_title_with_home(document, dirty, dirs::home_dir().as_deref())
+}
+
+fn format_window_title_with_home(
+    document: Option<&DocumentSource>,
+    dirty: bool,
+    home_dir: Option<&Path>,
+) -> String {
+    match document {
+        Some(DocumentSource::UserFile(path)) => {
+            let short = shorten_path_with_home(path, home_dir);
+            let dirty_mark = if dirty { " *" } else { "" };
+            format!("Hipparchia Editor - {short}{dirty_mark}")
+        }
+        Some(DocumentSource::ReadOnlyExample(ex)) => {
+            format!("Hipparchia Editor - {}.rs [RO]", ex.id)
+        }
+        None => "Hipparchia Editor".to_string(),
+    }
+}
+
+fn reveal_button_tooltip() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "Reveal in Finder"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Show in File Explorer"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "Open folder in file manager"
+    }
+}
+
+fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("/usr/bin/open");
+        if path.exists() {
+            cmd.arg("-R").arg(path);
+        } else if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
+            cmd.arg(parent);
+        } else {
+            return Err(format!("File does not exist on disk: {}", path.display()));
+        }
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Could not reveal {} in Finder: {e}", path.display()))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let target_path = if path.exists() {
+            path
+        } else if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
+            parent
+        } else {
+            return Err(format!("File does not exist on disk: {}", path.display()));
+        };
+        let raw = target_path.display().to_string();
+        let cleaned = raw.strip_prefix(r"\\?\").unwrap_or(&raw).replace('"', "");
+        let mut cmd = Command::new("explorer.exe");
+        if target_path.is_dir() {
+            cmd.arg(&cleaned);
+        } else {
+            cmd.raw_arg(format!("/select,\"{cleaned}\""));
+        }
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Could not show {} in File Explorer: {e}", path.display()))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let folder = if path.is_dir() {
+            path
+        } else {
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+        };
+        if !folder.is_dir() {
+            return Err(format!("Folder does not exist on disk: {}", folder.display()));
+        }
+        Command::new("xdg-open")
+            .arg(folder)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Could not open folder {}: {e}", folder.display()))
     }
 }
 
@@ -3347,5 +3788,215 @@ mod tests {
             egui::TextureFilter::Nearest
         );
         assert_eq!(CANVAS_TEXTURE_OPTIONS.mipmap_mode, None);
+    }
+
+    #[test]
+    fn ensure_rs_extension_appends_or_normalizes_rs() {
+        assert_eq!(
+            ensure_rs_extension(PathBuf::from("sketches").join("waves.rs")),
+            PathBuf::from("sketches").join("waves.rs")
+        );
+        assert_eq!(
+            ensure_rs_extension(PathBuf::from("sketches").join("waves.RS")),
+            PathBuf::from("sketches").join("waves.rs")
+        );
+        assert_eq!(
+            ensure_rs_extension(PathBuf::from("sketches").join("waves")),
+            PathBuf::from("sketches").join("waves.rs")
+        );
+        assert_eq!(
+            ensure_rs_extension(PathBuf::from("sketches").join("waves.v2")),
+            PathBuf::from("sketches").join("waves.v2.rs")
+        );
+        assert_eq!(
+            ensure_rs_extension(PathBuf::from("sketches").join("waves.")),
+            PathBuf::from("sketches").join("waves.rs")
+        );
+    }
+
+    #[test]
+    fn shorten_path_with_home_replaces_prefix_only_at_boundary() {
+        let home = PathBuf::from("users").join("alice");
+        let inside = home
+            .join("Library")
+            .join("Application Support")
+            .join("hipparchia-editor")
+            .join("sketches")
+            .join("untitled.rs");
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(
+            shorten_path_with_home(&inside, Some(&home)),
+            format!(
+                "~{sep}Library{sep}Application Support{sep}hipparchia-editor{sep}sketches{sep}untitled.rs"
+            )
+        );
+        assert_eq!(shorten_path_with_home(&home, Some(&home)), "~");
+
+        // Must not partially match sibling home directories like `alice2`.
+        let sibling = PathBuf::from("users").join("alice2").join("sketch.rs");
+        assert_eq!(
+            shorten_path_with_home(&sibling, Some(&home)),
+            sibling.display().to_string()
+        );
+        assert_eq!(
+            shorten_path_with_home(&inside, None),
+            inside.display().to_string()
+        );
+    }
+
+    #[test]
+    fn truncate_path_left_preserves_short_paths_and_snaps_long_paths() {
+        let short = "~/sketches/waves.rs";
+        assert_eq!(truncate_path_left(short, 40), short);
+
+        let long = "~/Library/Application Support/hipparchia-editor/sketches/untitled.rs";
+        let truncated = truncate_path_left(long, 48);
+        assert_eq!(truncated, ".../hipparchia-editor/sketches/untitled.rs");
+        assert!(truncated.chars().count() <= 48);
+
+        // Long filename with no separator in kept tail still fits budget and handles UTF-8.
+        let utf8 = "~/dir/café_very_long_sketch_name.rs";
+        let tight = truncate_path_left(utf8, 18);
+        assert!(tight.starts_with("..."));
+        assert!(tight.ends_with(".rs"));
+        assert!(tight.chars().count() <= 18);
+
+        assert_eq!(truncate_path_left(long, 3), "...");
+        assert_eq!(truncate_path_left(long, 0), "");
+    }
+
+    #[test]
+    fn should_save_prompt_prompts_only_for_unconfirmed_default_or_missing_path() {
+        let default_untitled = PathBuf::from("app_data")
+            .join("hipparchia-editor")
+            .join("sketches")
+            .join("untitled.rs");
+        let named_in_default_dir = PathBuf::from("app_data")
+            .join("hipparchia-editor")
+            .join("sketches")
+            .join("waves.rs");
+        let untitled_elsewhere = PathBuf::from("projects").join("untitled.rs");
+
+        // No active file -> prompt
+        assert!(should_save_prompt_for_path(
+            None,
+            Some(&default_untitled),
+            false
+        ));
+        // First save on default untitled.rs -> prompt
+        assert!(should_save_prompt_for_path(
+            Some(&default_untitled),
+            Some(&default_untitled),
+            false
+        ));
+        // User explicitly confirmed saving to default untitled.rs -> save in place
+        assert!(!should_save_prompt_for_path(
+            Some(&default_untitled),
+            Some(&default_untitled),
+            true
+        ));
+        // Named file in default sketches dir -> save in place
+        assert!(!should_save_prompt_for_path(
+            Some(&named_in_default_dir),
+            Some(&default_untitled),
+            false
+        ));
+        // User's own untitled.rs in another folder -> save in place
+        assert!(!should_save_prompt_for_path(
+            Some(&untitled_elsewhere),
+            Some(&default_untitled),
+            false
+        ));
+    }
+
+    #[test]
+    fn default_save_as_directory_prefers_file_parent_then_my_sketches_then_default() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let default_dir = temp.path().join("default_sketches");
+        let my_dir = temp.path().join("my_sketches");
+        let custom_dir = temp.path().join("custom");
+        fs::create_dir_all(&default_dir).expect("mkdir default");
+        fs::create_dir_all(&my_dir).expect("mkdir my");
+        fs::create_dir_all(&custom_dir).expect("mkdir custom");
+
+        let default_untitled = default_dir.join("untitled.rs");
+        let custom_file = custom_dir.join("orbit.rs");
+
+        // Default untitled.rs without My Sketches -> default sketches folder.
+        assert_eq!(
+            default_save_as_directory(Some(&default_untitled), &default_untitled, None, &default_dir),
+            Some(default_dir.clone())
+        );
+        // Default untitled.rs with My Sketches configured -> My Sketches folder.
+        assert_eq!(
+            default_save_as_directory(
+                Some(&default_untitled),
+                &default_untitled,
+                Some(&my_dir),
+                &default_dir
+            ),
+            Some(my_dir.clone())
+        );
+        // Custom user file -> its own parent directory.
+        assert_eq!(
+            default_save_as_directory(
+                Some(&custom_file),
+                &default_untitled,
+                Some(&my_dir),
+                &default_dir
+            ),
+            Some(custom_dir)
+        );
+    }
+
+    #[test]
+    fn resolve_startup_file_prefers_cli_then_existing_last_open_non_default() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let default_untitled = temp.path().join("untitled.rs");
+        let saved = temp.path().join("waves.rs");
+        let missing = temp.path().join("deleted.rs");
+        let cli = temp.path().join("cli.rs");
+        fs::write(&default_untitled, DEFAULT_SKETCH_SOURCE).expect("write default");
+        fs::write(&saved, DEFAULT_SKETCH_SOURCE).expect("write saved");
+
+        assert_eq!(
+            resolve_startup_file(Some(cli.clone()), Some(&saved), &default_untitled),
+            Some(cli)
+        );
+        assert_eq!(
+            resolve_startup_file(None, Some(&saved), &default_untitled),
+            Some(saved)
+        );
+        // Default untitled.rs falls back to None so ensure_default_sketch_file runs.
+        assert_eq!(
+            resolve_startup_file(None, Some(&default_untitled), &default_untitled),
+            None
+        );
+        // Missing file falls back to None.
+        assert_eq!(
+            resolve_startup_file(None, Some(&missing), &default_untitled),
+            None
+        );
+    }
+
+    #[test]
+    fn format_window_title_shows_shortened_path_and_dirty_flag() {
+        let home = PathBuf::from("users").join("alice");
+        let sketch = home.join("sketches").join("waves.rs");
+        let sep = std::path::MAIN_SEPARATOR;
+        let doc = DocumentSource::UserFile(sketch);
+
+        assert_eq!(
+            format_window_title_with_home(Some(&doc), false, Some(&home)),
+            format!("Hipparchia Editor - ~{sep}sketches{sep}waves.rs")
+        );
+        assert_eq!(
+            format_window_title_with_home(Some(&doc), true, Some(&home)),
+            format!("Hipparchia Editor - ~{sep}sketches{sep}waves.rs *")
+        );
+        assert_eq!(
+            format_window_title_with_home(None, false, Some(&home)),
+            "Hipparchia Editor"
+        );
     }
 }
