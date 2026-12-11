@@ -11,7 +11,7 @@ pub const HIPPARCHIA_GIT_URL: &str = "https://github.com/timrodenbroeker/hipparc
 pub const HIPPARCHIA_GIT_BRANCH: &str = "main";
 /// Optional environment variable pointing to a local `hipparchia-sketch` crate directory.
 pub const SKETCH_CRATE_DIR_ENV: &str = "HIPPARCHIA_SKETCH_CRATE_DIR";
-const SKETCH_CRATE_NAME: &str = "hipparchia_user_sketch";
+const SKETCH_CRATE_PREFIX: &str = "hipparchia_sketch";
 
 /// Source used for the `hipparchia-sketch` dependency in generated per-sketch
 /// Cargo projects.
@@ -106,6 +106,7 @@ impl CompilerConfig {
 #[derive(Debug, Clone)]
 pub struct BuildRequest {
     pub request_id: u64,
+    pub generation: u64,
     pub sketch_path: PathBuf,
     pub assets_dir: PathBuf,
 }
@@ -115,10 +116,12 @@ pub struct BuildRequest {
 pub enum BuildEvent {
     Started {
         request_id: u64,
+        generation: u64,
         sketch_path: PathBuf,
     },
     Succeeded {
         request_id: u64,
+        generation: u64,
         sketch_path: PathBuf,
         assets_dir: PathBuf,
         wasm_bytes: Vec<u8>,
@@ -128,6 +131,7 @@ pub enum BuildEvent {
     },
     Failed {
         request_id: u64,
+        generation: u64,
         sketch_path: PathBuf,
         summary: String,
         output: String,
@@ -201,10 +205,10 @@ impl BuildWorker {
         }
     }
 
-    /// Enqueues a build of `sketch_path`. If another build is currently running,
-    /// this request replaces any unstarted pending request so only the latest
-    /// edit is built next.
-    pub fn trigger_build(&self, sketch_path: PathBuf, assets_dir: PathBuf) -> u64 {
+    /// Enqueues a build of `sketch_path` tagged with `generation`. If another build
+    /// is currently running, this request replaces any unstarted pending request so
+    /// only the latest edit or loaded sketch is built next.
+    pub fn trigger_build(&self, generation: u64, sketch_path: PathBuf, assets_dir: PathBuf) -> u64 {
         let mut id_guard = self.next_id.lock().unwrap();
         let request_id = *id_guard;
         *id_guard += 1;
@@ -214,11 +218,20 @@ impl BuildWorker {
         let mut guard = lock.lock().unwrap();
         guard.pending = Some(BuildRequest {
             request_id,
+            generation,
             sketch_path,
             assets_dir,
         });
         cvar.notify_one();
         request_id
+    }
+
+    /// Drops any unstarted queued build request (for example when switching sketches).
+    pub fn cancel_pending(&self) {
+        let (lock, _) = &*self.queue;
+        if let Ok(mut guard) = lock.lock() {
+            guard.pending = None;
+        }
     }
 }
 
@@ -258,6 +271,7 @@ fn worker_loop(
 
         let _ = event_tx.send(BuildEvent::Started {
             request_id: req.request_id,
+            generation: req.generation,
             sketch_path: req.sketch_path.clone(),
         });
         on_event();
@@ -266,6 +280,7 @@ fn worker_loop(
         let event = match compile_sketch(&toolchain, &config, &req.sketch_path) {
             Ok(ok) => BuildEvent::Succeeded {
                 request_id: req.request_id,
+                generation: req.generation,
                 sketch_path: req.sketch_path,
                 assets_dir: req.assets_dir,
                 wasm_bytes: ok.wasm_bytes,
@@ -275,6 +290,7 @@ fn worker_loop(
             },
             Err(fail) => BuildEvent::Failed {
                 request_id: req.request_id,
+                generation: req.generation,
                 sketch_path: req.sketch_path,
                 summary: fail.summary,
                 output: fail.output,
@@ -303,19 +319,26 @@ pub fn compile_sketch(
     })?;
 
     let project_dir = config.sketch_project_dir(sketch_path);
+    let crate_name = sketch_crate_name(sketch_path);
     let target_dir = config.shared_target_dir();
 
-    prepare_project(&project_dir, config, &source).map_err(|e| CompileFailure {
-        summary: format!("Failed to prepare build project: {e}"),
-        output: format!("Project setup error in {}: {e}", project_dir.display()),
-        diagnostics: Vec::new(),
-    })?;
+    let project_changed =
+        prepare_project(&project_dir, config, &crate_name, &source).map_err(|e| CompileFailure {
+            summary: format!("Failed to prepare build project: {e}"),
+            output: format!("Project setup error in {}: {e}", project_dir.display()),
+            diagnostics: Vec::new(),
+        })?;
 
     fs::create_dir_all(&target_dir).map_err(|e| CompileFailure {
         summary: format!("Failed to create target cache dir: {e}"),
         output: format!("Could not create {}: {e}", target_dir.display()),
         diagnostics: Vec::new(),
     })?;
+
+    let wasm_path = expected_wasm_path(&target_dir, &crate_name);
+    if project_changed {
+        let _ = fs::remove_file(&wasm_path);
+    }
 
     let mut cmd = toolchain.cargo_command();
     cmd.arg("build")
@@ -370,7 +393,6 @@ pub fn compile_sketch(
         });
     }
 
-    let wasm_path = expected_wasm_path(&target_dir);
     let wasm_bytes = fs::read(&wasm_path).map_err(|e| CompileFailure {
         summary: format!("Compiled wasm artifact not found: {e}"),
         output: format!(
@@ -388,21 +410,31 @@ pub fn compile_sketch(
     })
 }
 
-fn expected_wasm_path(target_dir: &Path) -> PathBuf {
+fn sketch_crate_name(sketch_path: &Path) -> String {
+    let hash = stable_path_hash(sketch_path);
+    format!("{SKETCH_CRATE_PREFIX}_{hash:016x}")
+}
+
+fn expected_wasm_path(target_dir: &Path, crate_name: &str) -> PathBuf {
     target_dir
         .join(WASM_TARGET)
         .join("debug")
-        .join(format!("{SKETCH_CRATE_NAME}.wasm"))
+        .join(format!("{crate_name}.wasm"))
 }
 
-fn prepare_project(project_dir: &Path, config: &CompilerConfig, source: &str) -> io::Result<()> {
+fn prepare_project(
+    project_dir: &Path,
+    config: &CompilerConfig,
+    crate_name: &str,
+    source: &str,
+) -> io::Result<bool> {
     let src_dir = project_dir.join("src");
     fs::create_dir_all(&src_dir)?;
 
-    let cargo_toml = generate_cargo_toml(config, source);
-    write_if_changed(&project_dir.join("Cargo.toml"), &cargo_toml)?;
-    write_if_changed(&src_dir.join("main.rs"), source)?;
-    Ok(())
+    let cargo_toml = generate_cargo_toml(config, crate_name, source);
+    let toml_changed = write_if_changed(&project_dir.join("Cargo.toml"), &cargo_toml)?;
+    let src_changed = write_if_changed(&src_dir.join("main.rs"), source)?;
+    Ok(toml_changed || src_changed)
 }
 
 fn resolve_sketch_crate_source(
@@ -513,7 +545,7 @@ fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     path
 }
 
-fn generate_cargo_toml(config: &CompilerConfig, source: &str) -> String {
+fn generate_cargo_toml(config: &CompilerConfig, crate_name: &str, source: &str) -> String {
     let source_fields = match &config.sketch_source {
         SketchCrateSource::LocalPath(path) => {
             format!("path = {}", toml_basic_string(&path.to_string_lossy()))
@@ -535,7 +567,7 @@ fn generate_cargo_toml(config: &CompilerConfig, source: &str) -> String {
         r#"[workspace]
 
 [package]
-name = "{SKETCH_CRATE_NAME}"
+name = "{crate_name}"
 version = "0.1.0"
 edition = "2021"
 
@@ -566,13 +598,14 @@ fn uses_hipparchia_sketch_ident(source: &str) -> bool {
     source.contains("hipparchia_sketch::") || source.contains("extern crate hipparchia_sketch")
 }
 
-fn write_if_changed(path: &Path, content: &str) -> io::Result<()> {
+fn write_if_changed(path: &Path, content: &str) -> io::Result<bool> {
     if let Ok(existing) = fs::read_to_string(path) {
         if existing == content {
-            return Ok(());
+            return Ok(false);
         }
     }
-    fs::write(path, content)
+    fs::write(path, content)?;
+    Ok(true)
 }
 
 fn stable_path_hash(path: &Path) -> u64 {
@@ -612,12 +645,13 @@ mod tests {
             HIPPARCHIA_GIT_URL,
             "https://github.com/timrodenbroeker/hipparchia.git"
         );
-        let default_toml = generate_cargo_toml(&cfg, DEFAULT_SKETCH_SOURCE);
+        let default_toml = generate_cargo_toml(&cfg, "hipparchia_sketch_test", DEFAULT_SKETCH_SOURCE);
         assert!(default_toml.contains("hipparchia = { package = \"hipparchia-sketch\""));
         assert!(default_toml.contains(HIPPARCHIA_GIT_URL));
         assert!(default_toml.contains(HIPPARCHIA_GIT_BRANCH));
 
-        let sketch_toml = generate_cargo_toml(&cfg, "use hipparchia_sketch::prelude::*;");
+        let sketch_toml =
+            generate_cargo_toml(&cfg, "hipparchia_sketch_test", "use hipparchia_sketch::prelude::*;");
         assert!(sketch_toml.contains("hipparchia-sketch = {"));
         assert!(!sketch_toml.contains("hipparchia = {"));
     }
@@ -746,7 +780,7 @@ mod tests {
             )),
             ..CompilerConfig::default()
         };
-        let toml = generate_cargo_toml(&cfg, DEFAULT_SKETCH_SOURCE);
+        let toml = generate_cargo_toml(&cfg, "hipparchia_sketch_test", DEFAULT_SKETCH_SOURCE);
         assert!(toml.contains("[workspace]"));
         assert!(toml.contains(
             r#"hipparchia = { package = "hipparchia-sketch", path = "C:\\work\\hipparchia\\crates\\hipparchia-sketch" }"#
@@ -1119,5 +1153,60 @@ sketch!(EditorShaderDemo);
         assert_eq!((frame.width, frame.height), (32, 32));
         // Black background inverted by shader with mix_amt = 1.0 -> white (255)
         assert_eq!(&frame.rgba[0..4], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn switching_between_sketches_in_shared_target_dir_never_returns_stale_wasm() {
+        let toolchain = match ToolchainResolver::default().resolve() {
+            ToolchainStatus::Ready(toolchain) => toolchain,
+            other => panic!("expected wasm32-unknown-unknown toolchain, got: {other:?}"),
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let sketch_a = temp.path().join("sketch_a.rs");
+        let sketch_b = temp.path().join("sketch_b.rs");
+        fs::write(
+            &sketch_a,
+            "use hipparchia::prelude::*;\nfn draw() { size(16, 16); background(0); }\nsketch!(fn draw);\n",
+        )
+        .expect("write sketch_a");
+        fs::write(
+            &sketch_b,
+            "use hipparchia::prelude::*;\nfn draw() { size(16, 16); background(127); }\nsketch!(fn draw);\n",
+        )
+        .expect("write sketch_b");
+
+        let config = CompilerConfig {
+            cache_root: temp.path().join("cache"),
+            ..CompilerConfig::default()
+        };
+
+        let render_first_pixel = |path: &Path| -> [u8; 4] {
+            let build = compile_sketch(&toolchain, &config, path).expect("compile sketch");
+            let mut runner = SketchRunner::new(&build.wasm_bytes, temp.path()).expect("load wasm");
+            runner.setup().expect("setup");
+            runner.step().expect("step");
+            let rgba = runner.frame().rgba;
+            [rgba[0], rgba[1], rgba[2], rgba[3]]
+        };
+
+        // Compile A, switch to B, switch back to A, switch back to B without editing either file.
+        let px_a1 = render_first_pixel(&sketch_a);
+        let px_b1 = render_first_pixel(&sketch_b);
+        let px_a2 = render_first_pixel(&sketch_a);
+        let px_b2 = render_first_pixel(&sketch_b);
+
+        assert_ne!(
+            px_a1, px_b1,
+            "opening a second sketch must render its own pixels rather than the previous sketch"
+        );
+        assert_eq!(
+            px_a2, px_a1,
+            "re-opening the first sketch must render the first sketch, not the second"
+        );
+        assert_eq!(
+            px_b2, px_b1,
+            "re-opening the second sketch must render the second sketch, not the first"
+        );
     }
 }

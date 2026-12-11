@@ -284,7 +284,13 @@ pub struct EditorApp {
     build_state: BuildUiState,
     compiler_output: String,
     sketch_logs: VecDeque<String>,
+    sketch_generation: u64,
+    latest_requested_build_id: u64,
     latest_applied_build_id: u64,
+    #[cfg(test)]
+    test_build_requests: Option<Vec<(u64, u64, PathBuf)>>,
+    #[cfg(test)]
+    test_next_build_id: u64,
     output_state: OutputPaneState,
 
     // File watcher
@@ -496,7 +502,13 @@ impl EditorApp {
             build_state: BuildUiState::Idle,
             compiler_output: String::new(),
             sketch_logs: VecDeque::new(),
+            sketch_generation: 0,
+            latest_requested_build_id: 0,
             latest_applied_build_id: 0,
+            #[cfg(test)]
+            test_build_requests: None,
+            #[cfg(test)]
+            test_next_build_id: 1,
             output_state: OutputPaneState::default(),
             watcher: None,
             watch_tx,
@@ -589,6 +601,9 @@ impl EditorApp {
 
     fn recheck_toolchain(&mut self, ctx: &egui::Context) {
         self.toolchain_status = ToolchainResolver::discover().resolve();
+        self.sketch_generation = self.sketch_generation.wrapping_add(1);
+        self.latest_requested_build_id = 0;
+        self.latest_applied_build_id = 0;
         self.build_worker = self.toolchain_status.toolchain().cloned().map(|tc| {
             let ctx_clone = ctx.clone();
             BuildWorker::spawn(
@@ -626,6 +641,76 @@ impl EditorApp {
         }
     }
 
+    /// Shared entry point for every sketch-loading path (file open, Explorer,
+    /// templates, [NEW], Save As switch, examples, startup). Invalidates any
+    /// in-flight build, resets the live runtime and preview, loads the normalized
+    /// text cleanly, and immediately triggers a background compile and run.
+    fn load_sketch(
+        &mut self,
+        document: DocumentSource,
+        raw_contents: String,
+        ctx: Option<&egui::Context>,
+    ) {
+        let contents = raw_contents.replace("\r\n", "\n");
+
+        self.sketch_generation = self.sketch_generation.wrapping_add(1);
+        self.latest_requested_build_id = 0;
+        self.latest_applied_build_id = 0;
+        if let Some(worker) = &self.build_worker {
+            worker.cancel_pending();
+        }
+
+        // Reset live runtime, preview texture, playback, and previous build/error state.
+        self.active_sketch = None;
+        self.runtime_error = None;
+        self.playing = true;
+        self.paused_at_duration = false;
+        self.last_step_tick = None;
+        self.accumulator = Duration::ZERO;
+        self.frame_timestamps.clear();
+        self.sketch_logs.clear();
+        self.compiler_output.clear();
+        self.gif_export_error = None;
+        self.build_state = BuildUiState::Idle;
+
+        self.io_error = None;
+        self.code = contents.clone();
+        self.last_disk_contents = contents;
+        self.dirty = false;
+        self.pending_external_contents = None;
+        self.default_untitled_confirmed = false;
+        self.autocomplete.close();
+        self.autocomplete.close_doc_popup();
+        self.compiler_diagnostics.clear();
+        self.wgsl_checker.clear();
+        self.wgsl_checker.check_now(&self.code);
+        self.refresh_merged_diagnostics();
+        self.pending_jump = None;
+        self.highlighted_line = None;
+        self.cursor_line_col = (1, 1);
+        self.output_state.selected_idx = 0;
+
+        self.cancel_active_coach_request();
+        match &document {
+            DocumentSource::UserFile(path) => {
+                self.coach
+                    .set_active_sketch(format!("file:{}", path.display()));
+                if let Some(ctx) = ctx {
+                    self.install_watcher(path.clone(), ctx);
+                } else {
+                    self.watcher = None;
+                }
+            }
+            DocumentSource::ReadOnlyExample(example) => {
+                self.watcher = None;
+                self.coach
+                    .set_active_sketch(format!("example:{}", example.id));
+            }
+        }
+        self.document = Some(document);
+        self.trigger_current_build();
+    }
+
     fn open_file(&mut self, path: PathBuf, ctx: &egui::Context) {
         self.open_file_inner(path, ctx, true);
     }
@@ -633,31 +718,14 @@ impl EditorApp {
     fn open_file_inner(&mut self, path: PathBuf, ctx: &egui::Context, persist_last_open: bool) {
         match fs::read_to_string(&path) {
             Ok(raw_contents) => {
-                let contents = raw_contents.replace("\r\n", "\n");
-                self.io_error = None;
-                self.code = contents.clone();
-                self.last_disk_contents = contents;
-                self.dirty = false;
-                self.pending_external_contents = None;
-                self.default_untitled_confirmed = false;
-                self.autocomplete.close();
-                self.autocomplete.close_doc_popup();
-                self.compiler_diagnostics.clear();
-                self.wgsl_checker.clear();
-                self.wgsl_checker.check_now(&self.code);
-                self.refresh_merged_diagnostics();
-                self.pending_jump = None;
-                self.highlighted_line = None;
-                self.cursor_line_col = (1, 1);
-                self.document = Some(DocumentSource::UserFile(path.clone()));
-                self.cancel_active_coach_request();
-                self.coach
-                    .set_active_sketch(format!("file:{}", path.display()));
+                self.load_sketch(
+                    DocumentSource::UserFile(path.clone()),
+                    raw_contents,
+                    Some(ctx),
+                );
                 if persist_last_open {
                     self.record_last_open_file(&path);
                 }
-                self.install_watcher(path, ctx);
-                self.trigger_current_build();
             }
             Err(e) => {
                 self.io_error = Some(format!("Could not open {}: {e}", path.display()));
@@ -687,27 +755,11 @@ impl EditorApp {
     }
 
     fn open_example(&mut self, example: &'static BundledExample) {
-        let normalized = example.source.replace("\r\n", "\n");
-        self.io_error = None;
-        self.code = normalized.clone();
-        self.last_disk_contents = normalized;
-        self.dirty = false;
-        self.pending_external_contents = None;
-        self.watcher = None;
-        self.autocomplete.close();
-        self.autocomplete.close_doc_popup();
-        self.compiler_diagnostics.clear();
-        self.wgsl_checker.clear();
-        self.wgsl_checker.check_now(&self.code);
-        self.refresh_merged_diagnostics();
-        self.pending_jump = None;
-        self.highlighted_line = None;
-        self.cursor_line_col = (1, 1);
-        self.document = Some(DocumentSource::ReadOnlyExample(example));
-        self.cancel_active_coach_request();
-        self.coach
-            .set_active_sketch(format!("example:{}", example.id));
-        self.trigger_current_build();
+        self.load_sketch(
+            DocumentSource::ReadOnlyExample(example),
+            example.source.to_string(),
+            None,
+        );
     }
 
     fn pick_my_sketches_folder(&mut self) -> Option<PathBuf> {
@@ -868,18 +920,15 @@ impl EditorApp {
         }
 
         let saved_over_default = paths_match(&dest_path, &self.default_untitled_path);
-        self.io_error = None;
-        self.last_disk_contents = self.code.clone();
-        self.dirty = false;
-        self.pending_external_contents = None;
+        let saved_code = self.code.clone();
+        self.load_sketch(
+            DocumentSource::UserFile(dest_path.clone()),
+            saved_code,
+            Some(ctx),
+        );
         self.default_untitled_confirmed = saved_over_default;
-        self.document = Some(DocumentSource::UserFile(dest_path.clone()));
-        self.coach
-            .set_active_sketch(format!("file:{}", dest_path.display()));
         self.record_last_open_file(&dest_path);
-        self.install_watcher(dest_path, ctx);
         self.refresh_user_sketches();
-        self.trigger_current_build();
     }
 
     fn open_file_dialog(&mut self, ctx: &egui::Context) {
@@ -943,21 +992,18 @@ impl EditorApp {
     }
 
     fn trigger_current_build(&mut self) {
-        let Some(worker) = &self.build_worker else {
-            return;
-        };
         let Some(doc) = &self.document else {
             return;
         };
 
-        match doc {
+        let (sketch_path, assets_dir) = match doc {
             DocumentSource::UserFile(path) => {
                 let assets_dir = path
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or_else(|| Path::new("."))
                     .to_path_buf();
-                worker.trigger_build(path.clone(), assets_dir);
+                (path.clone(), assets_dir)
             }
             DocumentSource::ReadOnlyExample(example) => {
                 let sketch_path =
@@ -981,7 +1027,22 @@ impl EditorApp {
                         Err(_) => self.compiler_config.cache_root.clone(),
                     },
                 };
-                worker.trigger_build(sketch_path, assets_dir);
+                (sketch_path, assets_dir)
+            }
+        };
+
+        if let Some(worker) = &self.build_worker {
+            let request_id = worker.trigger_build(self.sketch_generation, sketch_path, assets_dir);
+            self.latest_requested_build_id = request_id;
+            self.build_state = BuildUiState::Building;
+        } else {
+            #[cfg(test)]
+            if let Some(log) = &mut self.test_build_requests {
+                let request_id = self.test_next_build_id;
+                self.test_next_build_id += 1;
+                self.latest_requested_build_id = request_id;
+                self.build_state = BuildUiState::Building;
+                log.push((request_id, self.sketch_generation, sketch_path));
             }
         }
     }
@@ -2279,11 +2340,21 @@ impl EditorApp {
     fn poll_build_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.build_rx.try_recv() {
             match ev {
-                BuildEvent::Started { .. } => {
+                BuildEvent::Started {
+                    request_id,
+                    generation,
+                    ..
+                } => {
+                    if generation != self.sketch_generation
+                        || request_id < self.latest_requested_build_id
+                    {
+                        continue;
+                    }
                     self.build_state = BuildUiState::Building;
                 }
                 BuildEvent::Succeeded {
                     request_id,
+                    generation,
                     assets_dir,
                     wasm_bytes,
                     output,
@@ -2291,7 +2362,10 @@ impl EditorApp {
                     duration,
                     ..
                 } => {
-                    if request_id < self.latest_applied_build_id {
+                    if generation != self.sketch_generation
+                        || request_id < self.latest_requested_build_id
+                        || request_id < self.latest_applied_build_id
+                    {
                         continue;
                     }
                     self.latest_applied_build_id = request_id;
@@ -2339,15 +2413,20 @@ impl EditorApp {
                 }
                 BuildEvent::Failed {
                     request_id,
+                    generation,
                     summary,
                     output,
                     diagnostics,
                     duration,
                     ..
                 } => {
-                    if request_id < self.latest_applied_build_id {
+                    if generation != self.sketch_generation
+                        || request_id < self.latest_requested_build_id
+                        || request_id < self.latest_applied_build_id
+                    {
                         continue;
                     }
+                    self.latest_applied_build_id = request_id;
                     self.compiler_output = output;
                     self.compiler_diagnostics = diagnostics;
                     self.refresh_merged_diagnostics();
@@ -2359,7 +2438,8 @@ impl EditorApp {
                     } else {
                         OutputTab::Problems
                     };
-                    // Intentionally keep `self.active_sketch` running uninterrupted.
+                    // Intentionally keep `self.active_sketch` running uninterrupted
+                    // when a save fails on the current sketch (fresh loads already cleared it).
                 }
             }
         }
@@ -3090,6 +3170,7 @@ impl EditorApp {
                                     self.pending_external_contents = None;
                                     self.wgsl_checker.check_now(&self.code);
                                     self.refresh_merged_diagnostics();
+                                    self.trigger_current_build();
                                 }
                                 if ui.button("[KEEP]").clicked() {
                                     self.pending_external_contents = None;
@@ -3998,5 +4079,453 @@ mod tests {
             format_window_title_with_home(None, false, Some(&home)),
             "Hipparchia Editor"
         );
+    }
+
+    fn new_test_app(cache_root: PathBuf) -> EditorApp {
+        let (build_tx, build_rx) = mpsc::channel();
+        let (watch_tx, watch_rx) = mpsc::channel();
+        let (gif_tx, gif_rx) = mpsc::channel();
+        let (coach_tx, coach_rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
+        let default_untitled_path = cache_root.join("untitled.rs");
+
+        EditorApp {
+            dark_mode: true,
+            palette: MonoPalette::for_mode(true),
+            plugins: PluginRegistry::default(),
+            focused_pane: FocusedPane::Code,
+            request_code_focus: false,
+            help_open: false,
+            document: None,
+            default_untitled_path,
+            default_untitled_confirmed: false,
+            last_window_title: String::new(),
+            code: String::new(),
+            last_disk_contents: String::new(),
+            dirty: false,
+            pending_external_contents: None,
+            io_error: None,
+            cursor_line_col: (1, 1),
+            settings: EditorSettings::default(),
+            sidebar_open: false,
+            explorer_state: ExplorerState::default(),
+            user_sketches: Vec::new(),
+            bundled_assets_dir: None,
+            syntax_enabled: true,
+            highlighter: RustSyntaxHighlighter::default(),
+            autocomplete: AutocompleteState::default(),
+            wgsl_checker: LiveWgslChecker::default(),
+            compiler_diagnostics: Vec::new(),
+            diagnostics: Vec::new(),
+            pending_jump: None,
+            highlighted_line: None,
+            toolchain_status: ToolchainStatus::Error("test harness".to_string()),
+            compiler_config: CompilerConfig {
+                cache_root,
+                ..CompilerConfig::default()
+            },
+            build_worker: None,
+            build_tx,
+            build_rx,
+            build_state: BuildUiState::Idle,
+            compiler_output: String::new(),
+            sketch_logs: VecDeque::new(),
+            sketch_generation: 0,
+            latest_requested_build_id: 0,
+            latest_applied_build_id: 0,
+            test_build_requests: Some(Vec::new()),
+            test_next_build_id: 1,
+            output_state: OutputPaneState::default(),
+            watcher: None,
+            watch_tx,
+            watch_rx,
+            active_sketch: None,
+            runtime_error: None,
+            playing: true,
+            loop_playback: true,
+            paused_at_duration: false,
+            last_step_tick: None,
+            accumulator: Duration::ZERO,
+            frame_timestamps: VecDeque::new(),
+            export_fps: DEFAULT_EXPORT_FPS,
+            export_frames: DEFAULT_EXPORT_FRAMES,
+            gif_exporting: false,
+            gif_export_error: None,
+            gif_tx,
+            gif_rx,
+            gif_preview: None,
+            gif_preview_open: false,
+            pending_auto_export_gif: None,
+            coach_allowed: false,
+            coach: CoachPaneState::default(),
+            coach_sidecar: None,
+            coach_tx,
+            coach_rx,
+            update_config: UpdateConfig::runtime(),
+            update_ui: UpdateUiState::default(),
+            update_tx,
+            update_rx,
+            no_update_check: true,
+            update_check_in_flight: false,
+            last_focus_update_check: None,
+            last_update_check_attempt: None,
+            prev_window_focused: None,
+            prev_window_visible: None,
+        }
+    }
+
+    fn compiled_test_wasms() -> &'static (Vec<u8>, Vec<u8>) {
+        use crate::compiler::compile_sketch;
+        use std::sync::OnceLock;
+
+        static WASMS: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+        WASMS.get_or_init(|| {
+            let toolchain = match ToolchainResolver::default().resolve() {
+                ToolchainStatus::Ready(tc) => tc,
+                other => panic!("expected wasm32-unknown-unknown toolchain, got {other:?}"),
+            };
+            let temp = tempfile::tempdir().expect("tempdir");
+            let config = CompilerConfig {
+                cache_root: temp.path().join("cache"),
+                ..CompilerConfig::default()
+            };
+            let dark_path = temp.path().join("dark.rs");
+            let bright_path = temp.path().join("bright.rs");
+            fs::write(
+                &dark_path,
+                "use hipparchia::prelude::*;\nfn draw() { size(8, 8); background(0); }\nsketch!(fn draw);\n",
+            )
+            .expect("write dark.rs");
+            fs::write(
+                &bright_path,
+                "use hipparchia::prelude::*;\nfn draw() { size(8, 8); background(127); }\nsketch!(fn draw);\n",
+            )
+            .expect("write bright.rs");
+
+            let dark = compile_sketch(&toolchain, &config, &dark_path)
+                .expect("compile dark sketch")
+                .wasm_bytes;
+            let bright = compile_sketch(&toolchain, &config, &bright_path)
+                .expect("compile bright sketch")
+                .wasm_bytes;
+            (dark, bright)
+        })
+    }
+
+    #[test]
+    fn load_sketch_while_compile_in_flight_ignores_stale_results_and_applies_new_load() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let ctx = egui::Context::default();
+        let (dark_wasm, bright_wasm) = compiled_test_wasms();
+        let mut app = new_test_app(temp.path().join("cache"));
+
+        let path_a = temp.path().join("a.rs");
+        let path_b = temp.path().join("b.rs");
+
+        // Load sketch A -> build 1 in flight for generation 1.
+        app.load_sketch(
+            DocumentSource::UserFile(path_a.clone()),
+            "// sketch A\n".to_string(),
+            None,
+        );
+        let (req_a, gen_a, _) = app.test_build_requests.as_ref().unwrap()[0].clone();
+        assert_eq!(gen_a, 1);
+        assert_eq!(app.build_state, BuildUiState::Building);
+
+        // Before sketch A finishes compiling, load sketch B -> generation 2.
+        app.load_sketch(
+            DocumentSource::UserFile(path_b.clone()),
+            "// sketch B\n".to_string(),
+            None,
+        );
+        let (req_b, gen_b, _) = app.test_build_requests.as_ref().unwrap()[1].clone();
+        assert_eq!(gen_b, 2);
+        assert_eq!(app.code, "// sketch B\n");
+        assert!(!app.dirty);
+        assert!(app.active_sketch.is_none());
+        assert_eq!(app.build_state, BuildUiState::Building);
+
+        // Stale events from sketch A (Started, Failed, Succeeded) must all be ignored.
+        app.build_tx
+            .send(BuildEvent::Started {
+                request_id: req_a,
+                generation: gen_a,
+                sketch_path: path_a.clone(),
+            })
+            .unwrap();
+        app.build_tx
+            .send(BuildEvent::Failed {
+                request_id: req_a,
+                generation: gen_a,
+                sketch_path: path_a.clone(),
+                summary: "stale failure".to_string(),
+                output: "stale error output".to_string(),
+                diagnostics: vec![CompilerDiagnostic {
+                    severity: crate::diagnostics::DiagnosticSeverity::Error,
+                    code: Some("E0308".to_string()),
+                    message: "stale".to_string(),
+                    label: None,
+                    notes: Vec::new(),
+                    line_start: 1,
+                    line_end: 1,
+                    column_start: 1,
+                    column_end: 2,
+                    rendered: "stale".to_string(),
+                }],
+                duration: Duration::from_millis(10),
+            })
+            .unwrap();
+        app.build_tx
+            .send(BuildEvent::Succeeded {
+                request_id: req_a,
+                generation: gen_a,
+                sketch_path: path_a,
+                assets_dir: temp.path().to_path_buf(),
+                wasm_bytes: dark_wasm.clone(),
+                output: "stale ok".to_string(),
+                diagnostics: Vec::new(),
+                duration: Duration::from_millis(10),
+            })
+            .unwrap();
+
+        app.poll_build_events(&ctx);
+        assert!(
+            app.active_sketch.is_none(),
+            "stale compile result must not replace preview of newer load"
+        );
+        assert_eq!(app.build_state, BuildUiState::Building);
+        assert!(app.compiler_diagnostics.is_empty());
+        assert!(app.compiler_output.is_empty());
+
+        // Matching result for sketch B applies cleanly and populates the live preview.
+        app.build_tx
+            .send(BuildEvent::Succeeded {
+                request_id: req_b,
+                generation: gen_b,
+                sketch_path: path_b,
+                assets_dir: temp.path().to_path_buf(),
+                wasm_bytes: bright_wasm.clone(),
+                output: String::new(),
+                diagnostics: Vec::new(),
+                duration: Duration::from_millis(25),
+            })
+            .unwrap();
+        app.poll_build_events(&ctx);
+
+        let sketch = app.active_sketch.as_ref().expect("sketch B should be active");
+        assert!(sketch.texture.is_some());
+        assert_eq!(sketch.runner.frame().rgba[0], 255);
+        assert!(matches!(app.build_state, BuildUiState::Ready { .. }));
+    }
+
+    #[test]
+    fn load_sketch_with_same_text_as_before_resets_runtime_and_triggers_compile() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let ctx = egui::Context::default();
+        let (dark_wasm, _) = compiled_test_wasms();
+        let mut app = new_test_app(temp.path().join("cache"));
+
+        let same_text = "use hipparchia::prelude::*;\nfn draw() { background(0); }\nsketch!(fn draw);\n";
+        let path_a = temp.path().join("first.rs");
+        let path_b = temp.path().join("second.rs");
+
+        app.load_sketch(
+            DocumentSource::UserFile(path_a.clone()),
+            same_text.to_string(),
+            None,
+        );
+        let (req1, gen1, _) = app.test_build_requests.as_ref().unwrap()[0].clone();
+        app.build_tx
+            .send(BuildEvent::Succeeded {
+                request_id: req1,
+                generation: gen1,
+                sketch_path: path_a,
+                assets_dir: temp.path().to_path_buf(),
+                wasm_bytes: dark_wasm.clone(),
+                output: String::new(),
+                diagnostics: Vec::new(),
+                duration: Duration::from_millis(12),
+            })
+            .unwrap();
+        app.poll_build_events(&ctx);
+        assert!(app.active_sketch.is_some());
+        assert!(matches!(app.build_state, BuildUiState::Ready { .. }));
+
+        // Load another file with the exact same source text.
+        app.load_sketch(
+            DocumentSource::UserFile(path_b.clone()),
+            same_text.to_string(),
+            None,
+        );
+        let reqs = app.test_build_requests.as_ref().unwrap();
+        assert_eq!(reqs.len(), 2, "loading identical text must still trigger a compile");
+        assert_eq!(reqs[1].1, gen1 + 1);
+        assert_eq!(reqs[1].2, path_b);
+        assert!(app.active_sketch.is_none());
+        assert!(!app.dirty);
+        assert_eq!(app.build_state, BuildUiState::Building);
+    }
+
+    #[test]
+    fn load_sketch_after_error_state_clears_errors_and_triggers_compile() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut app = new_test_app(temp.path().join("cache"));
+
+        app.dirty = true;
+        app.playing = false;
+        app.paused_at_duration = true;
+        app.io_error = Some("previous io error".to_string());
+        app.runtime_error = Some("previous panic".to_string());
+        app.gif_export_error = Some("previous gif error".to_string());
+        app.compiler_output = "error[E0308]: mismatched types".to_string();
+        app.sketch_logs.push_back("old log line".to_string());
+        app.compiler_diagnostics.push(CompilerDiagnostic {
+            severity: crate::diagnostics::DiagnosticSeverity::Error,
+            code: Some("E0308".to_string()),
+            message: "mismatched types".to_string(),
+            label: None,
+            notes: Vec::new(),
+            line_start: 1,
+            line_end: 1,
+            column_start: 1,
+            column_end: 2,
+            rendered: "error".to_string(),
+        });
+        app.refresh_merged_diagnostics();
+        app.build_state = BuildUiState::Failed {
+            summary: "Build failed (1 error)".to_string(),
+            duration: Duration::from_millis(50),
+        };
+
+        let next_path = temp.path().join("clean.rs");
+        app.load_sketch(
+            DocumentSource::UserFile(next_path.clone()),
+            "use hipparchia::prelude::*;\r\nfn draw() { background(0); }\r\nsketch!(fn draw);\r\n"
+                .to_string(),
+            None,
+        );
+
+        assert_eq!(
+            app.code,
+            "use hipparchia::prelude::*;\nfn draw() { background(0); }\nsketch!(fn draw);\n"
+        );
+        assert_eq!(app.last_disk_contents, app.code);
+        assert!(!app.dirty);
+        assert!(app.playing);
+        assert!(!app.paused_at_duration);
+        assert!(app.io_error.is_none());
+        assert!(app.runtime_error.is_none());
+        assert!(app.gif_export_error.is_none());
+        assert!(app.compiler_output.is_empty());
+        assert!(app.compiler_diagnostics.is_empty());
+        assert!(app.diagnostics.is_empty());
+        assert!(app.sketch_logs.is_empty());
+        assert!(app.active_sketch.is_none());
+        assert_eq!(app.build_state, BuildUiState::Building);
+        assert_eq!(app.test_build_requests.as_ref().unwrap().len(), 1);
+        assert_eq!(app.test_build_requests.as_ref().unwrap()[0].2, next_path);
+    }
+
+    #[test]
+    fn open_file_and_open_example_share_load_sketch_reset_and_build_trigger() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let ctx = egui::Context::default();
+        let (dark_wasm, _) = compiled_test_wasms();
+        let mut app = new_test_app(temp.path().join("cache"));
+
+        let user_path = temp.path().join("user_sketch.rs");
+        fs::write(&user_path, "// user sketch\n").expect("write user sketch");
+        app.open_file_inner(user_path.clone(), &ctx, false);
+        assert_eq!(app.active_user_path(), Some(user_path.as_path()));
+        assert!(app.watcher.is_some());
+        assert!(!app.dirty);
+        assert_eq!(app.build_state, BuildUiState::Building);
+        let (req1, gen1, _) = app.test_build_requests.as_ref().unwrap()[0].clone();
+
+        app.build_tx
+            .send(BuildEvent::Succeeded {
+                request_id: req1,
+                generation: gen1,
+                sketch_path: user_path,
+                assets_dir: temp.path().to_path_buf(),
+                wasm_bytes: dark_wasm.clone(),
+                output: String::new(),
+                diagnostics: Vec::new(),
+                duration: Duration::from_millis(10),
+            })
+            .unwrap();
+        app.poll_build_events(&ctx);
+        assert!(app.active_sketch.is_some());
+
+        let example = crate::library::BUNDLED_EXAMPLES
+            .first()
+            .expect("bundled examples exist");
+        app.open_example(example);
+        assert!(app.is_read_only());
+        assert!(app.watcher.is_none());
+        assert!(app.active_sketch.is_none());
+        assert!(!app.dirty);
+        assert_eq!(app.sketch_generation, gen1 + 1);
+        assert_eq!(app.build_state, BuildUiState::Building);
+        assert_eq!(app.test_build_requests.as_ref().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn save_as_write_and_switch_uses_load_sketch_and_preserves_save_as_state() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let ctx = egui::Context::default();
+        let (dark_wasm, _) = compiled_test_wasms();
+        let mut app = new_test_app(temp.path().join("cache"));
+
+        // Start from a running sketch with dirty edits.
+        let orig_path = temp.path().join("orig.rs");
+        app.load_sketch(
+            DocumentSource::UserFile(orig_path.clone()),
+            "// orig\n".to_string(),
+            None,
+        );
+        let (req1, gen1, _) = app.test_build_requests.as_ref().unwrap()[0].clone();
+        app.build_tx
+            .send(BuildEvent::Succeeded {
+                request_id: req1,
+                generation: gen1,
+                sketch_path: orig_path,
+                assets_dir: temp.path().to_path_buf(),
+                wasm_bytes: dark_wasm.clone(),
+                output: String::new(),
+                diagnostics: Vec::new(),
+                duration: Duration::from_millis(10),
+            })
+            .unwrap();
+        app.poll_build_events(&ctx);
+        assert!(app.active_sketch.is_some());
+
+        app.code = "// saved copy\n".to_string();
+        app.dirty = true;
+
+        // Save As to a new path (pre-set last_open_file so test does not touch user settings file).
+        let dest_path = temp.path().join("saved_copy.rs");
+        app.settings.last_open_file = Some(dest_path.clone());
+        app.write_and_switch_to_path(dest_path.clone(), &ctx);
+
+        assert_eq!(fs::read_to_string(&dest_path).unwrap(), "// saved copy\n");
+        assert_eq!(app.active_user_path(), Some(dest_path.as_path()));
+        assert!(!app.dirty);
+        assert!(!app.default_untitled_confirmed);
+        assert!(app.active_sketch.is_none());
+        assert!(app.watcher.is_some());
+        assert_eq!(app.sketch_generation, gen1 + 1);
+        assert_eq!(app.build_state, BuildUiState::Building);
+        assert_eq!(app.test_build_requests.as_ref().unwrap().len(), 2);
+        assert_eq!(app.test_build_requests.as_ref().unwrap()[1].2, dest_path);
+
+        // Save As over default_untitled_path sets default_untitled_confirmed = true.
+        let untitled_path = app.default_untitled_path.clone();
+        fs::create_dir_all(untitled_path.parent().unwrap()).unwrap();
+        app.settings.last_open_file = None;
+        app.write_and_switch_to_path(untitled_path.clone(), &ctx);
+        assert!(app.default_untitled_confirmed);
+        assert_eq!(app.active_user_path(), Some(untitled_path.as_path()));
+        assert_eq!(app.sketch_generation, gen1 + 2);
     }
 }
