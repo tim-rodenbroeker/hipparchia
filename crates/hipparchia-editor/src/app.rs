@@ -171,6 +171,29 @@ enum DocumentSource {
 
 const CANVAS_TEXTURE_OPTIONS: TextureOptions = TextureOptions::NEAREST;
 
+fn map_canvas_mouse(
+    pos: egui::Pos2,
+    rect: egui::Rect,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> Option<(f32, f32)> {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return None;
+    }
+    let nx = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0) * canvas_width as f32;
+    let ny = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0) * canvas_height as f32;
+    Some((nx, ny))
+}
+
+fn apply_mouse_to_runner(runner: &mut SketchRunner, mouse: Option<(f32, f32, bool)>) {
+    if let Some((mx, my, pressed)) = mouse {
+        let frame = runner.frame();
+        let cx = mx.clamp(0.0, frame.width as f32);
+        let cy = my.clamp(0.0, frame.height as f32);
+        runner.set_mouse(cx, cy, pressed);
+    }
+}
+
 struct ActiveSketch {
     runner: SketchRunner,
     wasm_bytes: Vec<u8>,
@@ -181,9 +204,15 @@ struct ActiveSketch {
 }
 
 impl ActiveSketch {
-    fn from_wasm(wasm_bytes: Vec<u8>, assets_dir: PathBuf) -> Result<Self, SketchError> {
+    fn from_wasm(
+        wasm_bytes: Vec<u8>,
+        assets_dir: PathBuf,
+        initial_mouse: Option<(f32, f32, bool)>,
+    ) -> Result<Self, SketchError> {
         let mut runner = SketchRunner::new(&wasm_bytes, &assets_dir)?;
+        apply_mouse_to_runner(&mut runner, initial_mouse);
         runner.setup()?;
+        apply_mouse_to_runner(&mut runner, initial_mouse);
         runner.step()?;
         let frame = runner.frame();
         let canvas_width = frame.width;
@@ -198,9 +227,11 @@ impl ActiveSketch {
         })
     }
 
-    fn restart(&mut self) -> Result<(), SketchError> {
+    fn restart(&mut self, initial_mouse: Option<(f32, f32, bool)>) -> Result<(), SketchError> {
         self.runner.reset()?;
+        apply_mouse_to_runner(&mut self.runner, initial_mouse);
         self.runner.setup()?;
+        apply_mouse_to_runner(&mut self.runner, initial_mouse);
         self.runner.step()?;
         let frame = self.runner.frame();
         self.canvas_width = frame.width;
@@ -307,6 +338,8 @@ pub struct EditorApp {
     last_step_tick: Option<Instant>,
     accumulator: Duration,
     frame_timestamps: VecDeque<Instant>,
+    last_mouse_pos: Option<(f32, f32)>,
+    canvas_pointer_down: bool,
 
     // GIF export & preview
     export_fps: u16,
@@ -521,6 +554,8 @@ impl EditorApp {
             last_step_tick: None,
             accumulator: Duration::ZERO,
             frame_timestamps: VecDeque::new(),
+            last_mouse_pos: None,
+            canvas_pointer_down: false,
             export_fps: DEFAULT_EXPORT_FPS,
             export_frames: DEFAULT_EXPORT_FRAMES,
             gif_exporting: false,
@@ -662,6 +697,7 @@ impl EditorApp {
 
         // Reset live runtime, preview texture, playback, and previous build/error state.
         self.active_sketch = None;
+        self.canvas_pointer_down = false;
         self.runtime_error = None;
         self.playing = true;
         self.paused_at_duration = false;
@@ -2375,7 +2411,8 @@ impl EditorApp {
                     self.highlighted_line = None;
                     self.build_state = BuildUiState::Ready { duration };
 
-                    match ActiveSketch::from_wasm(wasm_bytes, assets_dir) {
+                    let initial_mouse = self.remembered_mouse(ctx);
+                    match ActiveSketch::from_wasm(wasm_bytes, assets_dir, initial_mouse) {
                         Ok(mut sketch) => {
                             sketch.sync_texture(ctx);
                             self.drain_sketch_logs(&mut sketch.runner);
@@ -2454,6 +2491,12 @@ impl EditorApp {
         }
     }
 
+    fn remembered_mouse(&self, ctx: &egui::Context) -> Option<(f32, f32, bool)> {
+        let (mx, my) = self.last_mouse_pos?;
+        let pressed = self.canvas_pointer_down && ctx.input(|i| i.pointer.primary_down());
+        Some((mx, my, pressed))
+    }
+
     /// Drives the live preview strictly at the sketch's own FPS, and never
     /// schedules repaints when paused, unfocused, minimized, or idle.
     fn tick_playback(&mut self, ctx: &egui::Context, window_active: bool) {
@@ -2462,6 +2505,7 @@ impl EditorApp {
             return;
         }
 
+        let initial_mouse = self.remembered_mouse(ctx);
         let Some(sketch) = self.active_sketch.as_mut() else {
             return;
         };
@@ -2486,7 +2530,7 @@ impl EditorApp {
 
             if sketch.runner.should_exit() {
                 if self.loop_playback {
-                    if let Err(err) = sketch.restart() {
+                    if let Err(err) = sketch.restart(initial_mouse) {
                         self.runtime_error = Some(err.to_string());
                         self.playing = false;
                         self.output_state.open = true;
@@ -2529,11 +2573,12 @@ impl EditorApp {
     }
 
     fn step_once(&mut self, ctx: &egui::Context) {
+        let initial_mouse = self.remembered_mouse(ctx);
         let Some(sketch) = self.active_sketch.as_mut() else {
             return;
         };
         let step_result = if sketch.runner.should_exit() && self.loop_playback {
-            sketch.restart()
+            sketch.restart(initial_mouse)
         } else {
             sketch.runner.step()
         };
@@ -2559,10 +2604,11 @@ impl EditorApp {
     }
 
     fn restart_sketch(&mut self, ctx: &egui::Context) {
+        let initial_mouse = self.remembered_mouse(ctx);
         let Some(sketch) = self.active_sketch.as_mut() else {
             return;
         };
-        match sketch.restart() {
+        match sketch.restart(initial_mouse) {
             Ok(()) => {
                 sketch.sync_texture(ctx);
                 let logs = sketch.runner.take_logs();
@@ -3365,14 +3411,12 @@ impl EditorApp {
                                             self.focused_pane = FocusedPane::Render;
                                         }
                                         if let Some(pos) = response.hover_pos() {
-                                            let rect = response.rect;
-                                            if rect.width() > 0.0 && rect.height() > 0.0 {
-                                                let nx = ((pos.x - rect.left()) / rect.width())
-                                                    .clamp(0.0, 1.0)
-                                                    * sketch.canvas_width as f32;
-                                                let ny = ((pos.y - rect.top()) / rect.height())
-                                                    .clamp(0.0, 1.0)
-                                                    * sketch.canvas_height as f32;
+                                            if let Some((nx, ny)) = map_canvas_mouse(
+                                                pos,
+                                                response.rect,
+                                                sketch.canvas_width,
+                                                sketch.canvas_height,
+                                            ) {
                                                 let pressed =
                                                     ui.input(|i| i.pointer.primary_down());
                                                 mouse_update = Some((nx, ny, pressed));
@@ -3391,10 +3435,19 @@ impl EditorApp {
                         }
                     },
                 );
-                if let (Some(sketch), Some((mx, my, pressed))) =
-                    (self.active_sketch.as_mut(), mouse_update)
-                {
-                    sketch.runner.set_mouse(mx, my, pressed);
+                if let Some((mx, my, pressed)) = mouse_update {
+                    self.last_mouse_pos = Some((mx, my));
+                    self.canvas_pointer_down = pressed;
+                    if let Some(sketch) = self.active_sketch.as_mut() {
+                        sketch.runner.set_mouse(mx, my, pressed);
+                    }
+                } else if self.canvas_pointer_down && !ctx.input(|i| i.pointer.primary_down()) {
+                    self.canvas_pointer_down = false;
+                    if let (Some(sketch), Some((mx, my))) =
+                        (self.active_sketch.as_mut(), self.last_mouse_pos)
+                    {
+                        sketch.runner.set_mouse(mx, my, false);
+                    }
                 }
             });
     }
@@ -4147,6 +4200,8 @@ mod tests {
             last_step_tick: None,
             accumulator: Duration::ZERO,
             frame_timestamps: VecDeque::new(),
+            last_mouse_pos: None,
+            canvas_pointer_down: false,
             export_fps: DEFAULT_EXPORT_FPS,
             export_frames: DEFAULT_EXPORT_FRAMES,
             gif_exporting: false,
@@ -4527,5 +4582,25 @@ mod tests {
         assert!(app.default_untitled_confirmed);
         assert_eq!(app.active_user_path(), Some(untitled_path.as_path()));
         assert_eq!(app.sketch_generation, gen1 + 2);
+    }
+
+    #[test]
+    fn map_canvas_mouse_uses_top_left_origin_canvas_pixels_and_clamps() {
+        // Letterboxed & zoomed canvas image rect positioned at (100, 50) with display size 256x128
+        // representing a 64x32 canvas (4x scale).
+        let rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(256.0, 128.0));
+
+        // Top-left corner -> (0, 0)
+        assert_eq!(map_canvas_mouse(egui::pos2(100.0, 50.0), rect, 64, 32), Some((0.0, 0.0)));
+        // Middle of first pixel (0, 0): 2px into a 4px-wide displayed pixel -> (0.5, 0.5)
+        assert_eq!(map_canvas_mouse(egui::pos2(102.0, 52.0), rect, 64, 32), Some((0.5, 0.5)));
+        // Bottom-right corner -> (width, height)
+        assert_eq!(map_canvas_mouse(egui::pos2(356.0, 178.0), rect, 64, 32), Some((64.0, 32.0)));
+        // Outside rect clamps to canvas edges
+        assert_eq!(map_canvas_mouse(egui::pos2(80.0, 200.0), rect, 64, 32), Some((0.0, 32.0)));
+        assert_eq!(map_canvas_mouse(egui::pos2(400.0, 10.0), rect, 64, 32), Some((64.0, 0.0)));
+        // Zero-sized rect returns None
+        let empty = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(0.0, 128.0));
+        assert_eq!(map_canvas_mouse(egui::pos2(100.0, 50.0), empty, 64, 32), None);
     }
 }

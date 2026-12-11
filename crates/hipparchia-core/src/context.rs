@@ -413,12 +413,16 @@ impl Context {
     /// `mouse_x`/`mouse_y` (called by the window runner on cursor movement).
     /// `win_w`/`win_h` is the window's inner size in physical pixels; scaling
     /// by the actual window size (not the zoom factor) keeps the mapping
-    /// correct on HiDPI displays.
+    /// correct on HiDPI displays. Values outside the window are clamped to
+    /// `0.0..=width` and `0.0..=height`.
     pub fn set_mouse_physical(&mut self, px: f64, py: f64, win_w: u32, win_h: u32) {
-        let sx = win_w as f64 / self.canvas.0.max(1) as f64;
-        let sy = win_h as f64 / self.canvas.1.max(1) as f64;
-        self.mouse_x = (px / sx) as f32;
-        self.mouse_y = (py / sy) as f32;
+        if win_w == 0 || win_h == 0 || !px.is_finite() || !py.is_finite() {
+            return;
+        }
+        let nx = (px / win_w as f64).clamp(0.0, 1.0);
+        let ny = (py / win_h as f64).clamp(0.0, 1.0);
+        self.mouse_x = (nx * self.canvas.0 as f64) as f32;
+        self.mouse_y = (ny * self.canvas.1 as f64) as f32;
     }
 
     /// Loaded image textures cached on this context.
@@ -530,15 +534,59 @@ mod tests {
         assert_eq!((h.mouse_x, h.mouse_y), (0.0, 0.0));
         assert!(!h.mouse_pressed);
         h.set_canvas(64, 32);
+        // top-left origin
+        h.set_mouse_physical(0.0, 0.0, 128, 64);
+        assert_eq!((h.mouse_x, h.mouse_y), (0.0, 0.0));
+        // middle of the first pixel (0, 0) at zoom(2): physical (1, 1) -> canvas (0.5, 0.5)
+        h.set_mouse_physical(1.0, 1.0, 128, 64);
+        assert_eq!((h.mouse_x, h.mouse_y), (0.5, 0.5));
         // window = canvas * zoom(2): 128x64 physical at scale 1.0
         h.set_mouse_physical(64.0, 16.0, 128, 64);
         assert_eq!((h.mouse_x, h.mouse_y), (32.0, 8.0));
         // HiDPI: same canvas, double-resolution window 256x128
+        h.set_mouse_physical(2.0, 2.0, 256, 128);
+        assert_eq!((h.mouse_x, h.mouse_y), (0.5, 0.5));
         h.set_mouse_physical(128.0, 32.0, 256, 128);
         assert_eq!((h.mouse_x, h.mouse_y), (32.0, 8.0));
         // window corner maps to the canvas corner
         h.set_mouse_physical(256.0, 128.0, 256, 128);
         assert_eq!((h.mouse_x, h.mouse_y), (64.0, 32.0));
+        // out-of-bounds physical positions clamp to 0..=width and 0..=height
+        h.set_mouse_physical(-20.0, 500.0, 256, 128);
+        assert_eq!((h.mouse_x, h.mouse_y), (0.0, 32.0));
+        h.set_mouse_physical(400.0, -5.0, 256, 128);
+        assert_eq!((h.mouse_x, h.mouse_y), (64.0, 0.0));
+        // zero window size is ignored without producing NaN/inf
+        h.set_mouse_physical(10.0, 10.0, 0, 128);
+        assert_eq!((h.mouse_x, h.mouse_y), (64.0, 0.0));
+    }
+
+    #[test]
+    fn mouse_coords_match_drawing_origin_and_pixel_centers() {
+        let mut h = Context::new(16, 16);
+        // Middle of pixel (3, 5) in a 4x zoomed (64x64) window -> canvas (3.5, 5.5)
+        h.set_mouse_physical(14.0, 22.0, 64, 64);
+        assert_eq!((h.mouse_x, h.mouse_y), (3.5, 5.5));
+
+        h.background(0);
+        h.no_stroke();
+        h.fill(127);
+        // Top-left pixel (0, 0) spans [0, 1] x [0, 1]
+        h.rect(0.0, 0.0, 1.0, 1.0);
+        // Circle centered at mouse lands under the cursor
+        let (mx, my) = (h.mouse_x, h.mouse_y);
+        h.circle(mx, my, 3.0);
+
+        let cmds = h.take_frame_commands();
+        let (rgba, _) = renderer::render_frame_to_rgba_cpu((16, 16), &cmds, h.images());
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * 16 + x) * 4) as usize;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+        assert_eq!(px(0, 0), [255, 255, 255, 255], "top-left rect(0,0,1,1) hits (0,0)");
+        assert_eq!(px(0, 15), [0, 0, 0, 255], "bottom-left stays background (y grows down)");
+        assert_eq!(px(3, 5), [255, 255, 255, 255], "circle at (mouse_x, mouse_y) hits (3,5)");
+        assert_eq!(px(15, 15), [0, 0, 0, 255]);
     }
 
     #[test]

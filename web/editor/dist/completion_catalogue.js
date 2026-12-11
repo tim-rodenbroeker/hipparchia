@@ -334,7 +334,7 @@ export const RUST_ITEMS = [
         "insert": "mouse_x",
         "kind": "fn",
         "signature": "fn mouse_x() -> f32",
-        "doc": "Mouse cursor X in canvas coordinates (`0..=width`).",
+        "doc": "Mouse cursor X in canvas pixels (`0.0..=width`).",
         "details": "Return the mouse cursor X in canvas coordinates (0..=width), updated live in the window. Starts at 0.0; headless GIF runs have no window, so it stays 0.0.",
         "category": "Input"
     },
@@ -343,7 +343,7 @@ export const RUST_ITEMS = [
         "insert": "mouse_y",
         "kind": "fn",
         "signature": "fn mouse_y() -> f32",
-        "doc": "Mouse cursor Y in canvas coordinates (`0..=height`).",
+        "doc": "Mouse cursor Y in canvas pixels (`0.0..=height`).",
         "details": "Return the mouse cursor Y in canvas coordinates (0..=height), updated live in the window. Starts at 0.0; headless GIF runs have no window, so it stays 0.0.",
         "category": "Input"
     },

@@ -64,6 +64,8 @@ export interface SketchRunnerOptions {
   images?: ReadonlyArray<PreloadedImage>;
   /** Optional deterministic 64-bit seed returned by `hp_random_seed`. */
   randomSeed?: bigint;
+  /** Optional initial mouse state applied before `hp_setup()` runs. */
+  initialMouse?: { readonly x: number; readonly y: number; readonly pressed: boolean };
 }
 
 /** Options for {@link WebSketchRunner.exportGif}. */
@@ -457,6 +459,13 @@ export class WebSketchRunner {
         preloadedImages,
         options.randomSeed,
       );
+      if (options.initialMouse) {
+        core.set_mouse(
+          options.initialMouse.x,
+          options.initialMouse.y,
+          options.initialMouse.pressed,
+        );
+      }
       runner.invokeSetup();
       return runner;
     } catch (err) {
@@ -614,6 +623,13 @@ export class WebSketchRunner {
         this.core,
         this.randomSeed,
       );
+      if (this.pendingMouse) {
+        this.core.set_mouse(
+          this.pendingMouse.x,
+          this.pendingMouse.y,
+          this.pendingMouse.pressed,
+        );
+      }
       this.invokeSetup();
     });
   }

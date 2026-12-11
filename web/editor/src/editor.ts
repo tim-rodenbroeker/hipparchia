@@ -90,6 +90,7 @@ import {
   type StarterTemplate,
 } from "./templates.js";
 import { ensureServiceWorkerReady } from "./pwa.js";
+import { CanvasMouseTracker } from "./mouse.js";
 
 interface ExampleEntry {
   id: string;
@@ -521,6 +522,7 @@ let accumulatorMs = 0;
 let stepInFlight = false;
 let stepDoneWaiters: Array<() => void> = [];
 let pointerDown = false;
+const canvasMouse = new CanvasMouseTracker();
 let swapGeneration = 0;
 let frameTimestamps: number[] = [];
 
@@ -3136,7 +3138,10 @@ async function stepOnce(): Promise<void> {
   try {
     if (active.shouldExit) {
       if (loopPlayback) {
+        canvasMouse.applyTo(active, pointerDown);
         await active.restart();
+        if (runner !== active) return;
+        canvasMouse.applyTo(active, pointerDown);
       } else {
         playing = false;
         stopLoop();
@@ -3224,15 +3229,21 @@ async function swapRunningSketch(wasmBytes: Uint8Array): Promise<void> {
   const gen = ++swapGeneration;
   const preferWebGpu = selectBackend.value !== "cpu";
 
+  const initialMouse = canvasMouse.lastPosition
+    ? { ...canvasMouse.lastPosition, pressed: pointerDown }
+    : undefined;
   const candidate = await loadSketch(wasmBytes, {
     preferWebGpu,
     images: preloadedImages,
+    initialMouse,
   });
 
   if (gen !== swapGeneration) {
     candidate.dispose();
     return;
   }
+
+  canvasMouse.applyTo(candidate, pointerDown);
 
   let firstFrame: RenderedFrame;
   try {
@@ -4149,10 +4160,15 @@ function renderHelpOverlayContent(): void {
 function updateMouseFromEvent(ev: MouseEvent, pressed: boolean): void {
   if (!runner) return;
   const rect = canvas.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return;
-  const x = ((ev.clientX - rect.left) / rect.width) * runner.width;
-  const y = ((ev.clientY - rect.top) / rect.height) * runner.height;
-  runner.setMouse(x, y, pressed);
+  const pos = canvasMouse.recordFromClient(
+    ev.clientX,
+    ev.clientY,
+    rect,
+    runner.width,
+    runner.height,
+  );
+  if (!pos) return;
+  runner.setMouse(pos.x, pos.y, pressed);
 }
 
 // Resizable splitters
@@ -4266,12 +4282,16 @@ async function togglePlayAction(): Promise<void> {
 }
 
 async function restartSketchAction(): Promise<void> {
-  if (!runner) return;
+  const active = runner;
+  if (!active) return;
   stopLoop();
   runtimeError = null;
   sketchLogs = [];
   frameTimestamps = [];
-  await runner.restart();
+  canvasMouse.applyTo(active, pointerDown);
+  await active.restart();
+  if (runner !== active) return;
+  canvasMouse.applyTo(active, pointerDown);
   await stepOnce();
   if (runner && (!runner.shouldExit || loopPlayback)) {
     playing = true;

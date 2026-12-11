@@ -34,6 +34,12 @@ export interface SketchRunnerOptions {
     images?: ReadonlyArray<PreloadedImage>;
     /** Optional deterministic 64-bit seed returned by `hp_random_seed`. */
     randomSeed?: bigint;
+    /** Optional initial mouse state applied before `hp_setup()` runs. */
+    initialMouse?: {
+        readonly x: number;
+        readonly y: number;
+        readonly pressed: boolean;
+    };
 }
 /** Options for {@link WebSketchRunner.exportGif}. */
 export interface GifExportOptions {

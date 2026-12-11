@@ -7,6 +7,7 @@ import { computeClosingCharDedent, computeEnterIndent, } from "./indent.js";
 import { buildExampleUrl, createShareLink, decodeSharedSketchFromHash, parseSketchFragment, resolveInitialDocument, } from "./deeplink.js";
 import { BUNDLED_TEMPLATES, DEFAULT_SKETCH_SOURCE, } from "./templates.js";
 import { ensureServiceWorkerReady } from "./pwa.js";
+import { CanvasMouseTracker } from "./mouse.js";
 const STORAGE_PREFIX = "hipparchia.web.editor.v1";
 const AUTO_COMPILE_DEBOUNCE_MS = 550;
 const WGSL_VALIDATE_DEBOUNCE_MS = 250;
@@ -289,6 +290,7 @@ let accumulatorMs = 0;
 let stepInFlight = false;
 let stepDoneWaiters = [];
 let pointerDown = false;
+const canvasMouse = new CanvasMouseTracker();
 let swapGeneration = 0;
 let frameTimestamps = [];
 // GIF export state
@@ -2675,7 +2677,11 @@ async function stepOnce() {
     try {
         if (active.shouldExit) {
             if (loopPlayback) {
+                canvasMouse.applyTo(active, pointerDown);
                 await active.restart();
+                if (runner !== active)
+                    return;
+                canvasMouse.applyTo(active, pointerDown);
             }
             else {
                 playing = false;
@@ -2757,14 +2763,19 @@ function startLoop() {
 async function swapRunningSketch(wasmBytes) {
     const gen = ++swapGeneration;
     const preferWebGpu = selectBackend.value !== "cpu";
+    const initialMouse = canvasMouse.lastPosition
+        ? { ...canvasMouse.lastPosition, pressed: pointerDown }
+        : undefined;
     const candidate = await loadSketch(wasmBytes, {
         preferWebGpu,
         images: preloadedImages,
+        initialMouse,
     });
     if (gen !== swapGeneration) {
         candidate.dispose();
         return;
     }
+    canvasMouse.applyTo(candidate, pointerDown);
     let firstFrame;
     try {
         firstFrame = await candidate.step();
@@ -3604,11 +3615,10 @@ function updateMouseFromEvent(ev, pressed) {
     if (!runner)
         return;
     const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0)
+    const pos = canvasMouse.recordFromClient(ev.clientX, ev.clientY, rect, runner.width, runner.height);
+    if (!pos)
         return;
-    const x = ((ev.clientX - rect.left) / rect.width) * runner.width;
-    const y = ((ev.clientY - rect.top) / rect.height) * runner.height;
-    runner.setMouse(x, y, pressed);
+    runner.setMouse(pos.x, pos.y, pressed);
 }
 // Resizable splitters
 function bindSplitters() {
@@ -3718,13 +3728,18 @@ async function togglePlayAction() {
     updatePlaybackHud();
 }
 async function restartSketchAction() {
-    if (!runner)
+    const active = runner;
+    if (!active)
         return;
     stopLoop();
     runtimeError = null;
     sketchLogs = [];
     frameTimestamps = [];
-    await runner.restart();
+    canvasMouse.applyTo(active, pointerDown);
+    await active.restart();
+    if (runner !== active)
+        return;
+    canvasMouse.applyTo(active, pointerDown);
     await stepOnce();
     if (runner && (!runner.shouldExit || loopPlayback)) {
         playing = true;

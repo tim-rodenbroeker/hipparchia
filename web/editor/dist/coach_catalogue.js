@@ -255,7 +255,7 @@ export const COACH_REFERENCE_DOCS = [
         "category": "Input",
         "description": "Return the mouse cursor X in canvas coordinates (0..=width), updated live in the window. Starts at 0.0; headless GIF runs have no window, so it stays 0.0.",
         "arguments": "",
-        "body": "Call `mouse_x()` inside `draw()`:\n\n```rust\ncircle(mouse_x(), mouse_y(), 16.0);\n```",
+        "body": "Call `mouse_x()` inside `draw()`:\n\n```rust\ncircle(mouse_x(), mouse_y(), 16.0);\n```\n\n- Origin `(0.0, 0.0)` is the top-left of the canvas (`x` right, `y` down), in canvas pixels (`0.0..=width`), independent of window size, zoom, DPI, or letterboxing.\n- Always raw canvas coordinates: unaffected by transforms (`translate`, rotation, `scale`, `push`/`pop`), so account for active transforms yourself.\n- Starts at `0.0` until the pointer first enters the canvas, holds its last clamped position when leaving and across...",
         "url": "https://timrodenbroeker.github.io/hipparchia/reference/mouse_x/"
     },
     {
@@ -264,7 +264,7 @@ export const COACH_REFERENCE_DOCS = [
         "category": "Input",
         "description": "Return the mouse cursor Y in canvas coordinates (0..=height), updated live in the window. Starts at 0.0; headless GIF runs have no window, so it stays 0.0.",
         "arguments": "",
-        "body": "Call `mouse_y()` inside `draw()`:\n\n```rust\ncircle(mouse_x(), mouse_y(), 16.0);\n```",
+        "body": "Call `mouse_y()` inside `draw()`:\n\n```rust\ncircle(mouse_x(), mouse_y(), 16.0);\n```\n\n- Origin `(0.0, 0.0)` is the top-left of the canvas (`x` right, `y` down), in canvas pixels (`0.0..=height`), independent of window size, zoom, DPI, or letterboxing.\n- Always raw canvas coordinates: unaffected by transforms (`translate`, rotation, `scale`, `push`/`pop`), so account for active transforms yourself.\n- Starts at `0.0` until the pointer first enters the canvas, holds its last clamped position when leaving and across...",
         "url": "https://timrodenbroeker.github.io/hipparchia/reference/mouse_y/"
     },
     {
