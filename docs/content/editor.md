@@ -177,7 +177,7 @@ If your remote server is protected by **Cloudflare Access**, you can authenticat
 
 ## Updates
 
-The desktop editor checks GitHub Releases (`timrodenbroeker/hipparchia`) in the background at most once per day on launch for newer stable releases (drafts and prereleases are ignored, and offline or API errors fail silently).
+The desktop editor checks GitHub Releases (`timrodenbroeker/hipparchia`) in the background on launch, whenever the window regains focus or visibility (at most once every 10 minutes), and once every 24 hours while left open for newer stable releases (drafts and prereleases are ignored, and offline or API errors fail silently). You can also check manually at any time from the Help overlay (`F1` → `[CHECK FOR UPDATES]`).
 
 When a signed update is available, an `[UPDATE vX.Y.Z]` chip appears in the top bar. Clicking it opens the release notes with three choices:
 

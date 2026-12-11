@@ -51,8 +51,9 @@ use crate::theme::{
 };
 use crate::toolchain::{ToolchainResolver, ToolchainStatus};
 use crate::updater::{
-    open_url_in_browser, spawn_cleanup_stale_backup_on_launch, spawn_install_update,
-    spawn_launch_update_check, UpdateConfig, UpdateEvent,
+    open_url_in_browser, should_start_update_check, spawn_cleanup_stale_backup_on_launch,
+    spawn_install_update, spawn_update_check, unix_now_secs, UpdateCheckTrigger, UpdateConfig,
+    UpdateEvent, UPDATE_CHECK_INTERVAL_SECS,
 };
 use crate::updater_ui::{show_update_dialog, UpdateAction, UpdateUiState};
 use crate::watcher::{SketchWatcher, WatchEvent};
@@ -100,7 +101,7 @@ pub struct LaunchOptions {
     pub auto_export_gif: Option<PathBuf>,
     /// Teacher/instructor switch (`--no-ai`): hides the local AI Coach while keeping autocomplete.
     pub no_ai: bool,
-    /// Off switch (`--no-update-check`): skips automatic GitHub release checks on launch.
+    /// Off switch (`--no-update-check`): skips automatic background GitHub release checks.
     pub no_update_check: bool,
 }
 
@@ -316,6 +317,12 @@ pub struct EditorApp {
     update_ui: UpdateUiState,
     update_tx: Sender<UpdateEvent>,
     update_rx: Receiver<UpdateEvent>,
+    no_update_check: bool,
+    update_check_in_flight: bool,
+    last_focus_update_check: Option<u64>,
+    last_update_check_attempt: Option<u64>,
+    prev_window_focused: Option<bool>,
+    prev_window_visible: Option<bool>,
 }
 
 impl EditorApp {
@@ -423,18 +430,6 @@ impl EditorApp {
 
         let update_config = UpdateConfig::runtime();
         spawn_cleanup_stale_backup_on_launch();
-        if options.update_check_allowed(&settings) {
-            let ctx_clone = cc.egui_ctx.clone();
-            spawn_launch_update_check(
-                update_config.clone(),
-                settings.clone(),
-                options.no_update_check,
-                update_tx.clone(),
-                move || {
-                    ctx_clone.request_repaint();
-                },
-            );
-        }
 
         let toolchain_status = ToolchainResolver::discover().resolve();
         let compiler_config = CompilerConfig::default();
@@ -519,7 +514,15 @@ impl EditorApp {
             update_ui: UpdateUiState::default(),
             update_tx,
             update_rx,
+            no_update_check: options.no_update_check,
+            update_check_in_flight: false,
+            last_focus_update_check: None,
+            last_update_check_attempt: None,
+            prev_window_focused: None,
+            prev_window_visible: None,
         };
+
+        app.maybe_trigger_update_check(UpdateCheckTrigger::Start, &cc.egui_ctx);
 
         let target_path = options
             .initial_path
@@ -1941,16 +1944,109 @@ impl EditorApp {
         }
     }
 
+    fn update_checks_disabled(&self) -> bool {
+        self.no_update_check || self.settings.update_check_disabled
+    }
+
+    fn effective_last_update_check(&self) -> Option<u64> {
+        match (self.settings.update_last_check, self.last_update_check_attempt) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn maybe_trigger_update_check(&mut self, trigger: UpdateCheckTrigger, ctx: &egui::Context) {
+        let now = unix_now_secs();
+        let last_check = self.effective_last_update_check();
+        if !should_start_update_check(
+            trigger,
+            self.update_checks_disabled(),
+            now,
+            last_check,
+            self.last_focus_update_check,
+            self.update_check_in_flight,
+        ) {
+            return;
+        }
+
+        let ctx_clone = ctx.clone();
+        match spawn_update_check(
+            self.update_config.clone(),
+            self.settings.clone(),
+            self.update_tx.clone(),
+            move || {
+                ctx_clone.request_repaint();
+            },
+        ) {
+            Ok(()) => {
+                self.update_check_in_flight = true;
+                self.last_update_check_attempt = Some(now);
+                if trigger == UpdateCheckTrigger::FocusRegained {
+                    self.last_focus_update_check = Some(now);
+                }
+            }
+            Err(err) => {
+                if self.update_ui.apply_check_result(Err(err)) {
+                    self.help_open = false;
+                }
+            }
+        }
+    }
+
+    fn trigger_manual_update_check(&mut self, ctx: &egui::Context) {
+        if self.update_ui.is_installing() {
+            self.help_open = false;
+            self.update_ui.dialog_open = true;
+            return;
+        }
+        self.update_ui.begin_manual_check();
+        self.maybe_trigger_update_check(UpdateCheckTrigger::Manual, ctx);
+    }
+
+    fn check_update_triggers(
+        &mut self,
+        ctx: &egui::Context,
+        window_focused: bool,
+        window_visible: bool,
+    ) {
+        let regained = window_regained_attention(
+            self.prev_window_focused,
+            self.prev_window_visible,
+            window_focused,
+            window_visible,
+        );
+        self.prev_window_focused = Some(window_focused);
+        self.prev_window_visible = Some(window_visible);
+
+        if regained {
+            self.maybe_trigger_update_check(UpdateCheckTrigger::FocusRegained, ctx);
+        }
+
+        if !self.update_checks_disabled() && !self.update_check_in_flight {
+            self.maybe_trigger_update_check(UpdateCheckTrigger::Periodic, ctx);
+            if !self.update_check_in_flight {
+                if let Some(last) = self.effective_last_update_check() {
+                    let now = unix_now_secs();
+                    let elapsed = now.saturating_sub(last);
+                    let remaining = UPDATE_CHECK_INTERVAL_SECS.saturating_sub(elapsed).max(1);
+                    ctx.request_repaint_after(Duration::from_secs(remaining));
+                }
+            }
+        }
+    }
+
     fn poll_update_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.update_rx.try_recv() {
             match ev {
-                UpdateEvent::CheckFinished { update, checked_at } => {
+                UpdateEvent::CheckFinished { result, checked_at } => {
+                    self.update_check_in_flight = false;
                     if let Some(ts) = checked_at {
                         self.settings.update_last_check = Some(ts);
                         let _ = self.settings.save();
                     }
-                    if let Some(avail) = update {
-                        self.update_ui.available = Some(*avail);
+                    let mapped = result.map(|opt| opt.map(|boxed| *boxed));
+                    if self.update_ui.apply_check_result(mapped) {
+                        self.help_open = false;
                     }
                 }
                 UpdateEvent::StageChanged(stage) => {
@@ -2332,7 +2428,7 @@ impl EditorApp {
         {
             if self.update_ui.dialog_open {
                 if self.update_ui.can_close_dialog() {
-                    self.update_ui.dialog_open = false;
+                    self.update_ui.close_dialog();
                 }
             } else if self.coach.opt_in_dialog_open {
                 self.coach.opt_in_dialog_open = false;
@@ -2495,7 +2591,7 @@ impl EditorApp {
                                 .on_hover_text("Review and install Hipparchia Editor update")
                                 .clicked()
                             {
-                                self.update_ui.dialog_open = true;
+                                self.update_ui.open_available_dialog();
                             }
                         }
                     });
@@ -3042,10 +3138,16 @@ impl eframe::App for EditorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
-        // Reactive check: pause live animation ticks when unfocused or minimized.
-        let window_active = ctx.input(|i| {
-            i.focused && !i.viewport().minimized.unwrap_or(false)
+        // Reactive check: track window focus/visibility for playback pause and update triggers.
+        let (window_focused, window_minimized, window_occluded) = ctx.input(|i| {
+            let vp = i.viewport();
+            let focused = vp.focused.unwrap_or(i.focused);
+            let minimized = vp.minimized.unwrap_or(false);
+            let occluded = vp.occluded.unwrap_or(false);
+            (focused, minimized, occluded)
         });
+        let window_active = window_focused && !window_minimized;
+        let window_visible = !window_minimized && !window_occluded;
 
         self.handle_global_shortcuts(&ctx);
         self.poll_watch_events();
@@ -3053,6 +3155,7 @@ impl eframe::App for EditorApp {
         self.poll_gif_events();
         self.poll_coach_events(&ctx);
         self.poll_update_events(&ctx);
+        self.check_update_triggers(&ctx, window_focused, window_visible);
         self.poll_wgsl_validation(&ctx);
         self.tick_playback(&ctx, window_active);
 
@@ -3093,6 +3196,16 @@ impl eframe::App for EditorApp {
             );
         }
 
+        if show_help_overlay(
+            &ctx,
+            &mut self.help_open,
+            &self.plugins,
+            self.palette,
+            self.update_ui.is_manual_check_in_progress(),
+        ) {
+            self.trigger_manual_update_check(&ctx);
+        }
+
         if let Some(action) = show_update_dialog(
             &ctx,
             &mut self.update_ui,
@@ -3103,8 +3216,6 @@ impl eframe::App for EditorApp {
         ) {
             self.handle_update_action(action, &ctx);
         }
-
-        show_help_overlay(&ctx, &mut self.help_open, &self.plugins, self.palette);
     }
 
     fn on_exit(&mut self) {
@@ -3118,6 +3229,17 @@ impl Drop for EditorApp {
         self.cancel_active_update_download();
         self.close_coach();
     }
+}
+
+/// Returns `true` when the desktop window transitions from unfocused to focused
+/// or from hidden/minimized/occluded to visible (ignoring the initial first-frame sample).
+fn window_regained_attention(
+    prev_focused: Option<bool>,
+    prev_visible: Option<bool>,
+    focused: bool,
+    visible: bool,
+) -> bool {
+    (prev_focused == Some(false) && focused) || (prev_visible == Some(false) && visible)
 }
 
 /// Keeps exact `desired` size when it fits inside `bounds`; otherwise scales
@@ -3176,6 +3298,23 @@ mod tests {
         };
         assert!(!normal_opts.coach_allowed(&locked_settings));
         assert!(!normal_opts.update_check_allowed(&locked_settings));
+    }
+
+    #[test]
+    fn window_regained_attention_detects_focus_and_visibility_transitions_only() {
+        // Initial frame sample does not count as a regain.
+        assert!(!window_regained_attention(None, None, true, true));
+        assert!(!window_regained_attention(None, None, false, true));
+
+        // Staying focused/visible or losing focus/visibility does not trigger.
+        assert!(!window_regained_attention(Some(true), Some(true), true, true));
+        assert!(!window_regained_attention(Some(true), Some(true), false, true));
+        assert!(!window_regained_attention(Some(true), Some(true), false, false));
+
+        // Regaining focus or visibility after losing it triggers.
+        assert!(window_regained_attention(Some(false), Some(true), true, true));
+        assert!(window_regained_attention(Some(false), Some(false), false, true));
+        assert!(window_regained_attention(Some(false), Some(false), true, true));
     }
 
     #[test]

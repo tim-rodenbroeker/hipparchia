@@ -21,12 +21,25 @@ pub enum UpdateAction {
     OpenReleasePage(String),
 }
 
+/// State machine for explicit user-triggered update checks from the Help overlay.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ManualCheckState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available(String),
+    Error(UpdateError),
+}
+
 /// UI state for the desktop updater chip and modal dialog.
 #[derive(Debug, Default)]
 pub struct UpdateUiState {
     pub available: Option<AvailableUpdate>,
     pub dialog_open: bool,
-    pub later_dismissed: bool,
+    /// Version string dismissed via `[LATER]` for the current session.
+    pub dismissed_version: Option<String>,
+    pub manual_check: ManualCheckState,
     pub install_stage: Option<InstallStage>,
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
@@ -40,7 +53,9 @@ impl UpdateUiState {
     /// or `None` when up to date or dismissed for this session.
     pub fn top_bar_chip_label(&self) -> Option<String> {
         let update = self.available.as_ref()?;
-        if self.later_dismissed && self.install_stage.is_none() {
+        if self.install_stage.is_none()
+            && self.dismissed_version.as_deref() == Some(update.version.as_str())
+        {
             return None;
         }
         match self.install_stage {
@@ -66,23 +81,126 @@ impl UpdateUiState {
         self.install_stage.is_some()
     }
 
+    /// Returns `true` when a manual `[CHECK FOR UPDATES]` request is waiting for a result.
+    pub fn is_manual_check_in_progress(&self) -> bool {
+        matches!(self.manual_check, ManualCheckState::Checking)
+    }
+
     /// Returns `true` when closing the modal via Esc is permitted.
     pub fn can_close_dialog(&self) -> bool {
         !matches!(self.install_stage, Some(InstallStage::Installing))
     }
 
-    /// Marks the dialog and chip as dismissed for the remainder of the current session.
+    /// Marks an explicit user-triggered check as in progress.
+    pub fn begin_manual_check(&mut self) {
+        self.manual_check = ManualCheckState::Checking;
+        self.show_error_details = false;
+    }
+
+    /// Opens the dialog for the currently available update (e.g. from the top-bar chip).
+    pub fn open_available_dialog(&mut self) {
+        if !self.is_manual_check_in_progress() {
+            self.manual_check = ManualCheckState::Idle;
+        }
+        self.dialog_open = true;
+    }
+
+    /// Closes the dialog and clears any finished manual-check feedback state.
+    pub fn close_dialog(&mut self) {
+        self.dialog_open = false;
+        if !self.is_manual_check_in_progress() {
+            self.manual_check = ManualCheckState::Idle;
+            self.show_error_details = false;
+        }
+    }
+
+    /// Marks the dialog and chip as dismissed for the current version until next start.
     pub fn mark_later(&mut self) {
         self.dialog_open = false;
-        self.later_dismissed = true;
+        self.dismissed_version = self.available.as_ref().map(|u| u.version.clone());
+        if !self.is_manual_check_in_progress() {
+            self.manual_check = ManualCheckState::Idle;
+        }
     }
 
     /// Clears the available update after the user skips this version.
     pub fn mark_skipped(&mut self) {
         self.dialog_open = false;
         self.available = None;
+        self.dismissed_version = None;
+        if !self.is_manual_check_in_progress() {
+            self.manual_check = ManualCheckState::Idle;
+        }
         self.error = None;
         self.show_error_details = false;
+    }
+
+    /// Applies a completed update check result to the UI state.
+    ///
+    /// Returns `true` when this result completes an explicit manual check and should
+    /// present the update dialog immediately (closing the Help overlay if open).
+    pub fn apply_check_result(
+        &mut self,
+        result: Result<Option<AvailableUpdate>, UpdateError>,
+    ) -> bool {
+        let was_manual = self.is_manual_check_in_progress();
+        match result {
+            Ok(Some(avail)) => {
+                let is_same_as_shown = self
+                    .available
+                    .as_ref()
+                    .is_some_and(|cur| cur.version == avail.version);
+                let is_dismissed_same = self
+                    .dismissed_version
+                    .as_deref()
+                    .is_some_and(|v| v == avail.version);
+
+                if !self.is_installing() {
+                    if was_manual {
+                        self.dismissed_version = None;
+                        self.manual_check = ManualCheckState::Available(avail.version.clone());
+                        self.available = Some(avail);
+                        self.dialog_open = true;
+                        return true;
+                    } else if is_same_as_shown {
+                        // Already showing this version: do not re-announce or disturb UI state.
+                    } else if is_dismissed_same {
+                        // Dismissed for this session: keep hidden for the same version.
+                        self.available = Some(avail);
+                    } else {
+                        self.dismissed_version = None;
+                        self.available = Some(avail);
+                    }
+                } else if was_manual {
+                    self.manual_check = ManualCheckState::Available(avail.version);
+                    self.dialog_open = true;
+                    return true;
+                }
+                false
+            }
+            Ok(None) => {
+                if was_manual {
+                    self.manual_check = ManualCheckState::UpToDate;
+                    if !self.is_installing() {
+                        self.available = None;
+                        self.dismissed_version = None;
+                    }
+                    self.dialog_open = true;
+                    return true;
+                }
+                false
+            }
+            Err(err) => {
+                if was_manual {
+                    self.manual_check = ManualCheckState::Error(err);
+                    self.show_error_details = false;
+                    self.dialog_open = true;
+                    return true;
+                }
+                // Background check errors stay silent.
+                false
+            }
+        }
     }
 }
 
@@ -98,19 +216,160 @@ pub fn show_update_dialog(
     if !state.dialog_open {
         return None;
     }
+
+    let frame = egui::Frame::NONE
+        .fill(palette.bg)
+        .stroke(palette.strong_rule())
+        .inner_margin(Margin::same(8));
+
+    if !state.is_installing() {
+        match state.manual_check.clone() {
+            ManualCheckState::UpToDate => {
+                let mut close_clicked = false;
+                egui::Window::new("UPDATE_DIALOG")
+                    .title_bar(false)
+                    .collapsible(false)
+                    .resizable(false)
+                    .frame(frame)
+                    .default_width(440.0)
+                    .default_pos(ctx.content_rect().center() - Vec2::new(220.0, 90.0))
+                    .show(ctx, |ui| {
+                        egui::Frame::NONE
+                            .fill(palette.fg)
+                            .inner_margin(Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("[UPDATE CHECK]").color(palette.bg));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("[ESC: CLOSE]")
+                                                            .color(palette.bg)
+                                                            .small(),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .clicked()
+                                            {
+                                                close_clicked = true;
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!("You are up to date (v{current_version})"))
+                                .color(palette.fg),
+                        );
+                        ui.add_space(10.0);
+                        if ui.button("[CLOSE]").clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                if close_clicked {
+                    state.close_dialog();
+                }
+                return None;
+            }
+            ManualCheckState::Error(err) => {
+                let mut close_clicked = false;
+                egui::Window::new("UPDATE_DIALOG")
+                    .title_bar(false)
+                    .collapsible(false)
+                    .resizable(false)
+                    .frame(frame)
+                    .default_width(480.0)
+                    .default_pos(ctx.content_rect().center() - Vec2::new(240.0, 110.0))
+                    .show(ctx, |ui| {
+                        egui::Frame::NONE
+                            .fill(palette.fg)
+                            .inner_margin(Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("[UPDATE CHECK]").color(palette.bg));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("[ESC: CLOSE]")
+                                                            .color(palette.bg)
+                                                            .small(),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .clicked()
+                                            {
+                                                close_clicked = true;
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!("Could not check for updates: {}", err.summary))
+                                .color(palette.fg),
+                        );
+                        if !err.details.trim().is_empty() {
+                            ui.add_space(4.0);
+                            let toggle_lbl = if state.show_error_details {
+                                "[HIDE DETAILS]"
+                            } else {
+                                "[DETAILS]"
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new(toggle_lbl).small())
+                                        .frame(false),
+                                )
+                                .clicked()
+                            {
+                                state.show_error_details = !state.show_error_details;
+                            }
+                            if state.show_error_details {
+                                ui.add_space(4.0);
+                                ScrollArea::vertical()
+                                    .id_salt("manual_update_error_details")
+                                    .max_height(90.0)
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(&err.details)
+                                                .color(palette.muted)
+                                                .small(),
+                                        );
+                                    });
+                            }
+                        }
+                        ui.add_space(10.0);
+                        if ui.button("[CLOSE]").clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                if close_clicked {
+                    state.close_dialog();
+                }
+                return None;
+            }
+            ManualCheckState::Idle | ManualCheckState::Checking | ManualCheckState::Available(_) => {}
+        }
+    }
+
     let Some(update) = state.available.clone() else {
-        state.dialog_open = false;
+        state.close_dialog();
         return None;
     };
 
     let mut action: Option<UpdateAction> = None;
     let mut close_clicked = false;
     let can_close = state.can_close_dialog();
-
-    let frame = egui::Frame::NONE
-        .fill(palette.bg)
-        .stroke(palette.strong_rule())
-        .inner_margin(Margin::same(8));
 
     egui::Window::new("UPDATE_DIALOG")
         .title_bar(false)
@@ -323,7 +582,7 @@ pub fn show_update_dialog(
         });
 
     if close_clicked && can_close {
-        state.dialog_open = false;
+        state.close_dialog();
     }
 
     action
@@ -334,17 +593,16 @@ mod tests {
     use super::*;
     use crate::updater::PlatformAsset;
 
-    fn sample_update() -> AvailableUpdate {
+    fn sample_update_version(version: &str) -> AvailableUpdate {
         AvailableUpdate {
-            version: "0.2.0".to_string(),
-            tag: "v0.2.0".to_string(),
+            version: version.to_string(),
+            tag: format!("v{version}"),
             notes: "New features.".to_string(),
-            release_url: "https://github.com/timrodenbroeker/hipparchia/releases/tag/v0.2.0"
-                .to_string(),
+            release_url: format!("https://github.com/timrodenbroeker/hipparchia/releases/tag/v{version}"),
             platform_key: "darwin-aarch64".to_string(),
             asset: PlatformAsset {
                 url: "https://example.com/app.dmg".to_string(),
-                filename: "Hipparchia-Editor-0.2.0-macos-arm64.dmg".to_string(),
+                filename: format!("Hipparchia-Editor-{version}-macos-arm64.dmg"),
                 kind: "macos-dmg".to_string(),
                 size: 100 * 1024 * 1024,
                 sha256: "a".repeat(64),
@@ -358,15 +616,15 @@ mod tests {
         let mut state = UpdateUiState::default();
         assert_eq!(state.top_bar_chip_label(), None);
 
-        state.available = Some(sample_update());
+        state.available = Some(sample_update_version("0.2.0"));
         assert_eq!(state.top_bar_chip_label().as_deref(), Some("[UPDATE v0.2.0]"));
 
-        // Clicking [LATER] hides the chip for the rest of the session
+        // Clicking [LATER] hides the chip for the same version for the rest of the session
         state.mark_later();
         assert_eq!(state.top_bar_chip_label(), None);
 
         // Progress updates show percentage in the chip
-        state.later_dismissed = false;
+        state.dismissed_version = None;
         state.install_stage = Some(InstallStage::Downloading);
         state.downloaded_bytes = 42;
         state.total_bytes = 100;
@@ -379,5 +637,81 @@ mod tests {
         state.install_stage = None;
         state.mark_skipped();
         assert_eq!(state.top_bar_chip_label(), None);
+    }
+
+    #[test]
+    fn background_check_respects_session_dismissal_and_announces_newer_version() {
+        let mut state = UpdateUiState::default();
+
+        // First discovery shows chip without opening modal dialog.
+        assert!(!state.apply_check_result(Ok(Some(sample_update_version("0.2.0")))));
+        assert!(!state.dialog_open);
+        assert_eq!(state.top_bar_chip_label().as_deref(), Some("[UPDATE v0.2.0]"));
+
+        // Repeating the same version while already showing does not pop open the dialog.
+        assert!(!state.apply_check_result(Ok(Some(sample_update_version("0.2.0")))));
+        assert!(!state.dialog_open);
+        assert_eq!(state.top_bar_chip_label().as_deref(), Some("[UPDATE v0.2.0]"));
+
+        // Dismissing with [LATER] keeps the same version hidden on subsequent checks.
+        state.mark_later();
+        assert_eq!(state.top_bar_chip_label(), None);
+        assert!(!state.apply_check_result(Ok(Some(sample_update_version("0.2.0")))));
+        assert_eq!(state.top_bar_chip_label(), None);
+        assert!(!state.dialog_open);
+
+        // A newer release published during the same session appears.
+        assert!(!state.apply_check_result(Ok(Some(sample_update_version("0.2.1")))));
+        assert_eq!(state.top_bar_chip_label().as_deref(), Some("[UPDATE v0.2.1]"));
+
+        // Background errors stay silent.
+        assert!(!state.apply_check_result(Err(UpdateError::new("offline", "dns"))));
+        assert!(!state.dialog_open);
+        assert_eq!(state.manual_check, ManualCheckState::Idle);
+    }
+
+    #[test]
+    fn manual_check_state_machine_handles_idle_checking_up_to_date_available_and_error() {
+        let mut state = UpdateUiState::default();
+        assert_eq!(state.manual_check, ManualCheckState::Idle);
+        assert!(!state.is_manual_check_in_progress());
+
+        // Idle -> Checking -> UpToDate -> Idle
+        state.begin_manual_check();
+        assert_eq!(state.manual_check, ManualCheckState::Checking);
+        assert!(state.is_manual_check_in_progress());
+
+        assert!(state.apply_check_result(Ok(None)));
+        assert_eq!(state.manual_check, ManualCheckState::UpToDate);
+        assert!(state.dialog_open);
+
+        state.close_dialog();
+        assert!(!state.dialog_open);
+        assert_eq!(state.manual_check, ManualCheckState::Idle);
+
+        // Idle -> Checking -> Available (opens dialog even if previously dismissed)
+        state.available = Some(sample_update_version("0.2.0"));
+        state.mark_later();
+        assert_eq!(state.top_bar_chip_label(), None);
+
+        state.begin_manual_check();
+        assert!(state.apply_check_result(Ok(Some(sample_update_version("0.2.0")))));
+        assert_eq!(state.manual_check, ManualCheckState::Available("0.2.0".to_string()));
+        assert!(state.dialog_open);
+        assert_eq!(state.top_bar_chip_label().as_deref(), Some("[UPDATE v0.2.0]"));
+
+        state.close_dialog();
+        assert_eq!(state.manual_check, ManualCheckState::Idle);
+
+        // Idle -> Checking -> Error -> Idle
+        state.begin_manual_check();
+        let err = UpdateError::new("Could not contact update server.", "timeout");
+        assert!(state.apply_check_result(Err(err.clone())));
+        assert_eq!(state.manual_check, ManualCheckState::Error(err));
+        assert!(state.dialog_open);
+
+        state.close_dialog();
+        assert!(!state.dialog_open);
+        assert_eq!(state.manual_check, ManualCheckState::Idle);
     }
 }

@@ -74,7 +74,7 @@ pub struct EditorSettings {
     pub ai_gpu_vram_mib: Option<u64>,
     /// App version (`CARGO_PKG_VERSION`) under which `ai_gpu_vram_mib` was probed.
     pub ai_gpu_vram_app_version: Option<String>,
-    /// Off switch (`update_check=off`) disabling automatic update checks on launch.
+    /// Off switch (`update_check=off`) disabling automatic background update checks.
     pub update_check_disabled: bool,
     /// Unix timestamp (seconds) of the last completed GitHub release update check.
     pub update_last_check: Option<u64>,
