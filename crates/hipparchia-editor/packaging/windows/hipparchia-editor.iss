@@ -98,12 +98,9 @@ begin
   if UninstallSilent then
     Exit;
 
-  Form := CreateCustomForm();
+  Form := CreateCustomForm(420, 170, False, True);
   try
-    Form.ClientWidth := ScaleX(420);
-    Form.ClientHeight := ScaleY(170);
     Form.Caption := 'Uninstall Hipparchia Editor';
-    Form.Position := poScreenCenter;
 
     InfoLabel := TNewStaticText.Create(Form);
     InfoLabel.Parent := Form;
