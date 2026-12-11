@@ -17,6 +17,7 @@
           <button id="btn-open" class="tbtn" type="button" title="Open local .rs sketch (Alt+O / Ctrl/Cmd+O)">[OPEN]</button>
           <button id="btn-new" class="tbtn" type="button" title="New sketch from desktop starter (Alt+N)">[NEW]</button>
           <button id="btn-save" class="tbtn" type="button" disabled title="Save &amp; download .rs (Ctrl/Cmd+S compiles; click or Ctrl/Cmd+Shift+S downloads)">[SAVE]</button>
+          <button id="btn-share" class="tbtn" type="button" title="Copy shareable link containing this sketch">[SHARE]</button>
           <span class="sep">|</span>
           <select id="example-select" class="mono-select" aria-label="Example sketch" title="Switch example sketch"></select>
           <button id="btn-reset" class="tbtn muted-btn" type="button" hidden title="Reset current example to original source">[RESET]</button>
@@ -38,6 +39,7 @@
       <div id="editor-notice" class="editor-notice" role="status" aria-live="polite" hidden>
         <span id="editor-notice-text" class="editor-notice-text"></span>
         <span class="editor-notice-actions">
+          <button id="btn-notice-run" class="tbtn small notice-run-btn" type="button" hidden title="Compile and run this shared sketch">[RUN]</button>
           <button id="btn-notice-open" class="tbtn small" type="button" hidden></button>
           <button id="btn-notice-dismiss" class="tbtn small" type="button" aria-label="Dismiss notice">[X]</button>
         </span>

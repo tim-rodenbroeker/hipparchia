@@ -75,7 +75,15 @@ import {
   computeEnterIndent,
   type TextEditOp,
 } from "./indent.js";
-import { buildExampleUrl, resolveInitialDocument } from "./deeplink.js";
+import {
+  buildExampleUrl,
+  createShareLink,
+  decodeSharedSketchFromHash,
+  parseSketchFragment,
+  resolveInitialDocument,
+  type InitialDocumentResolution,
+  type SharedLinkBootInput,
+} from "./deeplink.js";
 import {
   BUNDLED_TEMPLATES,
   DEFAULT_SKETCH_SOURCE,
@@ -98,7 +106,8 @@ interface UserSketchEntry {
 
 type ActiveDocument =
   | { kind: "example"; example: ExampleEntry }
-  | { kind: "user"; sketch: UserSketchEntry };
+  | { kind: "user"; sketch: UserSketchEntry }
+  | { kind: "shared"; filename: string; source: string };
 
 type FocusedPane = "explorer" | "code" | "render" | "output";
 type OutputTab = "problems" | "raw";
@@ -182,6 +191,7 @@ const DEFAULT_EXPORT_FRAMES = 60;
 const btnOpen = document.getElementById("btn-open") as HTMLButtonElement;
 const btnNew = document.getElementById("btn-new") as HTMLButtonElement;
 const btnSave = document.getElementById("btn-save") as HTMLButtonElement;
+const btnShare = document.getElementById("btn-share") as HTMLButtonElement;
 const exampleSelect = document.getElementById("example-select") as HTMLSelectElement;
 const btnReset = document.getElementById("btn-reset") as HTMLButtonElement;
 const btnExplorer = document.getElementById("btn-explorer") as HTMLButtonElement;
@@ -195,6 +205,7 @@ const fileOpenInput = document.getElementById("file-open-input") as HTMLInputEle
 // Editor notice banner
 const editorNoticeEl = document.getElementById("editor-notice") as HTMLElement;
 const editorNoticeTextEl = document.getElementById("editor-notice-text") as HTMLElement;
+const btnNoticeRun = document.getElementById("btn-notice-run") as HTMLButtonElement;
 const btnNoticeOpen = document.getElementById("btn-notice-open") as HTMLButtonElement;
 const btnNoticeDismiss = document.getElementById("btn-notice-dismiss") as HTMLButtonElement;
 
@@ -368,6 +379,10 @@ let userSketches: UserSketchEntry[] = [];
 let activeDoc: ActiveDocument | null = null;
 let editorNoticeText: string | null = null;
 let editorNoticeSketchId: string | null = null;
+let pendingSharedRun = false;
+let shareStatusText: string | null = null;
+let shareStatusTimer: number | null = null;
+let shareInFlight = false;
 
 // Explorer tree state
 let explorerMyOpen = true;
@@ -623,6 +638,7 @@ function hideEditorNotice(): void {
   editorNoticeSketchId = null;
   editorNoticeEl.hidden = true;
   editorNoticeTextEl.textContent = "";
+  btnNoticeRun.hidden = true;
   btnNoticeOpen.hidden = true;
   btnNoticeOpen.textContent = "";
   applyCanvasSize();
@@ -630,11 +646,16 @@ function hideEditorNotice(): void {
 
 function showEditorNotice(
   message: string,
-  openSketch?: { id: string; filename: string } | null,
+  options?: {
+    openSketch?: { id: string; filename: string } | null;
+    showRunButton?: boolean;
+  },
 ): void {
   editorNoticeText = message;
   editorNoticeTextEl.textContent = message;
   editorNoticeTextEl.title = message;
+  btnNoticeRun.hidden = !options?.showRunButton;
+  const openSketch = options?.openSketch ?? null;
   if (openSketch) {
     editorNoticeSketchId = openSketch.id;
     btnNoticeOpen.textContent = `[OPEN ${openSketch.filename}]`;
@@ -647,6 +668,99 @@ function showEditorNotice(
   }
   editorNoticeEl.hidden = false;
   applyCanvasSize();
+}
+
+function setShareStatus(message: string | null, durationMs = 6000): void {
+  if (shareStatusTimer !== null) {
+    window.clearTimeout(shareStatusTimer);
+    shareStatusTimer = null;
+  }
+  shareStatusText = message;
+  if (message && durationMs > 0) {
+    shareStatusTimer = window.setTimeout(() => {
+      shareStatusTimer = null;
+      shareStatusText = null;
+      updateStatusBar();
+    }, durationMs);
+  }
+  updateStatusBar();
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback.
+    }
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+async function shareCurrentSketch(): Promise<void> {
+  if (shareInFlight) return;
+  shareInFlight = true;
+  btnShare.disabled = true;
+  try {
+    const res = await createShareLink(window.location.href, codeEl.value);
+    if (!res.ok) {
+      setShareStatus(res.message, 10000);
+      if (!editorNoticeSketchId && !pendingSharedRun) {
+        showEditorNotice(res.message);
+      }
+      return;
+    }
+
+    try {
+      if (res.url !== window.location.href) {
+        window.history.replaceState(null, "", res.url);
+      }
+    } catch {
+      // Ignore restricted history environments.
+    }
+
+    const copied = await copyTextToClipboard(res.url);
+    const lenLabel = `${res.length.toLocaleString("en-US")} chars`;
+    if (res.warning) {
+      const statusMsg = copied
+        ? `LINK COPIED (${lenLabel}) -- ${res.warning}`
+        : `LINK IN ADDRESS BAR (${lenLabel}) -- ${res.warning} (CLIPBOARD UNAVAILABLE)`;
+      setShareStatus(statusMsg, 10000);
+      if (!editorNoticeSketchId && !pendingSharedRun) {
+        showEditorNotice(
+          copied
+            ? `Share link copied (${lenLabel}) -- ${res.warning}`
+            : `Share link ready in address bar (${lenLabel}) -- ${res.warning}`,
+        );
+      }
+    } else {
+      const statusMsg = copied
+        ? `LINK COPIED (${lenLabel})`
+        : `LINK IN ADDRESS BAR (${lenLabel}) -- CLIPBOARD UNAVAILABLE`;
+      setShareStatus(statusMsg, 6000);
+    }
+  } catch {
+    const msg = "Could not build share link.";
+    setShareStatus(msg, 8000);
+  } finally {
+    shareInFlight = false;
+    btnShare.disabled = false;
+  }
 }
 
 function syncBrowserUrl(exampleId: string | null): void {
@@ -672,9 +786,9 @@ function isPageReload(): boolean {
 
 function currentFilename(): string {
   if (!activeDoc) return "untitled.rs";
-  return activeDoc.kind === "example"
-    ? activeDoc.example.filename
-    : activeDoc.sketch.filename;
+  if (activeDoc.kind === "example") return activeDoc.example.filename;
+  if (activeDoc.kind === "user") return activeDoc.sketch.filename;
+  return activeDoc.filename;
 }
 
 function currentSketchStem(): string {
@@ -854,9 +968,9 @@ function trustRemoteHost(hostKey: string): void {
 
 function currentCoachSketchKey(): string {
   if (!activeDoc) return "default";
-  return activeDoc.kind === "example"
-    ? `example:${activeDoc.example.id}`
-    : `user:${activeDoc.sketch.id}`;
+  if (activeDoc.kind === "example") return `example:${activeDoc.example.id}`;
+  if (activeDoc.kind === "user") return `user:${activeDoc.sketch.id}`;
+  return "shared";
 }
 
 function getCoachTurns(sketchKey = coachActiveSketchKey): CoachUiTurn[] {
@@ -2234,6 +2348,16 @@ function renderCoachPane(): void {
 function rebuildQuickSelect(): void {
   exampleSelect.replaceChildren();
 
+  if (activeDoc?.kind === "shared") {
+    const sharedGroup = document.createElement("optgroup");
+    sharedGroup.label = "SHARED";
+    const opt = document.createElement("option");
+    opt.value = "shared";
+    opt.textContent = activeDoc.filename;
+    sharedGroup.appendChild(opt);
+    exampleSelect.appendChild(sharedGroup);
+  }
+
   if (userSketches.length > 0) {
     const userGroup = document.createElement("optgroup");
     userGroup.label = "MY SKETCHES";
@@ -2260,7 +2384,9 @@ function rebuildQuickSelect(): void {
     exampleSelect.value =
       activeDoc.kind === "example"
         ? `example:${activeDoc.example.id}`
-        : `user:${activeDoc.sketch.id}`;
+        : activeDoc.kind === "user"
+          ? `user:${activeDoc.sketch.id}`
+          : "shared";
   }
 }
 
@@ -2269,7 +2395,9 @@ function updateStatusBar(): void {
   const fname = `${currentFilename()}${dirtyMark}`;
 
   let buildPart: string;
-  if (!toolchainReady) {
+  if (shareStatusText) {
+    buildPart = shareStatusText;
+  } else if (!toolchainReady) {
     buildPart = lastCompileStatusText;
   } else if (runtimeError) {
     buildPart = "RUNTIME ERR";
@@ -2279,7 +2407,9 @@ function updateStatusBar(): void {
     buildPart = lastCompileStatusText;
   }
 
-  statusLeft.textContent = `HIPPARCHIA | ${fname} | ${buildPart}`;
+  const leftText = `HIPPARCHIA | ${fname} | ${buildPart}`;
+  statusLeft.textContent = leftText;
+  statusLeft.title = leftText;
 
   const pos = offsetToLineCol(codeEl.value, codeEl.selectionStart ?? 0);
   const loopText = loopPlayback ? "LOOP:ON" : "LOOP:OFF";
@@ -2960,10 +3090,17 @@ function updateGifToolbarControls(): void {
 
 function updatePlaybackHud(): void {
   const hasRunner = runner !== null;
-  btnPlay.disabled = !hasRunner;
+  if (!hasRunner && pendingSharedRun) {
+    btnPlay.disabled = false;
+    btnPlay.textContent = "[RUN]";
+    btnPlay.title = "Compile and run shared sketch (Ctrl/Cmd+P or Ctrl/Cmd+S)";
+  } else {
+    btnPlay.disabled = !hasRunner;
+    btnPlay.textContent = playing ? "[PAUSE]" : "[PLAY]";
+    btnPlay.title = "Play / Pause (Ctrl/Cmd+P or Alt+P)";
+  }
   btnRestart.disabled = !hasRunner;
   btnStep.disabled = !hasRunner || playing;
-  btnPlay.textContent = playing ? "[PAUSE]" : "[PLAY]";
   btnLoop.textContent = loopPlayback ? "[LOOP:ON]" : "[LOOP:OFF]";
   updateGifToolbarControls();
   updateStatusBar();
@@ -3148,8 +3285,42 @@ function resolveCompileWaiters(): void {
   for (const fn of list) fn();
 }
 
+function stopRunningSketchForReview(): void {
+  stopLoop();
+  if (runner) {
+    runner.dispose();
+    runner = null;
+  }
+  lastFrame = null;
+  lastSubmittedSource = null;
+  lastGoodWasmBytes = null;
+  runtimeError = null;
+  frameTimestamps = [];
+  sketchLogs = [];
+  ctx2d.clearRect(0, 0, canvas.width, canvas.height);
+  renderNotice.hidden = true;
+  renderNotice.textContent = "";
+}
+
+function runSharedSketch(): void {
+  if (!pendingSharedRun) return;
+  pendingSharedRun = false;
+  hideEditorNotice();
+  if (toolchainReady) {
+    requestCompile();
+  } else {
+    lastCompileStatusText = "LOADING TOOLCHAIN...";
+    buildStatusDetail = "Waiting for toolchain to finish loading...";
+    renderOverlay.hidden = false;
+    renderOverlay.textContent = "LOADING TOOLCHAIN...";
+    updatePlaybackHud();
+    updateStatusBar();
+    renderOutputPane();
+  }
+}
+
 function scheduleAutoCompile(): void {
-  if (!autoCompile || !toolchainReady) return;
+  if (!autoCompile || !toolchainReady || pendingSharedRun) return;
   if (debounceTimer !== null) {
     window.clearTimeout(debounceTimer);
   }
@@ -3165,6 +3336,12 @@ function requestCompile(): void {
   if (debounceTimer !== null) {
     window.clearTimeout(debounceTimer);
     debounceTimer = null;
+  }
+  if (pendingSharedRun) {
+    pendingSharedRun = false;
+    if (!btnNoticeRun.hidden) {
+      hideEditorNotice();
+    }
   }
   if (!toolchainReady || !worker) return;
   if (compiling) {
@@ -3288,9 +3465,20 @@ function onWorkerMessage(ev: MessageEvent<WorkerMsg>): void {
   if (msg.type === "ready") {
     toolchainReady = true;
     rustcVersion = msg.bundleInfo?.rustcVersion ?? "1.96.0-dev";
+    lastRawCompilerOutput = `Toolchain rustc ${rustcVersion} initialized in ${fmtSecs(msg.timings.totalInitMs)} (download ${Math.round(msg.timings.downloadMs)}ms, wasm compile ${Math.round(msg.timings.wasmCompileMs)}ms, sysroot ${Math.round(msg.timings.poolInitMs)}ms).`;
+    if (pendingSharedRun) {
+      lastCompileStatusText = "SHARED (NOT RUN)";
+      buildStatusDetail = "Shared sketch loaded. Review the code, then press Run (or Ctrl/Cmd+S).";
+      renderOverlay.hidden = false;
+      renderOverlay.textContent = "SHARED SKETCH\nREVIEW CODE, THEN PRESS RUN";
+      updateStatusBar();
+      updateTopBarButtons();
+      updatePlaybackHud();
+      renderOutputPane();
+      return;
+    }
     lastCompileStatusText = `READY ${fmtSecs(msg.timings.totalInitMs)}`;
     buildStatusDetail = "Save the sketch (Ctrl/Cmd+S) to compile.";
-    lastRawCompilerOutput = `Toolchain rustc ${rustcVersion} initialized in ${fmtSecs(msg.timings.totalInitMs)} (download ${Math.round(msg.timings.downloadMs)}ms, wasm compile ${Math.round(msg.timings.wasmCompileMs)}ms, sysroot ${Math.round(msg.timings.poolInitMs)}ms).`;
     updateStatusBar();
     updateTopBarButtons();
     renderOutputPane();
@@ -3348,7 +3536,7 @@ function persistActiveDocPointer(): void {
   if (activeDoc.kind === "example") {
     storageSet("activeDoc", `example:${activeDoc.example.id}`);
     storageSet("activeExample", activeDoc.example.id);
-  } else {
+  } else if (activeDoc.kind === "user") {
     storageSet("activeDoc", `user:${activeDoc.sketch.id}`);
   }
 }
@@ -3358,8 +3546,13 @@ function loadDocumentIntoEditor(
   source: string,
   shouldCompile: boolean,
   syncUrl = true,
+  awaitingManualRun = false,
 ): void {
   activeDoc = doc;
+  pendingSharedRun = awaitingManualRun;
+  if (shareStatusText) {
+    setShareStatus(null, 0);
+  }
   const nextCoachKey = currentCoachSketchKey();
   if (nextCoachKey !== coachActiveSketchKey) {
     cancelActiveCoachRequest();
@@ -3392,12 +3585,13 @@ function loadDocumentIntoEditor(
   runWgslValidationNow();
   updateCodeView();
   updateTopBarButtons();
+  updatePlaybackHud();
   updateStatusBar();
   renderOutputPane();
   if (explorerOpen) {
     renderExplorerTree();
   }
-  if (shouldCompile && toolchainReady) {
+  if (shouldCompile && toolchainReady && !pendingSharedRun) {
     requestCompile();
   }
 }
@@ -3521,9 +3715,18 @@ function persistCurrentCode(): void {
     } else {
       storageSet(`code.${activeDoc.example.id}`, codeEl.value);
     }
-  } else {
+  } else if (activeDoc.kind === "user") {
     activeDoc.sketch.source = codeEl.value;
     saveUserSketches();
+  } else if (codeEl.value !== activeDoc.source) {
+    // Promote modified shared sketch into MY SKETCHES so edits are never lost.
+    const filename = nextAvailableFilename("shared");
+    const entry = insertPreservedUserSketch(filename, codeEl.value);
+    saveUserSketches();
+    activeDoc = { kind: "user", sketch: entry };
+    persistActiveDocPointer();
+    rebuildQuickSelect();
+    if (explorerOpen) renderExplorerTree();
   }
 }
 
@@ -3542,7 +3745,7 @@ function saveAndDownloadCurrentFile(): void {
   persistCurrentCode();
   const blob = new Blob([codeEl.value], { type: "text/plain;charset=utf-8" });
   triggerBlobDownload(blob, currentFilename());
-  if (toolchainReady && isSourceDirtySinceCompile()) {
+  if (toolchainReady && (isSourceDirtySinceCompile() || pendingSharedRun)) {
     requestCompile();
   }
 }
@@ -4020,7 +4223,12 @@ function bindSplitters(): void {
 }
 
 async function togglePlayAction(): Promise<void> {
-  if (!runner) return;
+  if (!runner) {
+    if (pendingSharedRun) {
+      runSharedSketch();
+    }
+    return;
+  }
   if (!playing && (runtimeError !== null || runner.shouldExit)) {
     await restartSketchAction();
     if (runtimeError === null && runner && (!runner.shouldExit || loopPlayback)) {
@@ -4515,6 +4723,7 @@ function bindEvents(): void {
   btnOpen.addEventListener("click", openLocalFileDialog);
   btnNew.addEventListener("click", createNewSketch);
   btnSave.addEventListener("click", saveAndDownloadCurrentFile);
+  btnShare.addEventListener("click", () => void shareCurrentSketch());
   btnReset.addEventListener("click", resetCurrentExample);
   btnExplorer.addEventListener("click", () => setExplorerOpen(!explorerOpen));
   btnAuto.addEventListener("click", () => {
@@ -4531,6 +4740,7 @@ function bindEvents(): void {
   btnTheme.addEventListener("click", toggleTheme);
   btnHelp.addEventListener("click", () => setHelpOpen(!helpOpen));
   btnStatusHelp.addEventListener("click", () => setHelpOpen(!helpOpen));
+  btnNoticeRun.addEventListener("click", runSharedSketch);
   btnNoticeDismiss.addEventListener("click", hideEditorNotice);
   btnNoticeOpen.addEventListener("click", () => {
     const id = editorNoticeSketchId;
@@ -4758,6 +4968,10 @@ function bindEvents(): void {
     applyCanvasSize();
   });
 
+  window.addEventListener("hashchange", () => {
+    void handleHashChange();
+  });
+
   if (typeof ResizeObserver !== "undefined") {
     const ro = new ResizeObserver(() => applyCanvasSize());
     ro.observe(renderBody);
@@ -4780,24 +4994,18 @@ async function preloadDefaultImages(): Promise<void> {
   }
 }
 
-async function loadExamples(): Promise<void> {
-  const resp = await fetch("./rustc/dist/examples.json");
-  if (!resp.ok) {
-    throw new Error(`HTTP ${resp.status} loading examples.json`);
+async function decodeCurrentHashSafe(): Promise<SharedLinkBootInput | null> {
+  try {
+    return await decodeSharedSketchFromHash(window.location.hash);
+  } catch {
+    return {
+      kind: "error",
+      message: "Shared link could not be opened: malformed payload.",
+    };
   }
-  examples = (await resp.json()) as ExampleEntry[];
+}
 
-  const resolution = resolveInitialDocument({
-    search: window.location.search,
-    isReload: isPageReload(),
-    examples,
-    userSketches,
-    savedActiveDoc: storageGet("activeDoc"),
-    savedActiveExample: storageGet("activeExample"),
-    getSavedExampleCode: (id) => storageGet(`code.${id}`),
-    allocateFilename: nextAvailableFilenameFromSet,
-  });
-
+function applyInitialDocumentResolution(resolution: InitialDocumentResolution): void {
   // Save preserved edits into MY SKETCHES before clearing any example overrides.
   const newlySavedByFilename = new Map<string, UserSketchEntry>();
   if (resolution.sketchesToSave.length > 0) {
@@ -4813,18 +5021,31 @@ async function loadExamples(): Promise<void> {
 
   rebuildQuickSelect();
 
+  const awaitingManualRun = !resolution.autoRun;
+  if (awaitingManualRun) {
+    stopRunningSketchForReview();
+  }
+
   if (resolution.target) {
     const target = resolution.target;
     if (target.kind === "user") {
       const sk = userSketches.find((s) => s.id === target.sketchId);
       if (sk) {
-        loadDocumentIntoEditor({ kind: "user", sketch: sk }, target.source, false, false);
+        loadDocumentIntoEditor({ kind: "user", sketch: sk }, target.source, false, false, awaitingManualRun);
       }
-    } else {
+    } else if (target.kind === "example") {
       const ex = examples.find((e) => e.id === target.exampleId);
       if (ex) {
-        loadDocumentIntoEditor({ kind: "example", example: ex }, target.source, false, false);
+        loadDocumentIntoEditor({ kind: "example", example: ex }, target.source, false, false, awaitingManualRun);
       }
+    } else {
+      loadDocumentIntoEditor(
+        { kind: "shared", filename: target.filename, source: target.source },
+        target.source,
+        false,
+        false,
+        awaitingManualRun,
+      );
     }
   }
 
@@ -4843,8 +5064,68 @@ async function loadExamples(): Promise<void> {
         openSketch = { id: sketchId, filename: resolution.recoverableSketch.filename };
       }
     }
-    showEditorNotice(resolution.notice, openSketch);
+    showEditorNotice(resolution.notice, {
+      openSketch,
+      showRunButton: awaitingManualRun,
+    });
   }
+
+  if (awaitingManualRun && toolchainReady) {
+    lastCompileStatusText = "SHARED (NOT RUN)";
+    buildStatusDetail = "Shared sketch loaded. Review the code, then press Run (or Ctrl/Cmd+S).";
+    renderOverlay.hidden = false;
+    renderOverlay.textContent = "SHARED SKETCH\nREVIEW CODE, THEN PRESS RUN";
+    updateStatusBar();
+    updateTopBarButtons();
+    updatePlaybackHud();
+    renderOutputPane();
+  }
+}
+
+async function handleHashChange(): Promise<void> {
+  if (parseSketchFragment(window.location.hash) === null) return;
+  persistCurrentCode();
+  const sharedLink = await decodeCurrentHashSafe();
+  if (!sharedLink) return;
+  if (sharedLink.kind === "error") {
+    showEditorNotice(sharedLink.message);
+    return;
+  }
+  const resolution = resolveInitialDocument({
+    search: window.location.search,
+    isReload: false,
+    examples,
+    userSketches,
+    savedActiveDoc: storageGet("activeDoc"),
+    savedActiveExample: storageGet("activeExample"),
+    getSavedExampleCode: (id) => storageGet(`code.${id}`),
+    allocateFilename: nextAvailableFilenameFromSet,
+    sharedLink,
+  });
+  applyInitialDocumentResolution(resolution);
+}
+
+async function loadExamples(): Promise<void> {
+  const resp = await fetch("./rustc/dist/examples.json");
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status} loading examples.json`);
+  }
+  examples = (await resp.json()) as ExampleEntry[];
+
+  const sharedLink = await decodeCurrentHashSafe();
+  const resolution = resolveInitialDocument({
+    search: window.location.search,
+    isReload: isPageReload(),
+    examples,
+    userSketches,
+    savedActiveDoc: storageGet("activeDoc"),
+    savedActiveExample: storageGet("activeExample"),
+    getSavedExampleCode: (id) => storageGet(`code.${id}`),
+    allocateFilename: nextAvailableFilenameFromSet,
+    sharedLink,
+  });
+
+  applyInitialDocumentResolution(resolution);
 }
 
 function waitForIdleCompile(): Promise<void> {
@@ -4895,6 +5176,8 @@ declare global {
         frameHash: string | null;
         nonBlackPixels: number;
         notice: string | null;
+        pendingSharedRun: boolean;
+        shareStatus: string | null;
         userSketchFilenames: string[];
         autocompleteOpen: boolean;
         autocompleteItems: string[];
@@ -4966,6 +5249,8 @@ window.__hipparchiaEditor = {
       frameHash: lastFrame ? hashRgba(lastFrame.rgba) : null,
       nonBlackPixels,
       notice: editorNoticeText,
+      pendingSharedRun,
+      shareStatus: shareStatusText,
       userSketchFilenames: userSketches.map((s) => s.filename),
       autocompleteOpen: completionOpen,
       autocompleteItems: completionItems.map((i) => i.label),
