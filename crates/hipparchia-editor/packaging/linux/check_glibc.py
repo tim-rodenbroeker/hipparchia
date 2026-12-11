@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Verify that packaged Linux ELF binaries do not require GLIBC symbols newer than a target version.
+"""Verify that packaged Linux ELF binaries do not require symbol versions newer than target ceilings.
 
 Walks one or more files or directories, inspects every ELF binary/shared library's
 `.gnu.version_r` (SHT_GNU_verneed) version-requirement table (covering both strong
-and weak version references), and fails if any `GLIBC_*` requirement exceeds `--max-glibc`
-or uses a non-numeric GLIBC version tag (such as `GLIBC_PRIVATE` or `GLIBC_ABI_*`).
+and weak version references), and fails if any `GLIBC_*` (or optionally `GLIBCXX_*`,
+`CXXABI_*`, `OPENSSL_*`, `GOMP_*`) requirement exceeds its configured ceiling or uses
+a non-numeric version tag (such as `GLIBC_PRIVATE` or `GLIBC_ABI_*`).
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ SHT_GNU_VERNEED = 0x6FFFFFFE
 PT_DYNAMIC = 2
 VER_FLG_WEAK = 0x2
 
-GLIBC_VERSION_RE = re.compile(r"^GLIBC_(\d+)\.(\d+)(?:\.(\d+))?$")
+VERSION_TAG_SUFFIX_RE = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?$")
 
 
 class VersionRequirement(NamedTuple):
@@ -33,11 +34,19 @@ class VersionRequirement(NamedTuple):
     weak: bool
 
 
-def parse_version_tuple(raw: str) -> tuple[int, int, int]:
-    cleaned = raw.removeprefix("GLIBC_")
-    m = re.fullmatch(r"(\d+)\.(\d+)(?:\.(\d+))?", cleaned)
+class VersionCeiling(NamedTuple):
+    prefix: str
+    max_tuple: tuple[int, int, int]
+    max_label: str
+
+
+def parse_version_tuple(raw: str, prefix: str = "GLIBC") -> tuple[int, int, int]:
+    cleaned = raw.removeprefix(f"{prefix}_")
+    m = VERSION_TAG_SUFFIX_RE.fullmatch(cleaned)
     if not m:
-        raise ValueError(f"Invalid GLIBC version '{raw}' (expected e.g. '2.31' or '2.31.0')")
+        raise ValueError(
+            f"Invalid {prefix} version '{raw}' (expected e.g. '2.31' or '3.4.30')"
+        )
     return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
 
 
@@ -217,7 +226,27 @@ def main() -> int:
     parser.add_argument(
         "--max-glibc",
         required=True,
-        help="Maximum allowed GLIBC version (e.g. 2.31)",
+        help="Maximum allowed GLIBC version (e.g. 2.31 or 2.34)",
+    )
+    parser.add_argument(
+        "--max-glibcxx",
+        default=None,
+        help="Optional maximum allowed GLIBCXX version (e.g. 3.4.30)",
+    )
+    parser.add_argument(
+        "--max-cxxabi",
+        default=None,
+        help="Optional maximum allowed CXXABI version (e.g. 1.3.13)",
+    )
+    parser.add_argument(
+        "--max-openssl",
+        default=None,
+        help="Optional maximum allowed OPENSSL version (e.g. 3.0.3)",
+    )
+    parser.add_argument(
+        "--max-gomp",
+        default=None,
+        help="Optional maximum allowed GOMP version (e.g. 4.5)",
     )
     parser.add_argument(
         "--min-elfs",
@@ -233,8 +262,26 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    max_tuple = parse_version_tuple(args.max_glibc)
-    max_label = f"GLIBC_{args.max_glibc.removeprefix('GLIBC_')}"
+    ceilings: list[VersionCeiling] = []
+    for prefix, raw_val in (
+        ("GLIBC", args.max_glibc),
+        ("GLIBCXX", args.max_glibcxx),
+        ("CXXABI", args.max_cxxabi),
+        ("OPENSSL", args.max_openssl),
+        ("GOMP", args.max_gomp),
+    ):
+        if raw_val is None:
+            continue
+        cleaned = raw_val.removeprefix(f"{prefix}_")
+        ceilings.append(
+            VersionCeiling(
+                prefix=prefix,
+                max_tuple=parse_version_tuple(raw_val, prefix),
+                max_label=f"{prefix}_{cleaned}",
+            )
+        )
+
+    limits_summary = ", ".join(f"<= {c.max_label}" for c in ceilings)
 
     elfs = collect_elf_files(args.paths)
     if len(elfs) < args.min_elfs:
@@ -253,51 +300,59 @@ def main() -> int:
             failures += 1
             continue
 
-        glibc_reqs = [r for r in reqs if r.version.startswith("GLIBC_")]
-        offending: list[VersionRequirement] = []
-        max_seen_tuple: tuple[int, int, int] | None = None
-        max_seen_label: str | None = None
+        offending: list[tuple[VersionRequirement, VersionCeiling]] = []
+        seen_summary: list[str] = []
 
-        for req in glibc_reqs:
-            m = GLIBC_VERSION_RE.match(req.version)
-            if not m:
-                offending.append(req)
-                continue
-            ver_tuple = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
-            if max_seen_tuple is None or ver_tuple > max_seen_tuple:
-                max_seen_tuple = ver_tuple
-                max_seen_label = req.version
-            if ver_tuple > max_tuple:
-                offending.append(req)
+        for ceiling in ceilings:
+            prefix_tag = f"{ceiling.prefix}_"
+            matched_reqs = [r for r in reqs if r.version.startswith(prefix_tag)]
+            max_seen_tuple: tuple[int, int, int] | None = None
+            max_seen_label: str | None = None
+
+            for req in matched_reqs:
+                suffix = req.version.removeprefix(prefix_tag)
+                m = VERSION_TAG_SUFFIX_RE.fullmatch(suffix)
+                if not m:
+                    offending.append((req, ceiling))
+                    continue
+                ver_tuple = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+                if max_seen_tuple is None or ver_tuple > max_seen_tuple:
+                    max_seen_tuple = ver_tuple
+                    max_seen_label = req.version
+                if ver_tuple > ceiling.max_tuple:
+                    offending.append((req, ceiling))
+
+            if max_seen_label is not None or ceiling.prefix == "GLIBC":
+                shown = max_seen_label or "none"
+                seen_summary.append(f"{shown} (limit={ceiling.max_label})")
 
         if offending:
             failures += 1
             bad_desc = ", ".join(
-                f"{r.version} ({r.soname}{', weak' if r.weak else ''})"
-                for r in offending
+                f"{r.version} ({r.soname}{', weak' if r.weak else ''}) > {c.max_label}"
+                for r, c in offending
             )
             print(
-                f"[glibc-check] FAIL {rel_path}: requires {bad_desc} > {max_label}",
+                f"[glibc-check] FAIL {rel_path}: requires {bad_desc}",
                 file=sys.stderr,
             )
-            bad_vers = {r.version for r in offending}
+            bad_vers = {r.version for r, _ in offending}
             syms = find_offending_symbols(abs_path, bad_vers)
             if syms:
                 print("  offending dynamic symbols (first matches):", file=sys.stderr)
                 for sym in syms:
                     print(f"    {sym}", file=sys.stderr)
         else:
-            shown = max_seen_label or "none"
-            print(f"[glibc-check] OK   {rel_path}: max={shown} (limit={max_label})")
+            print(f"[glibc-check] OK   {rel_path}: {', '.join(seen_summary)}")
 
     if failures:
         print(
-            f"[glibc-check] FAILED: {failures} of {len(elfs)} ELF file(s) exceed {max_label}",
+            f"[glibc-check] FAILED: {failures} of {len(elfs)} ELF file(s) exceed {limits_summary}",
             file=sys.stderr,
         )
         return 1
 
-    print(f"[glibc-check] PASSED: all {len(elfs)} ELF file(s) satisfy <= {max_label}")
+    print(f"[glibc-check] PASSED: all {len(elfs)} ELF file(s) satisfy {limits_summary}")
     return 0
 
 

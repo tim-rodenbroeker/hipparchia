@@ -33,6 +33,11 @@ A self-contained portable archive (`Hipparchia-Editor-<version>-windows-x86_64-p
 
 Download `Hipparchia-Editor-<version>-linux-x86_64.tar.xz` (x86_64, glibc 2.31+) and extract it. Run `./hipparchia-editor` directly from the extracted directory, or run `./install.sh` to install user-locally into `~/.local/opt/hipparchia-editor` with a `~/.local/bin/hipparchia-editor` symlink and desktop launcher.
 
+**Linux requirements:**
+
+- **Editor and bundled Rust toolchain:** x86_64 Linux with `glibc 2.31+`.
+- **Built-in AI Coach engine (`llama-server`):** x86_64 Linux with `glibc 2.34+` and `libstdc++` (`GLIBCXX_3.4.30`, i.e. Debian 12+ or Ubuntu 22.04+). Its OpenMP (`libgomp.so.1`) and OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3`) runtime libraries are bundled inside `llama/`. Vulkan (`libvulkan1` + GPU Vulkan drivers) is optional; without it, the built-in engine falls back to CPU automatically. On older distributions, you can still use the editor and connect the AI Coach to **My own server**.
+
 ### From source
 
 If you already have a Rust toolchain installed locally, add the WebAssembly target and run the editor from the repository root:

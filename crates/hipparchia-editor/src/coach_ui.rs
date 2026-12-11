@@ -320,6 +320,8 @@ pub struct CoachPaneState {
 
     // Engine & bundled sidecar state
     pub bundled_llama_path: Option<PathBuf>,
+    /// Set when the bundled `llama-server --version` startup probe fails on this host.
+    pub bundled_llama_error: Option<String>,
     pub models_dir: PathBuf,
     pub engine: CoachEngine,
     pub draft_engine: CoachEngine,
@@ -408,6 +410,7 @@ impl Default for CoachPaneState {
             config_open: false,
             mode: CoachMode::Hint,
             bundled_llama_path: None,
+            bundled_llama_error: None,
             models_dir: default_models_dir(),
             engine: CoachEngine::External,
             draft_engine: CoachEngine::External,
@@ -465,9 +468,19 @@ impl Default for CoachPaneState {
 }
 
 impl CoachPaneState {
-    /// Returns `true` when this build includes a bundled `llama-server` binary.
+    /// Returns `true` when this build includes a runnable bundled `llama-server` binary.
     pub fn has_bundled_llama(&self) -> bool {
-        self.bundled_llama_path.is_some()
+        self.bundled_llama_path.is_some() && self.bundled_llama_error.is_none()
+    }
+
+    /// Explains why the built-in engine is unavailable (either not bundled or failed startup probe).
+    pub fn bundled_llama_unavailable_reason(&self) -> String {
+        if let Some(err) = &self.bundled_llama_error {
+            err.clone()
+        } else {
+            "Note: Built-in engine is unavailable in this build (bundled llama-server not found)."
+                .to_string()
+        }
     }
 
     /// Returns the RAM-appropriate default built-in model for this machine.
@@ -928,11 +941,9 @@ pub fn show_coach_opt_in_dialog(
             if !has_bundled {
                 ui.add_space(2.0);
                 ui.label(
-                    RichText::new(
-                        "Note: Built-in engine is unavailable in this build (bundled llama-server not found).",
-                    )
-                    .color(palette.muted)
-                    .small(),
+                    RichText::new(state.bundled_llama_unavailable_reason())
+                        .color(palette.muted)
+                        .small(),
                 );
             }
 
@@ -1634,11 +1645,9 @@ pub fn show_coach_panel(
 
                         if !has_bundled {
                             ui.label(
-                                RichText::new(
-                                    "Built-in engine unavailable in this build (bundled llama-server not found).",
-                                )
-                                .color(palette.muted)
-                                .small(),
+                                RichText::new(state.bundled_llama_unavailable_reason())
+                                    .color(palette.muted)
+                                    .small(),
                             );
                         }
 
@@ -2908,6 +2917,26 @@ fn render_markdown_blocks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_llama_probe_error_disables_builtin_and_surfaces_reason() {
+        let mut state = CoachPaneState::default();
+        assert!(state
+            .bundled_llama_unavailable_reason()
+            .contains("not found"));
+
+        state.bundled_llama_path = Some(PathBuf::from("/opt/hipparchia/llama/llama-server"));
+        assert!(state.has_bundled_llama());
+
+        state.bundled_llama_error = Some(
+            "Built-in engine cannot run on this system: missing libgomp.so.1. Install libgomp1, or choose My own server."
+                .to_string(),
+        );
+        assert!(!state.has_bundled_llama());
+        assert!(state
+            .bundled_llama_unavailable_reason()
+            .contains("libgomp.so.1"));
+    }
 
     #[test]
     fn coach_pane_state_tracks_engine_switch_and_readiness() {
