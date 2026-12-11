@@ -2,8 +2,13 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <!-- Required by wasmtime (Cranelift JIT) under macOS Hardened Runtime. -->
+    <!-- Required by wasmtime (Cranelift JIT) under macOS Hardened Runtime:
+         wasmtime 36 maps code memory with plain anonymous mmap + mprotect(PROT_READ|PROT_EXEC)
+         without MAP_JIT, which requires allow-unsigned-executable-memory.
+         allow-jit is retained alongside it for MAP_JIT paths. -->
     <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
     <true/>
 </dict>
 </plist>
