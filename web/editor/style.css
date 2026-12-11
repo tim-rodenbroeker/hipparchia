@@ -994,7 +994,12 @@ body {
 }
 
 .modal-help {
-  width: 600px;
+  width: max-content;
+  min-width: min(600px, calc(100vw - 32px));
+}
+
+.modal-help .modal-body {
+  padding-right: 12px;
 }
 
 .modal-gif {
