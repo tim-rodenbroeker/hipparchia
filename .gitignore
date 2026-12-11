@@ -2,3 +2,7 @@
 /sketch.gif
 *.gif
 !docs/static/gifs/**
+
+examples/.DS_Store
+
+.DS_Store
