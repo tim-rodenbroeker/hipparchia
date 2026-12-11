@@ -232,6 +232,8 @@ The hosted web editor is installable as an app (PWA) from your browser's address
 
 Because compilation runs entirely inside the browser against a prepacked sysroot (`std` plus `hipparchia-sketch`) with no Cargo resolver, sketches in the web editor are limited to `std` and Hipparchia — no external crates.
 
+To share a sketch without uploading it anywhere, click `[SHARE]` in the top bar. The editor compresses your code in the browser into the URL fragment (`#sketch=<v>.<payload>`, which is never sent to a server), copies the link to the clipboard, and updates the address bar. Opening a shared link loads the code for review without running it automatically until you press `[RUN]` (preserving any unsaved work in `My Sketches`), while built-in example links (`?example=<id>`) continue to open and run directly.
+
 ### Running locally (for contributors)
 
 To develop or test changes to the web editor from a repository checkout, you need `cargo` with the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`), `node` (>= 20), `curl`, `tar`, `zstd`, `xz`, and `python3` (plus `wasm-pack` if passing `--rebuild`):

@@ -108,9 +108,24 @@ import {
 } from "./dist/indent.js";
 import {
   buildExampleUrl,
+  buildShareUrl,
+  classifyShareUrlLength,
+  createShareLink,
+  decodeBase64Url,
+  decodeSharedSketchFromHash,
+  decodeSketchToken,
+  encodeBase64Url,
+  encodeSketchToken,
   findExampleByQuery,
   parseExampleParam,
+  parseSketchFragment,
   resolveInitialDocument,
+  SHARE_FORMAT_VERSION_DEFLATE,
+  SHARE_FORMAT_VERSION_RAW,
+  SHARE_MAX_DECODED_BYTES,
+  SHARE_URL_MAX_LENGTH,
+  SHARE_URL_WARN_LENGTH,
+  SHARED_SKETCH_BANNER,
 } from "./dist/deeplink.js";
 import {
   BUNDLED_TEMPLATES,
@@ -3385,4 +3400,296 @@ test("WebLlmCoachBackend invokes onPrefillDone once on the first streamed chunk"
   } finally {
     resetWebLlmRuntimeStateForTest();
   }
+});
+
+test("share link encode/decode round-trips ASCII, Unicode, and CRLF in compressed (v1) and fallback (v1u) modes", async () => {
+  const source = [
+    "use hipparchia::prelude::*;",
+    "// Unicode: café, naïve, 日本語, Ελληνικά, 🎨✨",
+    "fn draw(ctx: &mut Context) {",
+    "    ctx.background(0);",
+    "    ctx.fill(255);",
+    "    ctx.circle(64.0, 64.0, 24.0);",
+    "}",
+    "sketch!(fn draw);",
+  ].join("\r\n");
+
+  const compressed = await encodeSketchToken(source, { useCompression: true });
+  assert.equal(compressed.ok, true);
+  assert.equal(compressed.version, SHARE_FORMAT_VERSION_DEFLATE);
+  assert.equal(compressed.compressed, true);
+  assert.ok(compressed.token.startsWith("1."));
+  assert.match(compressed.payload, /^[A-Za-z0-9_-]+$/);
+
+  const decodedCompressed = await decodeSketchToken(compressed.token);
+  assert.equal(decodedCompressed.ok, true);
+  assert.equal(decodedCompressed.version, "1");
+  assert.equal(decodedCompressed.source, source);
+
+  // Uncompressed fallback when CompressionStream("deflate-raw") is unavailable
+  const fallback = await encodeSketchToken(source, { useCompression: false });
+  assert.equal(fallback.ok, true);
+  assert.equal(fallback.version, SHARE_FORMAT_VERSION_RAW);
+  assert.equal(fallback.compressed, false);
+  assert.ok(fallback.token.startsWith("1u."));
+  assert.match(fallback.payload, /^[A-Za-z0-9_-]+$/);
+
+  const decodedFallback = await decodeSketchToken(fallback.token, {
+    allowDecompression: false,
+  });
+  assert.equal(decodedFallback.ok, true);
+  assert.equal(decodedFallback.version, "1u");
+  assert.equal(decodedFallback.source, source);
+
+  // Base64url round-trip over all 3 byte-length remainders (0, 1, 2)
+  for (const len of [1, 2, 3, 4, 5, 17, 255]) {
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) bytes[i] = (i * 37) & 0xff;
+    const b64 = encodeBase64Url(bytes);
+    assert.match(b64, /^[A-Za-z0-9_-]+$/);
+    assert.deepEqual(decodeBase64Url(b64), bytes);
+  }
+});
+
+test("share link checks version prefix and rejects malformed, truncated, oversized, and bomb payloads", async () => {
+  const sample = "use hipparchia::prelude::*;\nfn draw(ctx: &mut Context) { ctx.background(0); }\nsketch!(fn draw);\n";
+  const enc = await encodeSketchToken(sample, { useCompression: true });
+  assert.equal(enc.ok, true);
+
+  // Version prefix validation
+  for (const badVersion of ["0", "2", "99", "v1", "1z"]) {
+    const res = await decodeSketchToken(`${badVersion}.${enc.payload}`);
+    assert.equal(res.ok, false);
+    assert.equal(res.error, "unsupported_version");
+    assert.match(res.message, /unsupported format version/i);
+  }
+
+  // Missing dot, empty token, empty payload, invalid base64url characters, bad length mod 4
+  for (const badToken of [
+    "",
+    "1",
+    "1.",
+    ".abc",
+    "1u.",
+    "1.abc+def",
+    "1.abc/def",
+    "1.abc=",
+    "1.a",
+    "1.!!!",
+  ]) {
+    const res = await decodeSketchToken(badToken);
+    assert.equal(res.ok, false);
+    assert.equal(res.error, "malformed");
+  }
+
+  // Truncated compressed stream rejected cleanly
+  const truncatedPayload = enc.payload.slice(0, Math.max(2, Math.floor(enc.payload.length / 2)));
+  const truncRes = await decodeSketchToken(`1.${truncatedPayload}`);
+  assert.equal(truncRes.ok, false);
+  assert.equal(truncRes.error, "malformed");
+
+  // Invalid UTF-8 bytes in raw v1u payload rejected cleanly
+  const badUtf8Payload = encodeBase64Url(new Uint8Array([0xff, 0xfe, 0xfd]));
+  const badUtf8Res = await decodeSketchToken(`1u.${badUtf8Payload}`);
+  assert.equal(badUtf8Res.ok, false);
+  assert.equal(badUtf8Res.error, "malformed");
+
+  // Browser lacking DecompressionStream gets a clean error on v1 compressed tokens
+  const noDecompRes = await decodeSketchToken(enc.token, { allowDecompression: false });
+  assert.equal(noDecompRes.ok, false);
+  assert.equal(noDecompRes.error, "unsupported_browser");
+
+  // Oversized incoming token rejected before decoding
+  const hugeToken = `1.${"A".repeat(SHARE_URL_MAX_LENGTH + 16)}`;
+  const hugeRes = await decodeSketchToken(hugeToken);
+  assert.equal(hugeRes.ok, false);
+  assert.equal(hugeRes.error, "too_large");
+
+  // Decompression bomb: highly repetitive 320 KB payload compresses to <1 KB
+  // but must be aborted and rejected once decoded bytes exceed 256 KB.
+  const bombBytes = new Uint8Array(SHARE_MAX_DECODED_BYTES + 64 * 1024);
+  bombBytes.fill(0x61); // 'a'
+  const cs = new CompressionStream("deflate-raw");
+  const writer = cs.writable.getWriter();
+  const reader = cs.readable.getReader();
+  const wp = (async () => {
+    await writer.write(bombBytes);
+    await writer.close();
+  })();
+  const chunks = [];
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+  }
+  await wp;
+  const compressedBomb = Buffer.concat(chunks);
+  assert.ok(compressedBomb.length < 2000, "test bomb should compress tightly");
+  const bombToken = `1.${encodeBase64Url(new Uint8Array(compressedBomb))}`;
+  const bombRes = await decodeSketchToken(bombToken);
+  assert.equal(bombRes.ok, false);
+  assert.equal(bombRes.error, "too_large");
+  assert.match(bombRes.message, /256 KB/);
+});
+
+test("share link length-warning (~8,000 chars) and refusal (~100 KB) thresholds work as specified", async () => {
+  assert.equal(classifyShareUrlLength(100), "ok");
+  assert.equal(classifyShareUrlLength(SHARE_URL_WARN_LENGTH), "ok");
+  assert.equal(classifyShareUrlLength(SHARE_URL_WARN_LENGTH + 1), "warn");
+  assert.equal(classifyShareUrlLength(SHARE_URL_MAX_LENGTH), "warn");
+  assert.equal(classifyShareUrlLength(SHARE_URL_MAX_LENGTH + 1), "too_large");
+
+  const baseHref = "https://timrodenbroeker.github.io/hipparchia/web-editor/?example=dither&ai=off";
+
+  // Empty sketch refused
+  const emptyRes = await createShareLink(baseHref, "");
+  assert.equal(emptyRes.ok, false);
+  assert.equal(emptyRes.error, "empty");
+
+  // Normal sketch: ok, no warning, strips ?example= while keeping ?ai=off
+  const smallRes = await createShareLink(baseHref, "fn draw() {}\nsketch!(fn draw);\n");
+  assert.equal(smallRes.ok, true);
+  assert.equal(smallRes.warning, null);
+  assert.equal(smallRes.length, smallRes.url.length);
+  assert.ok(smallRes.url.includes("?ai=off#sketch=1."));
+  assert.ok(!smallRes.url.includes("example=dither"));
+
+  // Sketch crossing 8,000-char link threshold produces non-blocking warning
+  const warnSource = "x".repeat(7_000);
+  const warnRes = await createShareLink(baseHref, warnSource, { useCompression: false });
+  assert.equal(warnRes.ok, true);
+  assert.ok(warnRes.length > SHARE_URL_WARN_LENGTH);
+  assert.ok(warnRes.warning !== null);
+  assert.match(warnRes.warning, /8,000/);
+
+  // Sketch exceeding ~100 KB of link is refused cleanly
+  const tooLongSource = "x".repeat(90_000);
+  const tooLongRes = await createShareLink(baseHref, tooLongSource, { useCompression: false });
+  assert.equal(tooLongRes.ok, false);
+  assert.equal(tooLongRes.error, "too_large");
+  assert.match(tooLongRes.message, /100 KB/);
+
+  // Sketch exceeding 256 KB raw UTF-8 is also refused even if it compresses small
+  const tooLargeRawRes = await createShareLink(baseHref, "a".repeat(SHARE_MAX_DECODED_BYTES + 1));
+  assert.equal(tooLargeRawRes.ok, false);
+  assert.equal(tooLargeRawRes.error, "too_large");
+  assert.match(tooLargeRawRes.message, /256 KB/);
+});
+
+test("parseSketchFragment, buildShareUrl, and buildExampleUrl keep ?example= links unaffected", async () => {
+  assert.equal(parseSketchFragment(""), null);
+  assert.equal(parseSketchFragment("#top"), null);
+  assert.equal(parseSketchFragment("#mysketch=1.abc"), null);
+  assert.equal(parseSketchFragment("#sketch="), "");
+  assert.equal(parseSketchFragment("#sketch=1.abc_123"), "1.abc_123");
+  assert.equal(parseSketchFragment("#foo=1&sketch=1.abc_123&bar=2"), "1.abc_123");
+
+  assert.equal(
+    buildShareUrl("https://example.com/web-editor/?example=dither&ai=off", "1.abc"),
+    "https://example.com/web-editor/?ai=off#sketch=1.abc",
+  );
+  // Switching back to an example clears #sketch= while preserving unrelated hashes
+  assert.equal(
+    buildExampleUrl("https://example.com/web-editor/#sketch=1.abc", "dither"),
+    "https://example.com/web-editor/?example=dither",
+  );
+  assert.equal(
+    buildExampleUrl("https://example.com/web-editor/#top&sketch=1.abc", "dither"),
+    "https://example.com/web-editor/?example=dither#top",
+  );
+
+  // Full URL hash decode helper
+  const link = await createShareLink("https://example.com/web-editor/", "fn main() {}\n");
+  assert.equal(link.ok, true);
+  const parsed = new URL(link.url);
+  const decoded = await decodeSharedSketchFromHash(parsed.hash);
+  assert.deepEqual(decoded, { kind: "ok", source: "fn main() {}\n" });
+  assert.equal(await decodeSharedSketchFromHash("#top"), null);
+  const errDecoded = await decodeSharedSketchFromHash("#sketch=1.bad!!!");
+  assert.equal(errDecoded?.kind, "error");
+});
+
+test("resolveInitialDocument handles #sketch= without auto-run, preserves unsaved work, and keeps ?example= auto-running", () => {
+  // Valid shared sketch with unsaved edits in previous example
+  const savedCodes = { rectangle: "// my unsaved rectangle edits" };
+  const sharedRes = resolveInitialDocument({
+    search: "",
+    isReload: false,
+    examples: SAMPLE_EXAMPLES,
+    userSketches: [],
+    savedActiveDoc: "example:rectangle",
+    savedActiveExample: "rectangle",
+    getSavedExampleCode: (id) => savedCodes[id] ?? null,
+    allocateFilename: testAllocateFilename,
+    sharedLink: { kind: "ok", source: "// shared sketch code" },
+  });
+
+  assert.deepEqual(sharedRes.target, {
+    kind: "shared",
+    filename: "shared.rs",
+    source: "// shared sketch code",
+  });
+  assert.equal(sharedRes.autoRun, false);
+  assert.equal(sharedRes.urlExampleId, undefined);
+  assert.ok(sharedRes.notice?.startsWith(SHARED_SKETCH_BANNER));
+  assert.deepEqual(sharedRes.sketchesToSave, [
+    { filename: "rectangle.rs", source: "// my unsaved rectangle edits" },
+  ]);
+  assert.deepEqual(sharedRes.clearExampleCodeIds, ["rectangle"]);
+  assert.deepEqual(sharedRes.recoverableSketch, {
+    existingUserSketchId: null,
+    filename: "rectangle.rs",
+  });
+
+  // Valid shared sketch with no unsaved work shows exact banner
+  const cleanShared = resolveInitialDocument({
+    search: "",
+    isReload: false,
+    examples: SAMPLE_EXAMPLES,
+    userSketches: [],
+    savedActiveDoc: "example:rectangle",
+    savedActiveExample: "rectangle",
+    getSavedExampleCode: () => null,
+    allocateFilename: testAllocateFilename,
+    sharedLink: { kind: "ok", source: "// clean shared" },
+  });
+  assert.equal(cleanShared.autoRun, false);
+  assert.equal(cleanShared.notice, SHARED_SKETCH_BANNER);
+  assert.deepEqual(cleanShared.sketchesToSave, []);
+  assert.equal(cleanShared.recoverableSketch, null);
+
+  // Malformed shared link preserves user's saved sketch and shows error notice
+  const badShared = resolveInitialDocument({
+    search: "",
+    isReload: false,
+    examples: SAMPLE_EXAMPLES,
+    userSketches: [{ id: "sk_mine", filename: "my_art.rs", source: "// keep me" }],
+    savedActiveDoc: "user:sk_mine",
+    savedActiveExample: "rectangle",
+    getSavedExampleCode: () => null,
+    allocateFilename: testAllocateFilename,
+    sharedLink: { kind: "error", message: "Shared link could not be opened: malformed format." },
+  });
+  assert.deepEqual(badShared.target, {
+    kind: "user",
+    sketchId: "sk_mine",
+    source: "// keep me",
+  });
+  assert.equal(badShared.autoRun, true);
+  assert.equal(badShared.notice, "Shared link could not be opened: malformed format.");
+
+  // Existing ?example= links keep auto-running unchanged
+  const exampleRes = resolveInitialDocument({
+    search: "?example=dither",
+    isReload: false,
+    examples: SAMPLE_EXAMPLES,
+    userSketches: [],
+    savedActiveDoc: "example:rectangle",
+    savedActiveExample: "rectangle",
+    getSavedExampleCode: () => null,
+    allocateFilename: testAllocateFilename,
+    sharedLink: null,
+  });
+  assert.equal(exampleRes.target?.kind, "example");
+  assert.equal(exampleRes.autoRun, true);
 });

@@ -318,6 +318,10 @@ body {
   flex-shrink: 0;
 }
 
+.notice-run-btn {
+  font-weight: 700;
+}
+
 /* Main workspace split */
 .main-split {
   display: flex;
@@ -938,6 +942,12 @@ body {
 
 .statusbar-right {
   gap: 4px;
+  flex-shrink: 0;
+}
+
+#status-left {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .status-help-btn {
