@@ -199,7 +199,11 @@ pub fn apply_theme(ctx: &egui::Context, dark_mode: bool) -> MonoPalette {
         Visuals::light()
     };
     visuals.dark_mode = dark_mode;
-    visuals.override_text_color = Some(p.fg);
+    // Leave `override_text_color` as `None` so widget states (such as selected
+    // ComboBox entries using `selection.stroke` on `selection.bg_fill`) can
+    // pick their own contrasting foreground color while default text still
+    // resolves to `widgets.noninteractive.text_color()` (`p.fg`).
+    visuals.override_text_color = None;
     visuals.weak_text_color = Some(p.muted);
     visuals.hyperlink_color = p.fg;
     visuals.warn_fg_color = p.fg;
@@ -251,11 +255,14 @@ pub fn apply_theme(ctx: &egui::Context, dark_mode: bool) -> MonoPalette {
             expansion: 0.0,
         },
         active: WidgetVisuals {
-            bg_fill: p.fg,
-            weak_bg_fill: p.fg,
+            // `Visuals::strong_text_color()` returns `widgets.active.fg_stroke.color`,
+            // so `active.fg_stroke` MUST stay high-contrast `p.fg` (never `p.bg`);
+            // otherwise `RichText::strong()` paints invisible `p.bg` text on `p.bg`.
+            bg_fill: p.surface,
+            weak_bg_fill: p.surface,
             bg_stroke: p.strong_rule(),
             corner_radius: CornerRadius::ZERO,
-            fg_stroke: Stroke::new(1.0, p.bg),
+            fg_stroke: Stroke::new(1.5, p.fg),
             expansion: 0.0,
         },
         open: WidgetVisuals {
@@ -330,6 +337,47 @@ pub fn thin_hrule(ui: &mut egui::Ui, palette: MonoPalette) {
     );
 }
 
+/// Logical height in points of the slim square-cornered monochrome progress bar.
+pub const MONO_PROGRESS_BAR_HEIGHT: f32 = 10.0;
+
+/// Clamps a progress fraction into `[0.0, 1.0]`, mapping non-finite inputs to `0.0`.
+pub fn clamp_progress_fraction(fraction: f32) -> f32 {
+    if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Renders a slim, square-cornered monochrome progress bar (1px rule border,
+/// zero rounding, `palette.bg` track, `palette.fg` fill) matching the terminal look.
+pub fn mono_progress_bar(ui: &mut egui::Ui, fraction: f32, palette: MonoPalette) -> egui::Response {
+    let frac = clamp_progress_fraction(fraction);
+    let width = ui.available_width().max(1.0);
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(width, MONO_PROGRESS_BAR_HEIGHT),
+        egui::Sense::hover(),
+    );
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::ZERO, palette.bg);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::ZERO,
+            palette.rule(),
+            egui::StrokeKind::Inside,
+        );
+        let inner = rect.shrink(2.0);
+        let fill_w = (inner.width() * frac).max(0.0);
+        if fill_w > 0.0 && inner.height() > 0.0 {
+            let fill_rect =
+                egui::Rect::from_min_size(inner.min, egui::vec2(fill_w, inner.height()));
+            painter.rect_filled(fill_rect, CornerRadius::ZERO, palette.fg);
+        }
+    }
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,5 +442,99 @@ mod tests {
         assert!(EMBEDDED_MONO_FONT.len() > 10_000);
         // TrueType header starts with 0x00010000
         assert_eq!(&EMBEDDED_MONO_FONT[0..4], &[0x00, 0x01, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn apply_theme_keeps_strong_text_visible_in_both_modes() {
+        for dark_mode in [true, false] {
+            let ctx = egui::Context::default();
+            let palette = apply_theme(&ctx, dark_mode);
+            let style = ctx.global_style();
+            let visuals = &style.visuals;
+
+            assert_eq!(visuals.text_color(), palette.fg);
+            assert_eq!(visuals.weak_text_color(), palette.muted);
+            assert_eq!(
+                visuals.strong_text_color(),
+                palette.fg,
+                "RichText::strong() must resolve to foreground color, never background (dark={dark_mode})"
+            );
+            assert_ne!(visuals.strong_text_color(), palette.bg);
+            assert_ne!(visuals.strong_text_color(), palette.surface);
+            assert_eq!(visuals.override_text_color, None);
+        }
+    }
+
+    #[test]
+    fn clamp_progress_fraction_handles_bounds_and_non_finite() {
+        assert_eq!(clamp_progress_fraction(-0.5), 0.0);
+        assert_eq!(clamp_progress_fraction(0.0), 0.0);
+        assert_eq!(clamp_progress_fraction(0.42), 0.42);
+        assert_eq!(clamp_progress_fraction(1.0), 1.0);
+        assert_eq!(clamp_progress_fraction(1.5), 1.0);
+        assert_eq!(clamp_progress_fraction(f32::NAN), 0.0);
+        assert_eq!(clamp_progress_fraction(f32::INFINITY), 0.0);
+        assert_eq!(clamp_progress_fraction(f32::NEG_INFINITY), 0.0);
+    }
+
+    #[test]
+    fn mono_progress_bar_renders_slim_square_rects_in_both_modes() {
+        for dark_mode in [true, false] {
+            let ctx = egui::Context::default();
+            install_embedded_font(&ctx);
+            let palette = apply_theme(&ctx, dark_mode);
+
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(300.0, 100.0),
+                )),
+                ..Default::default()
+            };
+            let mut bar_rect = egui::Rect::NOTHING;
+            let mut out = ctx.run_ui(raw_input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    bar_rect = mono_progress_bar(ui, 0.5, palette).rect;
+                });
+            });
+
+            assert_eq!(bar_rect.height(), MONO_PROGRESS_BAR_HEIGHT);
+            let mut saw_track = false;
+            let mut saw_fill = false;
+            fn visit(
+                shape: &egui::epaint::Shape,
+                palette: MonoPalette,
+                bar_rect: egui::Rect,
+                saw_track: &mut bool,
+                saw_fill: &mut bool,
+            ) {
+                match shape {
+                    egui::epaint::Shape::Rect(rs) => {
+                        if rs.rect == bar_rect && rs.fill == palette.bg {
+                            assert_eq!(rs.corner_radius, CornerRadius::ZERO);
+                            *saw_track = true;
+                        } else if bar_rect.contains_rect(rs.rect)
+                            && rs.fill == palette.fg
+                            && rs.rect.height() <= MONO_PROGRESS_BAR_HEIGHT
+                        {
+                            assert_eq!(rs.corner_radius, CornerRadius::ZERO);
+                            *saw_fill = true;
+                        }
+                    }
+                    egui::epaint::Shape::Vec(children) => {
+                        for ch in children {
+                            visit(ch, palette, bar_rect, saw_track, saw_fill);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for cs in &out.shapes {
+                visit(&cs.shape, palette, bar_rect, &mut saw_track, &mut saw_fill);
+            }
+            out.textures_delta.clear();
+            assert!(saw_track, "expected square track rect (dark={dark_mode})");
+            assert!(saw_fill, "expected square fill rect (dark={dark_mode})");
+        }
     }
 }
