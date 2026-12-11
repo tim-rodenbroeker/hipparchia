@@ -1,10 +1,11 @@
 //! Signed in-place auto-updater for the Hipparchia Desktop Editor.
 //!
 //! Design overview:
-//! - Background launch check (at most once every 24 hours, cached in `settings.txt`
-//!   plus a signature-verified local cache file) queries the GitHub Releases API for
+//! - Background update checks query the GitHub Releases API for
 //!   `timrodenbroeker/hipparchia`'s latest published stable release (ignoring drafts
-//!   and prereleases).
+//!   and prereleases) on every app start, when the window regains focus/visibility
+//!   (with a 10-minute minimum gap), and once every 24 hours while open (persisting
+//!   `update_last_check` in `settings.txt`), plus on demand from the Help overlay.
 //! - Each signed release publishes `latest.json` and `latest.json.minisig`, along
 //!   with per-platform installers and their `.minisig` signatures.
 //! - The editor embeds a single minisign public key (`UPDATE_PUBLIC_KEY`) and
@@ -51,8 +52,11 @@ pub const GITHUB_RELEASES_API_URL: &str =
 pub const GITHUB_RELEASES_PAGE_URL: &str =
     "https://github.com/timrodenbroeker/hipparchia/releases/latest";
 
-/// Minimum interval between automatic background update checks (24 hours).
+/// Interval between periodic background update checks while open (24 hours).
 pub const UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
+
+/// Minimum gap between focus/visibility-triggered background update checks (10 minutes).
+pub const UPDATE_FOCUS_CHECK_MIN_GAP_SECS: u64 = 10 * 60;
 
 /// Compile-time editor version compared against published releases.
 pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -204,11 +208,25 @@ pub enum InstallStage {
     Installing,
 }
 
+/// What initiated a background or manual update check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateCheckTrigger {
+    /// Initial check on application launch (always runs unless disabled or in flight).
+    Start,
+    /// Window regained focus or visibility after being unfocused, minimized, or hidden.
+    FocusRegained,
+    /// Periodic check while the application stays open.
+    Periodic,
+    /// Explicit user click on `[CHECK FOR UPDATES]` (bypasses background off-switches
+    /// and rate limits, while still preventing parallel checks).
+    Manual,
+}
+
 /// Events emitted from background update threads to the UI thread.
 #[derive(Debug, Clone)]
 pub enum UpdateEvent {
     CheckFinished {
-        update: Option<Box<AvailableUpdate>>,
+        result: Result<Option<Box<AvailableUpdate>>, UpdateError>,
         checked_at: Option<u64>,
     },
     StageChanged(InstallStage),
@@ -350,19 +368,40 @@ pub fn is_newer_version(current_raw: &str, candidate_raw: &str) -> bool {
     candidate > current
 }
 
-/// Returns `true` when the user has not disabled update checks and at least 24 hours
-/// have elapsed since `settings.update_last_check`.
-pub fn should_query_remote_updates(
-    settings: &EditorSettings,
-    no_update_check_flag: bool,
+/// Pure decision function for whether an update check should start right now.
+///
+/// - Never starts a second check while one is already `in_flight`.
+/// - When `disabled` is `true` (`--no-update-check` or `update_check=off`), all
+///   background triggers (`Start`, `FocusRegained`, `Periodic`) are skipped; an
+///   explicit `Manual` click still runs.
+/// - `Start` ignores `last_check` and `last_focus_check`.
+/// - `FocusRegained` enforces a minimum gap of [`UPDATE_FOCUS_CHECK_MIN_GAP_SECS`]
+///   (10 minutes) since `last_focus_check`.
+/// - `Periodic` enforces [`UPDATE_CHECK_INTERVAL_SECS`] (24 hours) since `last_check`.
+pub fn should_start_update_check(
+    trigger: UpdateCheckTrigger,
+    disabled: bool,
     now_epoch: u64,
+    last_check: Option<u64>,
+    last_focus_check: Option<u64>,
+    in_flight: bool,
 ) -> bool {
-    if no_update_check_flag || settings.update_check_disabled {
+    if in_flight {
         return false;
     }
-    match settings.update_last_check {
-        Some(last) => now_epoch.saturating_sub(last) >= UPDATE_CHECK_INTERVAL_SECS,
-        None => true,
+    if disabled && trigger != UpdateCheckTrigger::Manual {
+        return false;
+    }
+    match trigger {
+        UpdateCheckTrigger::Start | UpdateCheckTrigger::Manual => true,
+        UpdateCheckTrigger::FocusRegained => match last_focus_check {
+            Some(last) => now_epoch.saturating_sub(last) >= UPDATE_FOCUS_CHECK_MIN_GAP_SECS,
+            None => true,
+        },
+        UpdateCheckTrigger::Periodic => match last_check {
+            Some(last) => now_epoch.saturating_sub(last) >= UPDATE_CHECK_INTERVAL_SECS,
+            None => true,
+        },
     }
 }
 
@@ -1175,55 +1214,49 @@ pub fn check_for_update_now(
     Ok(available)
 }
 
-/// Spawns the non-blocking background update check on application launch.
+/// Spawns a non-blocking background update check thread.
 ///
-/// Honors `update_check=off`, `--no-update-check`, and the 24-hour rate limit.
-/// Offline and API errors are logged silently to stderr and never surfaced as UI errors.
-pub fn spawn_launch_update_check(
+/// Returns `Ok(())` when the thread was spawned, or `Err` if the OS refused to
+/// create the thread. Offline and API errors are logged to stderr and delivered via
+/// `UpdateEvent::CheckFinished` so callers can stay silent for background checks or
+/// surface an explicit message for manual checks.
+pub fn spawn_update_check(
     config: UpdateConfig,
     settings: EditorSettings,
-    no_update_check_flag: bool,
     tx: Sender<UpdateEvent>,
     on_wake: impl Fn() + Send + 'static,
-) {
-    if no_update_check_flag || settings.update_check_disabled {
-        return;
-    }
-
-    let _ = thread::Builder::new()
+) -> Result<(), UpdateError> {
+    thread::Builder::new()
         .name("hipparchia-update-check".to_string())
         .spawn(move || {
             let now = unix_now_secs();
-            let force_check = config.has_debug_override();
-            if !force_check && !should_query_remote_updates(&settings, false, now) {
-                let cached = load_cached_update(&config, &settings).map(Box::new);
-                let _ = tx.send(UpdateEvent::CheckFinished {
-                    update: cached,
-                    checked_at: None,
-                });
-                on_wake();
-                return;
-            }
-
             match check_for_update_now(&config, &settings) {
                 Ok(update) => {
                     let _ = tx.send(UpdateEvent::CheckFinished {
-                        update: update.map(Box::new),
+                        result: Ok(update.map(Box::new)),
                         checked_at: Some(now),
                     });
                     on_wake();
                 }
                 Err(err) => {
-                    // Offline, unconfigured key, unsigned release, or API errors stay silent.
+                    // Offline, unconfigured key, unsigned release, or API errors stay silent
+                    // for background checks; manual checks display the returned error.
                     eprintln!("hipparchia-editor updater: check skipped/failed: {err}");
                     let _ = tx.send(UpdateEvent::CheckFinished {
-                        update: None,
+                        result: Err(err),
                         checked_at: None,
                     });
                     on_wake();
                 }
             }
-        });
+        })
+        .map(|_| ())
+        .map_err(|e| {
+            UpdateError::new(
+                "Could not start update check.",
+                format!("Failed spawning update check thread: {e}"),
+            )
+        })
 }
 
 /// Downloads `asset` into `updates_dir`, verifying both SHA-256 and minisign signature.
@@ -2468,22 +2501,121 @@ mod tests {
     }
 
     #[test]
-    fn rate_limit_off_switch_and_skip_logic() {
+    fn trigger_decision_handles_start_focus_periodic_manual_in_flight_and_disabled() {
         let now = 1_700_100_000;
+
+        // Start always checks when enabled and not in flight, even if checked seconds ago.
+        assert!(should_start_update_check(
+            UpdateCheckTrigger::Start,
+            false,
+            now,
+            Some(now - 5),
+            Some(now - 5),
+            false,
+        ));
+        assert!(should_start_update_check(
+            UpdateCheckTrigger::Start,
+            false,
+            now,
+            None,
+            None,
+            false,
+        ));
+
+        // FocusRegained checks on first focus regain, then respects the 10-minute minimum gap.
+        assert!(should_start_update_check(
+            UpdateCheckTrigger::FocusRegained,
+            false,
+            now,
+            Some(now - 5),
+            None,
+            false,
+        ));
+        assert!(!should_start_update_check(
+            UpdateCheckTrigger::FocusRegained,
+            false,
+            now,
+            None,
+            Some(now - (UPDATE_FOCUS_CHECK_MIN_GAP_SECS - 1)),
+            false,
+        ));
+        assert!(should_start_update_check(
+            UpdateCheckTrigger::FocusRegained,
+            false,
+            now,
+            Some(now - 5),
+            Some(now - UPDATE_FOCUS_CHECK_MIN_GAP_SECS),
+            false,
+        ));
+
+        // Periodic respects the 24-hour interval against last_check, independent of focus gap.
+        assert!(should_start_update_check(
+            UpdateCheckTrigger::Periodic,
+            false,
+            now,
+            None,
+            Some(now - 5),
+            false,
+        ));
+        assert!(!should_start_update_check(
+            UpdateCheckTrigger::Periodic,
+            false,
+            now,
+            Some(now - (UPDATE_CHECK_INTERVAL_SECS - 1)),
+            None,
+            false,
+        ));
+        assert!(should_start_update_check(
+            UpdateCheckTrigger::Periodic,
+            false,
+            now,
+            Some(now - UPDATE_CHECK_INTERVAL_SECS),
+            Some(now - 5),
+            false,
+        ));
+
+        // Disabled turns off all three background triggers, but explicit Manual still runs.
+        for trigger in [
+            UpdateCheckTrigger::Start,
+            UpdateCheckTrigger::FocusRegained,
+            UpdateCheckTrigger::Periodic,
+        ] {
+            assert!(!should_start_update_check(
+                trigger,
+                true,
+                now,
+                None,
+                None,
+                false,
+            ));
+        }
+        assert!(should_start_update_check(
+            UpdateCheckTrigger::Manual,
+            true,
+            now,
+            Some(now - 1),
+            Some(now - 1),
+            false,
+        ));
+
+        // In-flight skips every trigger, including Manual (which reuses the running check).
+        for trigger in [
+            UpdateCheckTrigger::Start,
+            UpdateCheckTrigger::FocusRegained,
+            UpdateCheckTrigger::Periodic,
+            UpdateCheckTrigger::Manual,
+        ] {
+            assert!(!should_start_update_check(
+                trigger,
+                false,
+                now,
+                None,
+                None,
+                true,
+            ));
+        }
+
         let mut settings = EditorSettings::default();
-        assert!(should_query_remote_updates(&settings, false, now));
-        assert!(!should_query_remote_updates(&settings, true, now));
-
-        settings.update_check_disabled = true;
-        assert!(!should_query_remote_updates(&settings, false, now));
-
-        settings.update_check_disabled = false;
-        settings.update_last_check = Some(now - 3600);
-        assert!(!should_query_remote_updates(&settings, false, now));
-
-        settings.update_last_check = Some(now - UPDATE_CHECK_INTERVAL_SECS);
-        assert!(should_query_remote_updates(&settings, false, now));
-
         settings.update_skipped_version = Some("0.2.0".to_string());
         assert!(is_version_skipped(&settings, "0.2.0"));
         assert!(is_version_skipped(&settings, "v0.2.0"));

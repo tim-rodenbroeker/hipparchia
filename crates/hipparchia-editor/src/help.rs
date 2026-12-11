@@ -25,14 +25,17 @@ const CORE_SHORTCUTS: &[(&str, &str)] = &[
 
 /// Renders the plain monochrome Help overlay listing core shortcuts and all
 /// registered built-in plugins + their keybindings.
+///
+/// Returns `true` when the user clicks `[CHECK FOR UPDATES]`.
 pub fn show_help_overlay(
     ctx: &egui::Context,
     open: &mut bool,
     registry: &PluginRegistry,
     palette: MonoPalette,
-) {
+    checking_updates: bool,
+) -> bool {
     if !*open {
-        return;
+        return false;
     }
 
     let frame = egui::Frame::NONE
@@ -41,6 +44,7 @@ pub fn show_help_overlay(
         .inner_margin(Margin::same(8));
 
     let mut close_clicked = false;
+    let mut check_updates_clicked = false;
     egui::Window::new("HELP")
         .title_bar(false)
         .collapsible(false)
@@ -118,9 +122,29 @@ pub fn show_help_overlay(
                         );
                     }
                 });
+
+            ui.add_space(6.0);
+            thin_hrule(ui, palette);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !checking_updates,
+                        egui::Button::new(RichText::new("[CHECK FOR UPDATES]").color(palette.fg)),
+                    )
+                    .clicked()
+                {
+                    check_updates_clicked = true;
+                }
+                if checking_updates {
+                    ui.label(RichText::new("Checking...").color(palette.muted).small());
+                }
+            });
         });
 
     if close_clicked {
         *open = false;
     }
+
+    check_updates_clicked
 }
