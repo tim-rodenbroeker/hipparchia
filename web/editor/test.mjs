@@ -128,6 +128,11 @@ import {
   SHARED_SKETCH_BANNER,
 } from "./dist/deeplink.js";
 import {
+  CanvasMouseTracker,
+  clampToCanvas,
+  mapClientToCanvas,
+} from "./dist/mouse.js";
+import {
   BUNDLED_TEMPLATES,
   DEFAULT_SKETCH_SOURCE,
 } from "./dist/templates.js";
@@ -3692,4 +3697,60 @@ test("resolveInitialDocument handles #sketch= without auto-run, preserves unsave
   });
   assert.equal(exampleRes.target?.kind, "example");
   assert.equal(exampleRes.autoRun, true);
+});
+
+test("mapClientToCanvas maps top-left origin, pixel centers, zoom/letterbox offsets, and clamps edges", () => {
+  // 64x32 canvas displayed at 4x zoom (256x128) offset inside a letterboxed pane at (120, 40)
+  const rect = { left: 120, top: 40, width: 256, height: 128 };
+
+  // Origin is top-left of the canvas
+  assert.deepEqual(mapClientToCanvas(120, 40, rect, 64, 32), { x: 0, y: 0 });
+  // Middle of the first pixel (0, 0) at 4x zoom is +2px from top-left -> (0.5, 0.5)
+  assert.deepEqual(mapClientToCanvas(122, 42, rect, 64, 32), { x: 0.5, y: 0.5 });
+  // Bottom-right corner maps to (width, height)
+  assert.deepEqual(mapClientToCanvas(376, 168, rect, 64, 32), { x: 64, y: 32 });
+  // Dragging outside the canvas clamps to 0..=width and 0..=height
+  assert.deepEqual(mapClientToCanvas(50, 300, rect, 64, 32), { x: 0, y: 32 });
+  assert.deepEqual(mapClientToCanvas(999, -10, rect, 64, 32), { x: 64, y: 0 });
+  // Zero-sized rect or non-finite inputs return null
+  assert.equal(mapClientToCanvas(120, 40, { left: 0, top: 0, width: 0, height: 128 }, 64, 32), null);
+  assert.equal(mapClientToCanvas(Number.NaN, 40, rect, 64, 32), null);
+});
+
+test("CanvasMouseTracker preserves last position across restarts with live pressed state", () => {
+  const tracker = new CanvasMouseTracker();
+  const calls = [];
+  const makeRunner = (width, height) => ({
+    width,
+    height,
+    setMouse(x, y, pressed) {
+      calls.push({ width, height, x, y, pressed });
+    },
+  });
+
+  // Before the pointer has ever entered the canvas, applyTo is a no-op (keeps 0,0 default)
+  const initialRunner = makeRunner(128, 128);
+  assert.equal(tracker.lastPosition, null);
+  assert.equal(tracker.applyTo(initialRunner, false), false);
+  assert.equal(calls.length, 0);
+
+  // Record a pointer move inside a 256x256 displayed canvas for a 128x128 sketch
+  const rect = { left: 10, top: 20, width: 256, height: 256 };
+  const recorded = tracker.recordFromClient(10 + 180, 20 + 60, rect, 128, 128);
+  assert.deepEqual(recorded, { x: 90, y: 30 });
+
+  // Restart while button is still held -> applies (90, 30, true)
+  assert.equal(tracker.applyTo(initialRunner, true), true);
+  // Restart after button was released -> applies (90, 30, false), never stuck pressed
+  assert.equal(tracker.applyTo(initialRunner, false), true);
+  // Switch to a smaller 64x64 sketch -> clamps remembered position to new bounds
+  const smallerRunner = makeRunner(64, 64);
+  assert.equal(tracker.applyTo(smallerRunner, false), true);
+
+  assert.deepEqual(calls, [
+    { width: 128, height: 128, x: 90, y: 30, pressed: true },
+    { width: 128, height: 128, x: 90, y: 30, pressed: false },
+    { width: 64, height: 64, x: 64, y: 30, pressed: false },
+  ]);
+  assert.deepEqual(clampToCanvas({ x: -5, y: 100 }, 64, 32), { x: 0, y: 32 });
 });

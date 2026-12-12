@@ -537,12 +537,20 @@ pub fn frame_count() -> u64 {
     unsafe { hp_frame_count() }
 }
 
-/// Mouse cursor X in canvas coordinates (`0..=width`).
+/// Mouse cursor X in canvas pixels (`0.0..=width`).
+///
+/// Origin `(0.0, 0.0)` is the top-left corner of the canvas (X right, Y down),
+/// unaffected by transforms, preserved across sketch restarts, and `0.0` until
+/// the pointer first enters the canvas or in headless GIF runs.
 pub fn mouse_x() -> f32 {
     unsafe { hp_mouse_x() }
 }
 
-/// Mouse cursor Y in canvas coordinates (`0..=height`).
+/// Mouse cursor Y in canvas pixels (`0.0..=height`).
+///
+/// Origin `(0.0, 0.0)` is the top-left corner of the canvas (X right, Y down),
+/// unaffected by transforms, preserved across sketch restarts, and `0.0` until
+/// the pointer first enters the canvas or in headless GIF runs.
 pub fn mouse_y() -> f32 {
     unsafe { hp_mouse_y() }
 }

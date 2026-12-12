@@ -798,3 +798,62 @@ sketch!(HlDither);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+
+#[test]
+fn mouse_reapplied_after_reset_is_visible_on_frame_1() {
+    let code = r#"
+use hipparchia::prelude::*;
+
+#[derive(Default)]
+struct CursorEcho;
+
+impl Sketch for CursorEcho {
+    fn setup(&mut self) {
+        size(32, 32);
+        dur(2);
+        log(format!("setup={:.1},{:.1},{}", mouse_x(), mouse_y(), mouse_pressed()));
+    }
+
+    fn draw(&mut self) {
+        background(0);
+        no_stroke();
+        fill(127);
+        circle(mouse_x(), mouse_y(), 5.0);
+        log(format!("f{}={:.1},{:.1},{}", frame_count(), mouse_x(), mouse_y(), mouse_pressed()));
+    }
+}
+
+sketch!(CursorEcho);
+"#;
+    let wasm = compile_inline_wasm(code, "hipparchia", "mouse-reset");
+    let _gpu = gpu_test_lock();
+    let mut runner = SketchRunner::new(&wasm, repo_root()).expect("load ok");
+    runner.setup().expect("setup ok");
+
+    // Simulate UI remembering the pointer at (20.5, 11.5) while pressed, then reaching dur(2).
+    let remembered = (20.5_f32, 11.5_f32);
+    runner.set_mouse(remembered.0, remembered.1, true);
+    runner.step().expect("frame 1");
+    runner.step().expect("frame 2");
+    assert!(runner.should_exit());
+    let _ = runner.take_logs();
+
+    // Restart with the button released on the UI side: reset, re-apply remembered mouse
+    // before setup/step, and verify both setup and frame 1 see (20.5, 11.5) and pressed=false.
+    runner.reset().expect("reset ok");
+    runner.set_mouse(remembered.0, remembered.1, false);
+    runner.setup().expect("setup after reset");
+    runner.set_mouse(remembered.0, remembered.1, false);
+    runner.step().expect("frame 1 after reset");
+
+    let logs = runner.take_logs();
+    assert_eq!(
+        logs,
+        vec!["setup=20.5,11.5,false", "f1=20.5,11.5,false"],
+        "restarted sketch must read remembered mouse position and live pressed state on frame 1"
+    );
+    let frame = runner.frame();
+    let hit = (11 * 32 + 20) * 4;
+    assert_eq!(&frame.rgba[hit..hit + 4], &[255, 255, 255, 255]);
+    assert_eq!(&frame.rgba[0..4], &[0, 0, 0, 255]);
+}

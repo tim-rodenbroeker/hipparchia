@@ -73,17 +73,36 @@ pub fn frame_count() -> u64 {
     with_current_ctx(|ctx| ctx.frame_count)
 }
 
-/// Mouse cursor X in canvas coordinates (`0..=width`).
+/// Mouse cursor X in canvas pixels (`0.0..=width`).
+///
+/// The origin `(0.0, 0.0)` is the top-left corner of the canvas, with X
+/// growing right and Y growing down, independent of window size, zoom, DPI,
+/// or letterboxing. Always reported in raw canvas coordinates (unaffected by
+/// [`translate`], [`rotate`], [`scale`], [`push`], or [`pop`]). Starts at
+/// `0.0` until the pointer first enters the canvas, keeps its last position
+/// when the pointer leaves (or clamped to the canvas edge) and across sketch
+/// restarts, and stays `0.0` in headless GIF runs.
 pub fn mouse_x() -> f32 {
     with_current_ctx(|ctx| ctx.mouse_x)
 }
 
-/// Mouse cursor Y in canvas coordinates (`0..=height`).
+/// Mouse cursor Y in canvas pixels (`0.0..=height`).
+///
+/// The origin `(0.0, 0.0)` is the top-left corner of the canvas, with X
+/// growing right and Y growing down, independent of window size, zoom, DPI,
+/// or letterboxing. Always reported in raw canvas coordinates (unaffected by
+/// [`translate`], [`rotate`], [`scale`], [`push`], or [`pop`]). Starts at
+/// `0.0` until the pointer first enters the canvas, keeps its last position
+/// when the pointer leaves (or clamped to the canvas edge) and across sketch
+/// restarts, and stays `0.0` in headless GIF runs.
 pub fn mouse_y() -> f32 {
     with_current_ctx(|ctx| ctx.mouse_y)
 }
 
 /// Whether a mouse button is currently pressed in the preview window.
+///
+/// Reflects the live button state (including across sketch restarts), starts
+/// `false`, and stays `false` in headless GIF runs.
 pub fn mouse_pressed() -> bool {
     with_current_ctx(|ctx| ctx.mouse_pressed)
 }
@@ -353,6 +372,25 @@ mod tests {
         // Context must no longer be installed after unwind
         let outside = std::panic::catch_unwind(width);
         assert!(outside.is_err());
+    }
+
+    #[test]
+    fn mouse_coords_ignore_transform_stack() {
+        let mut ctx = Context::new(64, 48);
+        ctx.mouse_x = 18.5;
+        ctx.mouse_y = 27.25;
+
+        with_context(&mut ctx, || {
+            push();
+            translate(20.0, 10.0);
+            rotate(45.0);
+            scale(2.0, 0.5);
+            assert_eq!(mouse_x(), 18.5);
+            assert_eq!(mouse_y(), 27.25);
+            pop();
+            assert_eq!(mouse_x(), 18.5);
+            assert_eq!(mouse_y(), 27.25);
+        });
     }
 
     #[test]

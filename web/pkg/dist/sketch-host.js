@@ -276,6 +276,9 @@ export class WebSketchRunner {
             }
             const guest = await instantiateSketchModule(module, core, options.randomSeed);
             const runner = new WebSketchRunner(module, core, guest, preferWebGpu, preloadedImages, options.randomSeed);
+            if (options.initialMouse) {
+                core.set_mouse(options.initialMouse.x, options.initialMouse.y, options.initialMouse.pressed);
+            }
             runner.invokeSetup();
             return runner;
         }
@@ -409,6 +412,9 @@ export class WebSketchRunner {
                 this.core.register_image(img.path, img.bytes);
             }
             this.guest = await instantiateSketchModule(this.module, this.core, this.randomSeed);
+            if (this.pendingMouse) {
+                this.core.set_mouse(this.pendingMouse.x, this.pendingMouse.y, this.pendingMouse.pressed);
+            }
             this.invokeSetup();
         });
     }
